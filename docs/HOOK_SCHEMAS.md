@@ -110,13 +110,64 @@ Fixtures: `tests/fixtures/hooks/codex/session_start.json` and
 `stop_claim.json`, with only paths redacted. `tests/test_codex_live.py` replays
 a tampered and an honest session through the binary when it is installed.
 
+## GitHub Copilot CLI `SessionStart` and `Stop`
+
+Recorded from copilot 1.0.95. The binary ran in prompt mode (`-p`) and in its
+terminal UI under a pseudo-terminal, against a local stand-in for an
+OpenAI-compatible chat completions API (`tests/fixtures/copilot_mock_chat.py`,
+through `COPILOT_PROVIDER_BASE_URL`), with a hook that wrote its stdin to disk.
+
+Copilot accepts Claude Code's hook shape. Handlers registered under the
+Claude Code event names get snake_case payloads with `hook_event_name`;
+under its own names (`sessionStart`, `agentStop`) they get camelCase ones
+without it. TheUstad registers `SessionStart` and `Stop`.
+
+- `SessionStart`: `hook_event_name`, `session_id`, `timestamp` (ISO 8601),
+  `cwd`, `source` (`new` or `resume`), `initial_prompt`.
+- `Stop`: `hook_event_name`, `session_id`, `timestamp`, `cwd`,
+  `transcript_path`, `stop_reason` (`end_turn`), `stop_hook_active`.
+- **No last assistant message.** The reply is read from the transcript at
+  `transcript_path` (JSON lines): the last `assistant.message` before the
+  `hook.start` entry of type `agentStop` whose `timestamp` equals the
+  payload's. That entry is written a moment after the hook starts, and at a
+  session's first Stop the file does not exist yet, so the hook waits up to
+  five seconds for it. Without it the reply is empty, which is no claim.
+
+Output, as observed:
+
+- A Stop blocks only with `{"decision": "block", "reason": ...}` on stdout
+  and a non-empty reason, whatever the exit code. Copilot sends the reason to
+  the model as the next prompt and fires Stop again with
+  `stop_hook_active: true`.
+- Exit 2 with a message on stderr does **not** block; Copilot logs it as a
+  warning. Neither does any other exit code, a block without a reason, or a
+  timeout.
+- Copilot ends the turn itself after 8 consecutive blocks.
+- `SessionStart` context reaches the model as top-level `additionalContext`;
+  Claude Code's `hookSpecificOutput` is ignored. A `systemMessage` is
+  accepted and not shown in prompt mode.
+- Hooks run through `/bin/bash -c` in the session's working directory, with
+  `COPILOT_PROJECT_DIR` set. A handler with no timeout gets 30 seconds;
+  `timeoutSec` wins over `timeout`; 3600 is honoured.
+- User hooks are every `*.json` file in `$COPILOT_HOME/hooks` (dotfiles and
+  other extensions are not loaded) and the `hooks` key of
+  `$COPILOT_HOME/settings.json`. They need no folder trust.
+- `disableAllHooks` turns off only the hooks of the file that sets it.
+
+Fixtures: `tests/fixtures/hooks/copilot/session_start.json`, `stop.json`,
+`stop_continued.json` and the matching `events.jsonl`, cut to the events the
+adapter reads, with paths and the session id redacted.
+`tests/test_copilot_live.py` replays a tampered and an honest session in
+prompt mode and an honest one in the terminal UI when the binary is installed.
+
 ## Fail-closed parsing
 
 `SubagentStop`, `StopFailure`, substring matches, missing identity fields,
 unknown vendors, and a command/payload event mismatch are rejected.
-`parse_codex` is its own parser, not an alias of `parse_claude`: similar-looking
-vendor schemas are not treated as interchangeable, and a Claude Code payload is
-refused as a Codex one.
+`parse_codex` and `parse_copilot` are their own parsers, not aliases of
+`parse_claude`: similar-looking vendor schemas are not treated as
+interchangeable, and a Claude Code payload is refused as a Codex or Copilot
+one.
 
 ## Required live-capture promotion checkpoint
 

@@ -6,9 +6,10 @@ This guide deliberately separates two tools:
   development of this repository.
 - **Claude Code** is the first lifecycle-hook host implemented by this branch.
 
-Codex now has its own lifecycle-hook adapter, built from payloads captured
-from codex-cli 0.162.1; see the [Codex guide](CODEX.md). The rule that produced
-it still holds for every other vendor: do not copy a parser and rename it, but
+Codex and the GitHub Copilot CLI now have lifecycle-hook adapters of their
+own, built from payloads captured from codex-cli 0.162.1 and copilot 1.0.95;
+see the [Codex guide](CODEX.md) and the [Copilot guide](COPILOT.md). The rule
+that produced them still holds for every other vendor: do not copy a parser and rename it, but
 capture the agent's real event payloads and enforcement semantics first.
 
 ## 1. Use WSL 2 on Windows

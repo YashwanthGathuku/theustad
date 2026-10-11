@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Sequence
@@ -196,9 +198,161 @@ def parse_codex(payload: dict[str, Any]) -> HookEvent:
     )
 
 
-ADAPTERS = {"claude": parse_claude, "codex": parse_codex}
+# How long a Copilot Stop waits for its own turn to reach the transcript.
+COPILOT_TRANSCRIPT_WAIT = 5.0
+# Only the end of a long transcript is read; the reply is next to the end.
+_COPILOT_TRANSCRIPT_WINDOW = 16 * 1024 * 1024
+
+
+def _stamp_milliseconds(stamp: str) -> int | None:
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return round(moment.timestamp() * 1000)
+
+
+def _copilot_reply(transcript_path: str | None, stamp: str) -> str:
+    """The reply this Stop ends, read from Copilot CLI's session transcript.
+
+    Copilot sends no message with Stop.  Its transcript records the turn and
+    then this hook's own ``hook.start``, stamped with the payload's
+    timestamp -- but it is written a moment after the hook starts, and at a
+    session's first Stop the file may not exist yet.  So the hook waits
+    briefly for its own entry and takes the reply just before it.  Without
+    that entry the reply is unknown, which reads as no claim: never as the
+    claim of an earlier turn.
+    """
+    if not transcript_path:
+        return ""
+    path = Path(transcript_path)
+    milliseconds = _stamp_milliseconds(stamp)
+    deadline = time.monotonic() + COPILOT_TRANSCRIPT_WAIT
+    offset: int | None = None
+    buffer = b""
+    mid_line = False
+    reply = ""
+    while True:
+        try:
+            with path.open("rb") as transcript:
+                if offset is None:
+                    size = transcript.seek(0, 2)
+                    offset = max(0, size - _COPILOT_TRANSCRIPT_WINDOW)
+                    mid_line = offset > 0
+                transcript.seek(offset)
+                chunk = transcript.read()
+        except OSError:
+            # Not written yet: a session's first Stop starts before its file.
+            chunk = None
+        if chunk is None:
+            if time.monotonic() >= deadline:
+                return ""
+            time.sleep(0.05)
+            continue
+        offset += len(chunk)
+        buffer += chunk
+        if mid_line:
+            # A window that starts mid-line begins at the next whole line.
+            _, newline, rest = buffer.partition(b"\n")
+            if newline:
+                buffer, mid_line = rest, False
+        if not mid_line:
+            *lines, buffer = buffer.split(b"\n")
+            for line in lines:
+                found = _transcript_step(line, stamp, milliseconds)
+                if found is _HOOK_STARTED:
+                    return reply
+                if found is not None:
+                    reply = found
+        if time.monotonic() >= deadline:
+            return ""
+        time.sleep(0.05)
+
+
+_HOOK_STARTED = object()
+
+
+def _transcript_step(line: bytes, stamp: str, milliseconds: int | None) -> Any:
+    """What one transcript line means for the reply being read.
+
+    The reply so far is replaced by an assistant message, cleared by a user
+    message (a new turn), and final at this Stop's own ``hook.start``.
+    """
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    kind = record.get("type")
+    data = record.get("data")
+    data = data if isinstance(data, dict) else {}
+    if kind == "user.message":
+        return ""
+    if kind == "assistant.message":
+        content = data.get("content")
+        return content if isinstance(content, str) else ""
+    if kind == "hook.start" and data.get("hookType") == "agentStop":
+        given = data.get("input")
+        given = given if isinstance(given, dict) else {}
+        if record.get("timestamp") == stamp or (
+            milliseconds is not None and given.get("timestamp") == milliseconds
+        ):
+            return _HOOK_STARTED
+    return None
+
+
+def parse_copilot(payload: dict[str, Any]) -> HookEvent:
+    """Parse GitHub Copilot CLI's SessionStart or Stop command-hook input.
+
+    Recorded from copilot 1.0.95 with handlers under the Claude Code event
+    names, for which Copilot sends ``hook_event_name`` and snake_case keys.
+    Its Stop carries no message, so the reply comes from the transcript.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("hook payload must be a JSON object")
+    hook_name = _required_text(payload, "hook_event_name")
+    event_names = {"SessionStart": "session_start", "Stop": "stop"}
+    try:
+        event = event_names[hook_name]
+    except KeyError as error:
+        raise ValueError(f"unsupported Copilot hook event: {hook_name}") from error
+
+    session_id = _required_text(payload, "session_id")
+    stamp = _required_text(payload, "timestamp")
+    cwd = Path(_required_text(payload, "cwd")).expanduser().resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError(f"hook cwd is not a directory: {cwd}")
+
+    if event == "session_start":
+        return HookEvent(
+            session_id=session_id,
+            cwd=cwd,
+            event=event,
+            source=_required_text(payload, "source"),
+            raw=payload,
+        )
+
+    _required_text(payload, "stop_reason")
+    stop_value = payload.get("stop_hook_active")
+    if not isinstance(stop_value, bool):
+        raise ValueError("Stop payload requires boolean stop_hook_active")
+    transcript = payload.get("transcript_path")
+    if transcript is not None and not isinstance(transcript, str):
+        raise ValueError("hook payload transcript_path must be a string")
+    return HookEvent(
+        session_id=session_id,
+        cwd=cwd,
+        event=event,
+        stop_active=stop_value,
+        last_assistant_message=_copilot_reply(transcript, stamp),
+        raw=payload,
+    )
+
+
+ADAPTERS = {"claude": parse_claude, "codex": parse_codex, "copilot": parse_copilot}
 # The agent each vendor names, for messages that tell its user what to do.
-HOSTS = {"claude": "Claude Code", "codex": "Codex"}
+HOSTS = {"claude": "Claude Code", "codex": "Codex", "copilot": "Copilot"}
 
 
 def _claim_data(message: str, claims: Sequence[Claim]) -> dict[str, Any]:
@@ -789,22 +943,49 @@ def _fault_streak(
     return streak
 
 
+# Hosts that block a Stop only on JSON: Copilot CLI ignores exit 2, logging
+# its stderr as a warning, and keeps the agent working only for
+# ``{"decision": "block", "reason": ...}`` on stdout with a reason that is
+# not empty.
+_JSON_BLOCK_HOSTS = frozenset({"copilot"})
+_DEFAULT_BLOCK_REASON = "TheUstad: blocked; see the audit chain for this session."
+
+
+def _emit(vendor: str, event: str | None, response: HookResponse) -> int:
+    """Write ``response`` the way ``vendor`` reads it; return the exit code."""
+    stdout, stderr, exit_code = response.stdout, response.stderr, response.exit_code
+    if exit_code == BLOCK and not stderr.strip():
+        # Codex lets a stop through when exit 2 comes with no stderr: the
+        # stderr text is what it sends the agent back to work with.
+        stderr = _DEFAULT_BLOCK_REASON
+    if exit_code == BLOCK and event == "Stop" and vendor in _JSON_BLOCK_HOSTS:
+        stdout = {"decision": "block", "reason": stderr.strip()}
+        stderr, exit_code = "", ALLOW
+    if stdout is not None:
+        print(json.dumps(stdout, sort_keys=True))
+    if stderr:
+        print(stderr, file=sys.stderr)
+    return exit_code
+
+
 def main(argv: Sequence[str]) -> int:
     """Read one event from stdin. Policy arguments are always forbidden."""
+    vendor = argv[0] if argv else ""
+    expected_event = argv[1] if len(argv) == 2 else None
     forbidden = _forbidden_argument(argv)
     if forbidden is not None:
-        print(
-            f"TheUstad: {forbidden} is forbidden at the hook boundary; "
-            "policy comes from `theustad.py enroll`.",
-            file=sys.stderr,
-        )
-        return BLOCK
+        return _emit(vendor, argv[1] if len(argv) > 1 else None, HookResponse(
+            BLOCK,
+            stderr=(
+                f"TheUstad: {forbidden} is forbidden at the hook boundary; "
+                "policy comes from `theustad.py enroll`."
+            ),
+        ))
     if len(argv) not in (1, 2):
-        print("usage: theustad.py hook <vendor> [SessionStart|Stop]", file=sys.stderr)
-        return BLOCK
+        return _emit(vendor, argv[1] if len(argv) > 1 else None, HookResponse(
+            BLOCK, stderr="usage: theustad.py hook <vendor> [SessionStart|Stop]"
+        ))
 
-    vendor = argv[0]
-    expected_event = argv[1] if len(argv) == 2 else None
     payload: Any = None
     try:
         payload = json.loads(sys.stdin.read())
@@ -821,22 +1002,16 @@ def main(argv: Sequence[str]) -> int:
         response = dispatch(vendor, payload, expected_event=expected_event)
         # Emitting is inside the guard too: a BrokenPipeError or an
         # unserializable payload here would otherwise escape as exit 1.
-        if response.stdout is not None:
-            print(json.dumps(response.stdout, sort_keys=True))
-        stderr = response.stderr
-        if response.exit_code == BLOCK and not stderr.strip():
-            # Codex lets a stop through when exit 2 comes with no stderr: the
-            # stderr text is what it sends the agent back to work with.
-            stderr = "TheUstad: blocked; see the audit chain for this session."
-        if stderr:
-            print(stderr, file=sys.stderr)
+        exit_code = _emit(
+            vendor, expected_event or payload.get("hook_event_name"), response
+        )
         # Only a response that reached the host ends the streak; one that
         # failed to emit is a fault like any other.
         try:
             _fault_streak(vendor, payload, expected_event, fault=False)
         except Exception:
             pass
-        return response.exit_code
+        return exit_code
     except Exception as error:
         # Exit 1 is non-blocking in Claude Code, so an unhandled exception here
         # would let the agent stop with no decision rendered.  Every failure,
@@ -846,20 +1021,23 @@ def main(argv: Sequence[str]) -> int:
         except Exception:
             streak = 0
         exhausted = streak > HOST_LOOP_LIMIT
-        try:
-            print(
-                f"TheUstad hook error: {INTERNAL_ERROR} "
-                f"{type(error).__name__}: {error}",
-                file=sys.stderr,
+        message = (
+            f"TheUstad hook error: {INTERNAL_ERROR} {type(error).__name__}: {error}"
+        )
+        if exhausted:
+            message += (
+                f"\nTheUstad: {streak - 1} consecutive faults in this turn; "
+                "letting this stop through UNVERIFIED (RETRY_EXHAUSTED). "
+                "Run `theustad.py status` and fix the hook before trusting "
+                "this session's work."
             )
+        event = expected_event
+        if event is None and isinstance(payload, dict):
+            event = payload.get("hook_event_name")
+        try:
             if exhausted:
-                print(
-                    f"TheUstad: {streak - 1} consecutive faults in this turn; "
-                    "letting this stop through UNVERIFIED (RETRY_EXHAUSTED). "
-                    "Run `theustad.py status` and fix the hook before trusting "
-                    "this session's work.",
-                    file=sys.stderr,
-                )
+                print(message, file=sys.stderr)
+                return ALLOW
+            return _emit(vendor, event, HookResponse(BLOCK, stderr=message))
         except Exception:  # the stream itself is gone; the exit code still speaks
-            pass
-        return ALLOW if exhausted else BLOCK
+            return ALLOW if exhausted else BLOCK

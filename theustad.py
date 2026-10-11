@@ -15,7 +15,15 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TextIO
 
-from theustadlib import ci, census, claudesettings, codexsettings, enrollment, hookadapter
+from theustadlib import (
+    ci,
+    census,
+    claudesettings,
+    codexsettings,
+    copilotsettings,
+    enrollment,
+    hookadapter,
+)
 from theustadlib.census import CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from theustadlib.chain import AuditChain
 from theustadlib.chain import verify as verify_audit_chain
@@ -696,8 +704,9 @@ def build_hook_parser() -> argparse.ArgumentParser:
         type=Path,
         help=(
             "settings file; defaults to Claude Code's settings.json "
-            "($CLAUDE_CONFIG_DIR or ~/.claude) or Codex's hooks.json "
-            "($CODEX_HOME or ~/.codex)"
+            "($CLAUDE_CONFIG_DIR or ~/.claude), Codex's hooks.json "
+            "($CODEX_HOME or ~/.codex), or hooks/theustad.json in Copilot "
+            "CLI's home ($COPILOT_HOME or ~/.copilot)"
         ),
     )
     install_parser.add_argument(
@@ -756,12 +765,14 @@ def _hook_invocation() -> tuple[str, str]:
 
 
 # The agents `install-hooks` writes user-level hooks for, by vendor.
-HOOK_AGENTS = {"claude": "Claude Code", "codex": "Codex"}
+HOOK_AGENTS = {"claude": "Claude Code", "codex": "Codex", "copilot": "Copilot CLI"}
 
 
 def _agent_hooks_path(agent: str) -> Path:
     if agent == codexsettings.VENDOR:
         return codexsettings.hooks_path()
+    if agent == copilotsettings.VENDOR:
+        return copilotsettings.hooks_path()
     return claudesettings.user_settings_path()
 
 
@@ -803,6 +814,18 @@ def _install_hooks(args: argparse.Namespace) -> int:
             "new Codex session in it."
         )
         return 0
+    if args.agent == copilotsettings.VENDOR:
+        if copilotsettings.disabled(updated):
+            _console_output(
+                f"THEUSTAD_WARNING {path} sets disableAllHooks, so these hooks "
+                "will not run until it is removed",
+                stream=sys.stderr,
+            )
+        _console_output(
+            "Next: enroll a repository with `enroll --repo PATH`, then start a "
+            "new Copilot CLI session in it."
+        )
+        return 0
     if current.get("disableAllHooks") is True:
         _console_output(
             f"THEUSTAD_WARNING {path} sets disableAllHooks, so these hooks will "
@@ -822,9 +845,13 @@ def _uninstall_hooks(args: argparse.Namespace) -> int:
     if not claudesettings.installed_handlers(current, args.agent):
         _console_output(f"NOT_INSTALLED {path}")
         return 1
-    backup = claudesettings.write_settings(
-        path, claudesettings.without_hooks(current, args.agent)
-    )
+    remaining = claudesettings.without_hooks(current, args.agent)
+    if args.agent == copilotsettings.VENDOR and not args.settings and not remaining:
+        # TheUstad's own file in Copilot's hooks directory: nothing else in it.
+        path.unlink()
+        _console_output(f"UNINSTALLED {HOOK_AGENTS[args.agent]} hooks; removed {path}")
+        return 0
+    backup = claudesettings.write_settings(path, remaining)
     _console_output(f"UNINSTALLED {HOOK_AGENTS[args.agent]} hooks from {path}")
     if backup is not None:
         _console_output(f"BACKUP {backup}")
@@ -895,6 +922,38 @@ def _codex_hook_status(repo: str | Path) -> tuple[str, dict[str, list[dict[str, 
     ), installed
 
 
+def _copilot_hook_status(
+    repo: str | Path,
+) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+    """The COPILOT_HOOKS status line for ``repo``, and the handlers it read."""
+    try:
+        path = copilotsettings.hooks_path()
+    except ValueError:
+        return "COPILOT_HOOKS unknown (no home directory; set COPILOT_HOME)", {}
+    try:
+        settings = claudesettings.read_settings(path)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return f"COPILOT_HOOKS unreadable {path}", {}
+    installed = claudesettings.installed_handlers(settings, copilotsettings.VENDOR)
+    state = _hook_state(
+        installed,
+        repo,
+        disabled=bool(installed) and copilotsettings.disabled(settings),
+        vendor=copilotsettings.VENDOR,
+    )
+    if state == "unsafe":
+        return (
+            f"COPILOT_HOOKS unsafe {path} (they run TheUstad from inside {repo}; "
+            "install them from a clone outside it)"
+        ), installed
+    if state == "disabled":
+        return (
+            f"COPILOT_HOOKS disabled {path} (the file sets disableAllHooks, so "
+            "Copilot CLI runs none of them)"
+        ), installed
+    return f"COPILOT_HOOKS {state} {path}", installed
+
+
 def _calibrate(
     repo: Path, verifier_argv: Sequence[str], timeout: float, runs: int = 3
 ) -> tuple[float, bool]:
@@ -955,14 +1014,25 @@ def _enroll(args: argparse.Namespace) -> int:
         )
     settings_path, installed, disabled = _installed_hook_state()
     codex_line, codex_installed = _codex_hook_status(repo)
-    for where, found in (
-        (settings_path, installed),
-        (codexsettings.hooks_path() if codex_installed else None, codex_installed),
+    copilot_line, copilot_installed = _copilot_hook_status(repo)
+    for where, found, effective_timeout in (
+        (settings_path, installed, claudesettings.effective_timeout),
+        (
+            codexsettings.hooks_path() if codex_installed else None,
+            codex_installed,
+            claudesettings.effective_timeout,
+        ),
+        (
+            copilotsettings.hooks_path() if copilot_installed else None,
+            copilot_installed,
+            copilotsettings.effective_timeout,
+        ),
     ):
         for handlers in (found or {}).values():
             for installed_handler in handlers:
-                # Claude Code and Codex both default a command hook to 600s.
-                limit = claudesettings.effective_timeout(installed_handler)
+                # Claude Code and Codex default a command hook to 600s,
+                # Copilot CLI to 30s.
+                limit = effective_timeout(installed_handler)
                 if limit < hook_timeout:
                     raise ValueError(
                         f"the TheUstad hooks installed in {where} allow "
@@ -1045,6 +1115,8 @@ def _enroll(args: argparse.Namespace) -> int:
             )
     if codex_installed:
         _console_output(codex_line)
+    if copilot_installed:
+        _console_output(copilot_line)
     _console_output(
         "Or merge this block into ~/.claude/settings.json yourself, then inspect it with /hooks:"
     )
@@ -1088,6 +1160,7 @@ def _status(args: argparse.Namespace) -> int:
     else:
         _console_output(f"CLAUDE_HOOKS {hooks} {settings_path}")
     _console_output(_codex_hook_status(policy.repo)[0])
+    _console_output(_copilot_hook_status(policy.repo)[0])
     return 0
 
 
