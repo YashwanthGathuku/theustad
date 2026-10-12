@@ -61,16 +61,27 @@ _ENV_LONG_OPTIONS = {
 _VALUE_LONG_OPTIONS = frozenset({"--check-hash-based-pycs"})
 
 
+# ABI flags an interpreter's name can carry after its version: free-threaded
+# (python3.13t, python3.13t.exe), debug (python3.13d), or both.
+_ABI_FLAGS = ("td", "t", "d")
+
+
 def is_python_interpreter(argument: str) -> bool:
     name = PurePath(argument).name.lower()
     if name.endswith(".exe"):
         name = name[: -len(".exe")]
-    if name in ("py", "pythonw"):
+    if name == "py":
         return True
     if not name.startswith("python"):
         return False
     suffix = name[len("python") :]
-    return suffix == "" or all(character in "0123456789." for character in suffix)
+    if suffix.startswith("w"):  # pythonw, and pythonw3.13t on Windows
+        suffix = suffix[1:]
+    for flags in _ABI_FLAGS:
+        if suffix.endswith(flags):
+            suffix = suffix[: -len(flags)]
+            break
+    return all(character in "0123456789." for character in suffix)
 
 
 @dataclass(frozen=True)

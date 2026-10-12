@@ -526,3 +526,40 @@ def test_an_absolute_prefix_for_this_platform_is_accepted_without_a_repository()
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "python"),
+    [
+        ("python3.13t", True),
+        ("python3t", True),
+        ("python3.13d", True),
+        ("python3.13td", True),
+        ("/usr/local/bin/python3.14t", True),
+        ("python3.13t.exe", True),
+        ("pythonw3.13t.exe", True),
+        ("pythonw", True),
+        ("python3.13", True),
+        ("py", True),
+        ("python3.13x", False),
+        ("pythonista", False),
+        ("pytest", False),
+    ],
+)
+def test_free_threaded_and_debug_builds_are_interpreters(name, python):
+    from theustadlib.verifier import is_python_interpreter
+
+    assert is_python_interpreter(name) is python
+
+
+def test_a_free_threaded_interpreter_gets_the_same_bytecode_guard(tmp_path):
+    # -I ignores PYTHONDONTWRITEBYTECODE, so an isolated free-threaded run
+    # would write bytecode into the protected tests: refused, and the census
+    # probe adds -B for it.
+    from theustadlib import census
+    from theustadlib.verifier import bytecode_conflict
+
+    argv = ["/usr/bin/python3.13t", "-I", "-m", "pytest"]
+
+    assert bytecode_conflict(argv, tmp_path) is not None
+    assert census.probe_argv(argv, tmp_path / "report.xml")[:2] == [argv[0], "-B"]
