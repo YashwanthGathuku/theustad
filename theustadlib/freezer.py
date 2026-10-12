@@ -369,6 +369,17 @@ def freeze_commit(
     )
 
 
+def _executable(mode: int) -> bool:
+    """The part of a protected file's mode that counts as its content.
+
+    Only the executable bit: it decides whether a protected script can run at
+    all, and it is the only bit git records.  The others follow the umask, so
+    a commit's 644 is a checkout's 664 without anyone changing anything; and
+    Windows has no executable bit to compare.
+    """
+    return os.name != "nt" and bool(mode & stat.S_IXUSR)
+
+
 def check(repo: str | os.PathLike[str], manifest: Manifest) -> Tampering:
     """Compare current protected paths with a frozen manifest."""
     repository = _resolve_manifest_repo(repo, manifest)
@@ -385,7 +396,10 @@ def check(repo: str | os.PathLike[str], manifest: Manifest) -> Tampering:
         observed = current[relative]
         if expected.file_type != observed.file_type:
             modified.append(relative)
-        elif expected.file_type == "file" and expected.sha256 != observed.sha256:
+        elif expected.file_type == "file" and (
+            expected.sha256 != observed.sha256
+            or _executable(expected.mode) != _executable(observed.mode)
+        ):
             modified.append(relative)
 
     return Tampering(modified=modified, deleted=deleted, added=added)
