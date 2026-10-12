@@ -379,7 +379,8 @@ def _checkout_pristine(repo: Path, commit: str, destination: Path) -> None:
     _isolated_git(destination, "init", "--quiet", "--template=")
     alternates = destination / ".git" / "objects" / "info" / "alternates"
     alternates.parent.mkdir(parents=True, exist_ok=True)
-    alternates.write_text(objects + "\n", encoding="utf-8")
+    # Exactly one LF: git reads a CR left by Windows text mode as part of the path.
+    alternates.write_bytes(objects.encode("utf-8") + b"\n")
     _isolated_git(destination, "update-ref", "--no-deref", "HEAD", commit)
     _isolated_git(destination, "read-tree", commit)
     _isolated_git(destination, "checkout-index", "--all", "--force")

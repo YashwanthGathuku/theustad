@@ -88,7 +88,10 @@ def test_status_reports_whether_copilot_will_run_the_hooks(tmp_path, copilot_hom
     # It turns off only this file's hooks -- and so all of TheUstad's.
     assert "COPILOT_HOOKS disabled" in status()
     # The clone it was installed from has moved.
-    path.write_text(json.dumps(settings).replace(theustad.__file__, "/nonexistent/theustad.py"))
+    moved = claudesettings.with_hooks(
+        {}, sys.executable, str(tmp_path / "moved" / "theustad.py"), vendor="copilot"
+    )
+    claudesettings.write_settings(path, moved)
     assert "COPILOT_HOOKS stale" in status()
 
 
