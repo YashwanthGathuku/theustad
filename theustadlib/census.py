@@ -162,8 +162,17 @@ def probe_argv(argv: Sequence[str], report: str | Path) -> list[str]:
     # A fail-fast baseline stops at the first failure, and every test after
     # that point is then missing from the census -- which is exactly where a
     # later module-level skip would hide.
+    # -p terminal comes after the verifier's own options and re-enables the
+    # terminal reporter a `-p no:terminal` there would remove: it prints the
+    # line by which incomplete_run recognises a pytest.exit().
     return with_options(
-        probe, f"--junit-xml={report}", "-p", "no:cacheprovider", "--maxfail=0"
+        probe,
+        f"--junit-xml={report}",
+        "-p",
+        "no:cacheprovider",
+        "--maxfail=0",
+        "-p",
+        "terminal",
     )
 
 
@@ -249,9 +258,9 @@ def incomplete_run(result: VerificationResult) -> str | None:
     """Why a baseline run cannot serve as the census, or ``None``.
 
     The output read here is the baseline's: the code as it stood before the
-    change or the session, not the agent's.  A run without pytest's terminal
-    reporter (``-p no:terminal``) prints no marker, so one that ends itself
-    early with code 0 or 1 there cannot be told apart from a complete one.
+    change or the session, not the agent's.  ``probe_argv`` keeps pytest's
+    terminal reporter on, even under ``-p no:terminal``, so the line is there
+    to read.
     """
     if result.timed_out:
         return "the baseline run timed out"

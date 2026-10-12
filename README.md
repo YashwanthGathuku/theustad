@@ -351,9 +351,8 @@ anything but 0 or 1 (a collection error, an internal error), the run times
 out, or `pytest.exit()` ends it, with whatever return code, which pytest
 reports in its output. The report such a run leaves holds only the tests
 before the stop, and a skip that later hides the rest would leave nothing
-missing. Run without pytest's terminal reporter (`-p no:terminal`), a
-`pytest.exit()` that returns 0 or 1 leaves no trace to tell it apart from a
-complete run.
+missing. The baseline run keeps pytest's terminal reporter on, even when the
+verifier passes `-p no:terminal`, so that line is always printed.
 
 The bytecode guard makes the opposite trade for the same
 ambiguity: where several tokens could be the interpreter, **all** of them must

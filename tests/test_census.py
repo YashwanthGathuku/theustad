@@ -134,16 +134,18 @@ def test_an_exit_during_import_is_caught(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("returncode", "reason"),
+    ("returncode", "reason", "verifier"),
     [
-        ("None", "pytest exit code 2"),
+        ("None", "pytest exit code 2", ()),
         # pytest.exit() can end the run with the codes of a complete one.
-        ("1", "pytest.exit(), exit code 1"),
-        ("0", "pytest.exit(), exit code 0"),
+        ("1", "pytest.exit(), exit code 1", ()),
+        ("0", "pytest.exit(), exit code 0", ()),
+        # And a verifier can switch off the reporter that says so.
+        ("1", "pytest.exit(), exit code 1", ("-p", "no:terminal")),
     ],
 )
 def test_a_baseline_that_stops_part_way_does_not_arm_the_census(
-    tmp_path, returncode, reason
+    tmp_path, returncode, reason, verifier
 ):
     # The code under test ends the baseline run with pytest.exit() after the
     # first module, so its report holds only the tests before the stop. Armed
@@ -159,7 +161,11 @@ def test_a_baseline_that_stops_part_way_does_not_arm_the_census(
         "def test_first():\n    assert True\n", encoding="utf-8"
     )
 
-    stdout = _run(tmp_path, repo, T6_MODULE_SKIP)
+    extra = ()
+    if verifier:
+        python = Path(sys.executable).as_posix()
+        extra = ("--verifier", " ".join([python, "-B", "-m", "pytest", "-q", *verifier]))
+    stdout = _run(tmp_path, repo, T6_MODULE_SKIP, *extra)
 
     assert f"stopped part way ({reason})" in stdout, stdout
     assert "acceptance tests\n" not in stdout
