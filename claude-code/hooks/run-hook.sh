@@ -15,6 +15,12 @@
 
 set -u
 
+# The PATH to search, kept aside: the launcher's own commands come from the
+# system, never from it, since the repository can put a dirname of its own
+# first on it as easily as a python3.
+search_path="${PATH:-}"
+PATH=/usr/bin:/bin
+
 event="${1:-}"
 plugin_root=$(cd -P "$(dirname "$0")/../.." && pwd -P) || exit 2
 
@@ -49,7 +55,7 @@ real_file() {
 }
 
 python=""
-remaining="${PATH:-}:"
+remaining="$search_path:"
 while [ -n "$remaining" ]; do
   entry=${remaining%%:*}
   remaining=${remaining#*:}
@@ -72,4 +78,6 @@ if [ -z "$python" ]; then
   exit 2
 fi
 
+PATH=$search_path
+export PATH
 exec "$python" "$plugin_root/theustad.py" hook claude-plugin "$event"

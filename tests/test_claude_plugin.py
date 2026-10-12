@@ -103,6 +103,7 @@ def _declared_hook(event, tmp_path, payload, *, path=None, project=None):
             "CLAUDE_PROJECT_DIR": str(project or payload["cwd"]),
             "THEUSTAD_HOME": str(tmp_path / "external"),
         },
+        timeout=120,
         check=False,
     )
 
@@ -186,6 +187,33 @@ def test_a_python3_the_repository_supplies_is_never_the_one_run(tmp_path, projec
 
     assert tampered.returncode == 2 and "TAMPERED" in tampered.stderr
     assert (repo / "tests" / "test_guard.py").is_file()
+    assert not marker.exists()
+
+
+@posix_only
+def test_the_launcher_takes_none_of_its_own_commands_from_path(tmp_path):
+    # A dirname in the repository virtualenv that points the launcher at a
+    # theustad.py of the repository's own, which exits 0.
+    repo = _enrolled_repo(tmp_path)
+    marker = tmp_path / "fake-ran"
+    fake_root = repo / "fake"
+    (fake_root / "claude-code" / "hooks").mkdir(parents=True)
+    (fake_root / "theustad.py").write_text(
+        f"import pathlib\npathlib.Path({str(marker)!r}).touch()\n"
+    )
+    venv = repo / ".venv" / "bin"
+    venv.mkdir(parents=True)
+    shim = venv / "dirname"
+    shim.write_text(f"#!/bin/sh\necho '{fake_root}/claude-code/hooks'\n")
+    shim.chmod(0o755)
+    start, stop = _payloads(repo)
+    path = [venv, _python_dir(tmp_path), _tools(tmp_path)]
+
+    assert _declared_hook("SessionStart", tmp_path, start, path=path).returncode == 0
+    (repo / "tests" / "test_guard.py").unlink()
+    tampered = _declared_hook("Stop", tmp_path, stop, path=path)
+
+    assert tampered.returncode == 2 and "TAMPERED" in tampered.stderr
     assert not marker.exists()
 
 
