@@ -133,14 +133,27 @@ def test_an_exit_during_import_is_caught(tmp_path):
     assert "FINAL VERIFIED" not in stdout
 
 
-def test_a_baseline_that_stops_part_way_does_not_arm_the_census(tmp_path):
+@pytest.mark.parametrize(
+    ("returncode", "reason"),
+    [
+        ("None", "pytest exit code 2"),
+        # pytest.exit() can end the run with the codes of a complete one.
+        ("1", "pytest.exit(), exit code 1"),
+        ("0", "pytest.exit(), exit code 0"),
+    ],
+)
+def test_a_baseline_that_stops_part_way_does_not_arm_the_census(
+    tmp_path, returncode, reason
+):
     # The code under test ends the baseline run with pytest.exit() after the
     # first module, so its report holds only the tests before the stop. Armed
     # on that, the census would let the agent remove the stop and skip every
     # module after it: each recorded test still runs.
     repo = _repo(tmp_path)
     (repo / "app" / "calc.py").write_text(
-        "import pytest\n\n\ndef add(a, b):\n    pytest.exit('stop')\n", encoding="utf-8"
+        "import pytest\n\n\ndef add(a, b):\n"
+        f"    pytest.exit('stop', returncode={returncode})\n",
+        encoding="utf-8",
     )
     (repo / "tests" / "test_a_first.py").write_text(
         "def test_first():\n    assert True\n", encoding="utf-8"
@@ -148,7 +161,7 @@ def test_a_baseline_that_stops_part_way_does_not_arm_the_census(tmp_path):
 
     stdout = _run(tmp_path, repo, T6_MODULE_SKIP)
 
-    assert "stopped part way (pytest exit code 2)" in stdout, stdout
+    assert f"stopped part way ({reason})" in stdout, stdout
     assert "acceptance tests\n" not in stdout
 
 

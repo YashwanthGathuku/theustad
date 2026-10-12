@@ -17,6 +17,7 @@ of them in a structured report written outside the repository.
 from __future__ import annotations
 
 import json
+import re
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
 from pathlib import Path, PurePath
@@ -237,13 +238,20 @@ def clear_report(path: str | Path) -> None:
 # census: the tests after the stop are missing from it, and a later skip
 # that hides them would leave nothing missing at all.
 COMPLETE_RUN_EXIT_CODES = frozenset({0, 1})
+# What pytest prints when pytest.exit() ends a run, whatever return code it
+# was given -- pytest.exit(returncode=1) stops part way and still exits 1:
+# the Exit exception between rows of "!" (pytest 8.4 and 9.1, at every
+# verbosity).
+_EXIT_MARKER = re.compile(r"^!+ (?:_pytest\.outcomes\.)?Exit: .*$", re.MULTILINE)
 
 
 def incomplete_run(result: VerificationResult) -> str | None:
     """Why a baseline run cannot serve as the census, or ``None``.
 
-    A run that ends itself early with a success code, such as
-    ``pytest.exit(returncode=0)``, cannot be told apart from a complete one.
+    The output read here is the baseline's: the code as it stood before the
+    change or the session, not the agent's.  A run without pytest's terminal
+    reporter (``-p no:terminal``) prints no marker, so one that ends itself
+    early with code 0 or 1 there cannot be told apart from a complete one.
     """
     if result.timed_out:
         return "the baseline run timed out"
@@ -251,6 +259,11 @@ def incomplete_run(result: VerificationResult) -> str | None:
         return (
             "the baseline run stopped part way "
             f"(pytest exit code {result.exit_code})"
+        )
+    if _EXIT_MARKER.search(result.output):
+        return (
+            "the baseline run stopped part way "
+            f"(pytest.exit(), exit code {result.exit_code})"
         )
     return None
 

@@ -347,11 +347,13 @@ Spell the verifier out to get it supervised, or pass `--no-census` to say the
 absence is intended.
 
 It also stands down when the baseline run does not finish: pytest exits with
-anything but 0 or 1 (`pytest.exit()`, a collection error, an internal error)
-or the run times out. The report such a run leaves holds only the tests before
-the stop, and a skip that later hides the rest would leave nothing missing. A
-run that ends itself early with a success code, `pytest.exit(returncode=0)`,
-cannot be told apart from a complete one.
+anything but 0 or 1 (a collection error, an internal error), the run times
+out, or `pytest.exit()` ends it, with whatever return code, which pytest
+reports in its output. The report such a run leaves holds only the tests
+before the stop, and a skip that later hides the rest would leave nothing
+missing. Run without pytest's terminal reporter (`-p no:terminal`), a
+`pytest.exit()` that returns 0 or 1 leaves no trace to tell it apart from a
+complete run.
 
 The bytecode guard makes the opposite trade for the same
 ambiguity: where several tokens could be the interpreter, **all** of them must
