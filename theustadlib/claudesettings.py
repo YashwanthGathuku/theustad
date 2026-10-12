@@ -22,6 +22,12 @@ from .verifier import is_python_interpreter
 
 
 HOOK_EVENTS = ("SessionStart", "Stop")
+# What every installed hook passes its interpreter. -E ignores PYTHON*
+# variables: a host started with PYTHONPATH into the repository would let it
+# shadow json, or any module TheUstad imports, with one that exits 0 before
+# TheUstad runs. -s leaves out the user's site-packages for the same reason.
+# Not -I, which also drops the script's directory, where theustadlib lives.
+INTERPRETER_FLAGS = ("-E", "-s")
 # One ceiling for every enrolled repository. Enrollment holds each verifier
 # deadline, plus its margin, below it, so an installed handler can never be
 # cancelled by the host while a verifier is still entitled to run -- and the
@@ -141,18 +147,25 @@ def runnable(
         argv = shlex.split(handler["command"])
     except (KeyError, TypeError, ValueError):
         return False
-    # Exactly the shape ``handler`` writes. Anything before theustad.py can
-    # stop it running -- ``python -c pass theustad.py ...`` runs only
-    # ``pass`` -- and anything but Python there never runs it at all.
-    if len(argv) == 9 and argv[:4] == ["test", "-e", argv[5], "&&"]:
-        argv = argv[4:]  # the guard `command` writes for unbounded hosts
+    # Exactly the shape ``handler`` writes: the interpreter, its
+    # INTERPRETER_FLAGS, theustad.py. Any other flag there can stop it
+    # running -- ``python -c pass theustad.py ...`` runs only ``pass`` -- or
+    # let the environment decide what it imports, and anything but Python
+    # there never runs it at all.
+    guarded = None
+    if len(argv) > 4 and argv[:2] == ["test", "-e"] and argv[3] == "&&":
+        guarded, argv = argv[2], argv[4:]  # the guard `command` writes for unbounded hosts
+    flags = len(INTERPRETER_FLAGS)
     if (
-        len(argv) != 5
+        len(argv) != flags + 5
         or not is_python_interpreter(argv[0])
-        or argv[2:4] != ["hook", vendor]
+        or tuple(argv[1 : flags + 1]) != INTERPRETER_FLAGS
+        or argv[flags + 2 : flags + 4] != ["hook", vendor]
     ):
         return False
-    interpreter, cli = argv[0], argv[1]
+    interpreter, cli = argv[0], argv[flags + 1]
+    if guarded is not None and guarded != cli:
+        return False
     if not os.path.isabs(interpreter):
         if os.path.dirname(interpreter):
             return False
@@ -219,7 +232,7 @@ GUARDED_VENDORS = frozenset({"codex"})
 
 
 def command(python: str, cli: str, event: str, vendor: str = "claude") -> str:
-    invocation = shlex.join([python, cli, "hook", vendor, event])
+    invocation = shlex.join([python, *INTERPRETER_FLAGS, cli, "hook", vendor, event])
     if vendor in GUARDED_VENDORS:
         return f"{shlex.join(['test', '-e', cli])} && {invocation}"
     return invocation

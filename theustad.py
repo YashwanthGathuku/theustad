@@ -747,7 +747,7 @@ def _claude_hook_settings(hook_timeout: float) -> dict[str, Any]:
             "hooks": [
                 {
                     "type": "command",
-                    "command": shlex.join([python, cli, "hook", "claude", event]),
+                    "command": claudesettings.command(python, cli, event),
                     "timeout": timeout,
                 }
             ]

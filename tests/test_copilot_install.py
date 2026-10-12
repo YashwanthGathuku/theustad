@@ -38,7 +38,8 @@ def test_install_writes_a_hooks_file_of_its_own(copilot_home, capsys):
     for event, (handler,) in found.items():
         # Copilot bounds Stop continuations itself, so no guard in front.
         argv = shlex.split(handler["command"])
-        assert argv[-3:] == ["hook", "copilot", event] and len(argv) == 5
+        assert argv[-3:] == ["hook", "copilot", event]
+        assert tuple(argv[1:-4]) == claudesettings.INTERPRETER_FLAGS
         assert handler["timeout"] == claudesettings.HANDLER_TIMEOUT
         assert claudesettings.runnable(handler, vendor="copilot")
     assert not claudesettings.user_settings_path().exists()

@@ -27,9 +27,10 @@ This writes TheUstad's own hooks file, `~/.copilot/hooks/theustad.json`, or
 every `.json` file in that directory as user-level hooks, so nothing else of
 yours is edited, and a user hook needs no folder trust.
 
-The handlers use the absolute path of the interpreter and of this clone. Keep
-the clone where it is, or run `install-hooks --agent copilot` again from the
-new location. `uninstall-hooks --agent copilot` removes the file.
+The handlers use the absolute path of the interpreter and of this clone, and
+run Python with `-E -s` so no `PYTHON*` variable decides what TheUstad
+imports. Keep the clone where it is, or run `install-hooks --agent copilot`
+again from the new location. `uninstall-hooks --agent copilot` removes the file.
 
 ## 2. Enroll a repository
 

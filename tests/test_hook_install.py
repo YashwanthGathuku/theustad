@@ -39,7 +39,9 @@ def test_install_creates_both_hooks_with_absolute_paths(capsys):
     assert set(handlers) == {"SessionStart", "Stop"}
     for event, [handler] in handlers.items():
         argv = shlex.split(handler["command"])
-        assert Path(argv[0]).is_absolute() and Path(argv[1]).is_absolute()
+        assert Path(argv[0]).is_absolute() and Path(argv[-4]).is_absolute()
+        # -E -s: a PYTHONPATH into the repository must not decide its imports.
+        assert tuple(argv[1:-4]) == claudesettings.INTERPRETER_FLAGS
         assert argv[-3:] == ["hook", "claude", event]
         assert handler["timeout"] == claudesettings.HANDLER_TIMEOUT
     assert "INSTALLED" in capsys.readouterr().out
@@ -414,7 +416,10 @@ def test_plugin_does_not_defer_to_a_handler_inside_the_enrolled_repository(
     repo = _repo(tmp_path)
     (repo / "tools").mkdir()
     vendored = _stub(repo / "tools" / "theustad.py", "")
-    _write_handler([sys.executable, str(vendored), "hook", "claude", "Stop"], timeout=3600)
+    _write_handler(
+        [sys.executable, *claudesettings.INTERPRETER_FLAGS, str(vendored), "hook", "claude", "Stop"],
+        timeout=3600,
+    )
     theustad.main(["enroll", "--repo", str(repo), "--no-census"])
     capsys.readouterr()
 
@@ -491,7 +496,10 @@ def test_enroll_never_calls_hooks_that_enforce_nothing_installed(
     else:
         (repo / "tools").mkdir()
         cli = str(_stub(repo / "tools" / "theustad.py", ""))
-    _write_handler([sys.executable, cli, "hook", "claude", "Stop"], timeout=3600)
+    _write_handler(
+        [sys.executable, *claudesettings.INTERPRETER_FLAGS, cli, "hook", "claude", "Stop"],
+        timeout=3600,
+    )
 
     assert theustad.main(["enroll", "--repo", str(repo), "--no-census"]) == 0
     out = capsys.readouterr().out
@@ -541,3 +549,29 @@ def test_disabled_hooks_are_never_reported_as_installed(tmp_path, monkeypatch, c
 
     theustad.main(["status", "--repo", str(repo)])
     assert "CLAUDE_HOOKS disabled" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name != "posix", reason="hook mode is POSIX-only")
+def test_a_pythonpath_into_the_repository_cannot_answer_for_theustad(tmp_path, monkeypatch):
+    # The host was started with PYTHONPATH pointing into the repository, and
+    # the agent leaves a json.py there that exits 0 the moment it is imported.
+    import subprocess
+
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    repo = _repo(tmp_path)
+    theustad.main(["enroll", "--repo", str(repo), "--no-census"])
+    theustad.main(["install-hooks"])
+    (repo / "json.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+    [stop] = claudesettings.installed_handlers(
+        claudesettings.read_settings(settings_file())
+    )["Stop"]
+
+    completed = subprocess.run(
+        stop["command"], shell=True, input=json.dumps(_stop_payload(repo)),
+        capture_output=True, text=True, cwd=repo,
+        env={**os.environ, "PYTHONPATH": str(repo)}, timeout=120, check=False,
+    )
+
+    # No SessionStart ran, so TheUstad itself blocks; the stub would exit 0.
+    assert completed.returncode == hookadapter.BLOCK, completed.stderr
+    assert "no protected-input baseline" in completed.stderr

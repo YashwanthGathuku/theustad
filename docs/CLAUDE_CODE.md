@@ -56,7 +56,10 @@ result without writing it.
 
 The handlers use the absolute path of the interpreter and of this clone, so
 keep the clone where it is. If you move it, run `install-hooks` again from
-the new location.
+the new location. They run Python with `-E -s`, so `PYTHONPATH` and the
+other `PYTHON*` variables, which could point into the repository, decide
+nothing TheUstad imports. A handler installed before that is reported as
+`stale`; run `install-hooks` again.
 
 If both the plugin and settings hooks are installed, the plugin's copy stands
 down and the settings hooks do the work, so one session is never verified

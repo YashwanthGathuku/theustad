@@ -80,4 +80,6 @@ fi
 
 PATH=$search_path
 export PATH
-exec "$python" "$plugin_root/theustad.py" hook claude-plugin "$event"
+# -E and -s, as for every installed hook: a PYTHONPATH into the repository
+# would otherwise let it shadow a module TheUstad imports.
+exec "$python" -E -s "$plugin_root/theustad.py" hook claude-plugin "$event"

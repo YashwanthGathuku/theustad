@@ -58,7 +58,8 @@ def test_install_writes_guarded_user_hooks_and_leaves_claude_alone(codex_home, c
     assert set(found) == {"SessionStart", "Stop"}
     for event, (handler,) in found.items():
         argv = shlex.split(handler["command"])
-        assert argv[:4] == ["test", "-e", argv[5], "&&"]
+        assert argv[:4] == ["test", "-e", argv[-4], "&&"]
+        assert tuple(argv[5:-4]) == claudesettings.INTERPRETER_FLAGS
         assert argv[-3:] == ["hook", "codex", event]
         assert handler["timeout"] == claudesettings.HANDLER_TIMEOUT
         assert claudesettings.runnable(handler, vendor="codex")

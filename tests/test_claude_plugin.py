@@ -83,7 +83,7 @@ def _python_dir(tmp_path):
     return found
 
 
-def _declared_hook(event, tmp_path, payload, *, path=None, project=None):
+def _declared_hook(event, tmp_path, payload, *, path=None, project=None, environment=()):
     """Run a hook exactly as the manifest declares it."""
     [group] = PLUGIN["hooks"][event]
     [handler] = group["hooks"]
@@ -102,6 +102,7 @@ def _declared_hook(event, tmp_path, payload, *, path=None, project=None):
             "CLAUDE_PLUGIN_ROOT": str(ROOT),
             "CLAUDE_PROJECT_DIR": str(project or payload["cwd"]),
             "THEUSTAD_HOME": str(tmp_path / "external"),
+            **dict(environment),
         },
         timeout=120,
         check=False,
@@ -215,6 +216,21 @@ def test_the_launcher_takes_none_of_its_own_commands_from_path(tmp_path):
 
     assert tampered.returncode == 2 and "TAMPERED" in tampered.stderr
     assert not marker.exists()
+
+
+@posix_only
+def test_a_pythonpath_into_the_repository_cannot_answer_for_the_plugin(tmp_path):
+    repo = _enrolled_repo(tmp_path)
+    (repo / "json.py").write_text("raise SystemExit(0)\n")
+    _, stop = _payloads(repo)
+
+    blocked = _declared_hook(
+        "Stop", tmp_path, stop, environment={"PYTHONPATH": str(repo)}
+    )
+
+    # No SessionStart ran, so TheUstad itself blocks; the stub would exit 0.
+    assert blocked.returncode == 2
+    assert "no protected-input baseline" in blocked.stderr
 
 
 @posix_only

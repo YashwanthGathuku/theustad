@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import theustad
-from theustadlib import enrollment
+from theustadlib import claudesettings, enrollment
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -33,7 +33,8 @@ def test_enroll_writes_fixed_policy_and_absolute_hook_commands(
         command = settings["hooks"][event][0]["hooks"][0]["command"]
         argv = shlex.split(command)
         assert Path(argv[0]).is_absolute()
-        assert Path(argv[1]).is_absolute()
+        assert tuple(argv[1:3]) == claudesettings.INTERPRETER_FLAGS
+        assert Path(argv[3]).is_absolute()
         assert argv[-3:] == ["hook", "claude", event]
 
 
