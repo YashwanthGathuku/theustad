@@ -16,8 +16,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/theustad.py", "hook", "claude-plugin", "SessionStart"],
+            "command": "/bin/sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/claude-code/hooks/run-hook.sh", "SessionStart"],
             "timeout": 3600
           }
         ]
@@ -28,8 +28,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/theustad.py", "hook", "claude-plugin", "Stop"],
+            "command": "/bin/sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/claude-code/hooks/run-hook.sh", "Stop"],
             "timeout": 3600
           }
         ]

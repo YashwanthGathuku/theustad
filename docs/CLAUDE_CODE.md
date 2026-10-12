@@ -29,7 +29,12 @@ tracks the repository; to stay on one reviewed commit, add the marketplace as
 `YashwanthGathuku/theustad@<commit>`.
 
 The plugin adds the two hooks and one read-only skill, `/theustad:status`.
-Its hooks run `python3` from your `PATH`, which must be Python 3.10 or newer.
+Its hooks run the first `python3` on your `PATH` that lies outside the
+project and the git repository around it, which must be Python 3.10 or newer.
+A `python3` inside the repository, such as an activated `.venv` there, is the
+agent's to replace, so it is passed over; one that links to a Python outside
+is followed, and that Python runs instead. With none outside, every Stop is
+blocked with a message saying so.
 
 ### Option B: settings hooks from a clone
 
