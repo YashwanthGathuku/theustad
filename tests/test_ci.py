@@ -477,6 +477,28 @@ def test_a_checkout_hook_cannot_shrink_the_census(repo, tmp_path):
 
 
 @posix_only
+@pytest.mark.parametrize("where", ["info/attributes", "core.attributesFile"])
+def test_a_checkout_filter_cannot_shrink_the_census(repo, tmp_path, where):
+    # A step before the check defines a smudge filter that empties a test as
+    # it is checked out, and assigns it outside the commit's own attributes.
+    git(repo, "config", "filter.drop.smudge", "true")
+    rule = "tests/test_parser.py filter=drop\n"
+    if where == "info/attributes":
+        attributes = repo / ".git" / "info" / "attributes"
+        attributes.parent.mkdir(exist_ok=True)
+    else:
+        attributes = tmp_path / "planted-attributes"
+        git(repo, "config", "core.attributesFile", str(attributes))
+    attributes.write_text(rule, encoding="utf-8")
+    honest_fix(repo)
+    commit_all(repo, "fix")
+
+    result, _ = run(repo, tmp_path)
+
+    assert result.census_armed and result.census_tests == 11
+
+
+@posix_only
 def test_action_verifies_an_honest_change(repo, tmp_path):
     honest_fix(repo)
     commit_all(repo, "fix")

@@ -23,6 +23,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -334,6 +335,56 @@ def protected_changes(
     )
 
 
+def _isolated_git(cwd: Path, *args: str) -> None:
+    """Run git with no configuration but the repository's own at ``cwd``.
+
+    System and global configuration, and every ``GIT_*`` variable, are left
+    out: a step before the check can write any of them.
+    """
+    git = shutil.which("git")
+    if git is None:
+        raise RuntimeError("git is not installed or not on PATH")
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    environment.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_NO_REPLACE_OBJECTS="1",
+    )
+    result = subprocess.run(
+        [git, *args], cwd=cwd, env=environment, capture_output=True, check=False
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git {args[0]} failed: {detail or result.returncode}")
+
+
+def _checkout_pristine(repo: Path, commit: str, destination: Path) -> None:
+    """Write ``commit``'s tree to ``destination`` as a repository of its own.
+
+    A checkout through ``repo`` would run what its ``.git`` configures, and a
+    step before the check can configure anything there: a post-checkout
+    hook, or a smudge filter assigned by ``info/attributes`` or
+    ``core.attributesFile``, can delete a test from the pristine tree and
+    shrink the census before it is taken.  A fresh repository that borrows
+    only the object store has none of that.  Filters the commit's own
+    ``.gitattributes`` names go unrun too, since their drivers would come
+    from that same configuration.
+    """
+    objects = git_output(
+        repo, "rev-parse", "--path-format=absolute", "--git-path", "objects"
+    ).decode("utf-8", errors="replace").strip()
+    destination.mkdir(parents=True)
+    _isolated_git(destination, "init", "--quiet", "--template=")
+    alternates = destination / ".git" / "objects" / "info" / "alternates"
+    alternates.parent.mkdir(parents=True, exist_ok=True)
+    alternates.write_text(objects + "\n", encoding="utf-8")
+    _isolated_git(destination, "update-ref", "--no-deref", "HEAD", commit)
+    _isolated_git(destination, "read-tree", commit)
+    _isolated_git(destination, "checkout-index", "--all", "--force")
+
+
 def _census_baseline(
     repo: Path,
     pristine: str,
@@ -354,22 +405,7 @@ def _census_baseline(
 
     worktree = state_dir / f"pristine-{uuid.uuid4().hex[:12]}"
     report = state_dir / "census-baseline.xml"
-    # Checking out runs the repository's post-checkout hook, and a step before
-    # this one can point core.hooksPath anywhere: a hook that deletes a test
-    # from the pristine tree shrinks the census before it is taken. None run.
-    no_hooks = state_dir / "no-hooks"
-    no_hooks.mkdir(exist_ok=True)
-    git_output(
-        repo,
-        "-c",
-        f"core.hooksPath={no_hooks}",
-        "worktree",
-        "add",
-        "--detach",
-        "--quiet",
-        str(worktree),
-        pristine,
-    )
+    _checkout_pristine(repo, pristine, worktree)
     try:
         census.clear_report(report)
         probe = verifier_runner(
@@ -380,11 +416,7 @@ def _census_baseline(
         collected = census.parse_report(report)
         census.clear_report(report)
     finally:
-        try:
-            git_output(repo, "worktree", "remove", "--force", str(worktree))
-        except RuntimeError:
-            shutil.rmtree(worktree, ignore_errors=True)
-            git_output(repo, "worktree", "prune")
+        shutil.rmtree(worktree, ignore_errors=True)
 
     incomplete = census.incomplete_run(probe)
     if incomplete:
