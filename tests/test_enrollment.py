@@ -112,6 +112,26 @@ def test_policy_respects_claude_retry_ceiling(tmp_path, max_blocks):
 def test_hook_defaults_protect_project_hook_configuration():
     assert ".claude/settings.json" in enrollment.HOOK_PATTERNS
     assert ".claude/settings.local.json" in enrollment.HOOK_PATTERNS
+    assert ".gemini/settings.json" in enrollment.HOOK_PATTERNS
+
+
+def test_a_custom_protection_set_still_protects_the_hosts_settings(tmp_path):
+    # A session that can write .claude/settings.json or .gemini/settings.json
+    # unseen can switch every hook off for the next one, and end cleanly.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    policy = enrollment.Policy(
+        repo=str(repo), verifier_argv=("pytest",), patterns=("tests/**",)
+    )
+
+    assert policy.patterns[0] == "tests/**"
+    assert set(enrollment.HOST_SETTINGS_PATTERNS) <= set(policy.patterns)
+    # A policy saved before this, with its own set, gets them when read back.
+    stored = {**policy.to_dict(), "patterns": ["tests/**"]}
+    assert set(enrollment.HOST_SETTINGS_PATTERNS) <= set(
+        enrollment.Policy.from_dict(stored).patterns
+    )
 
 
 @pytest.mark.parametrize(

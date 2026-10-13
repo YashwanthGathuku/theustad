@@ -29,14 +29,16 @@ MAX_CLAUDE_BLOCKS = 7
 # sit strictly below the hook timeout, with room for TheUstad's own work.
 MIN_HOOK_MARGIN = 15.0
 _MARGIN_TOLERANCE = 1e-6
-HOOK_PATTERNS = (
-    *DEFAULT_PATTERNS,
-    # Each host's repository settings can switch hooks off for the next
-    # session: Claude Code's disableAllHooks, Gemini CLI's hooksConfig.
+# Each host's repository settings can switch hooks off for the next session:
+# Claude Code's disableAllHooks, Gemini CLI's hooksConfig.  Every policy
+# protects them, whatever patterns it names, or a session could turn
+# TheUstad off for the next one and still end cleanly itself.
+HOST_SETTINGS_PATTERNS = (
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".gemini/settings.json",
 )
+HOOK_PATTERNS = (*DEFAULT_PATTERNS, *HOST_SETTINGS_PATTERNS)
 
 
 def home() -> Path:
@@ -171,7 +173,11 @@ class Policy:
         canonical = str(_canonical_repo(self.repo, strict=False))
         object.__setattr__(self, "repo", canonical)
         object.__setattr__(self, "verifier_argv", tuple(self.verifier_argv))
-        object.__setattr__(self, "patterns", tuple(self.patterns))
+        object.__setattr__(
+            self,
+            "patterns",
+            tuple(dict.fromkeys((*self.patterns, *HOST_SETTINGS_PATTERNS))),
+        )
         if not self.verifier_argv or not all(
             isinstance(item, str) and item for item in self.verifier_argv
         ):

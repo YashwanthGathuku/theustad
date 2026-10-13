@@ -190,8 +190,11 @@ def test_enroll_refuses_a_deadline_geminis_default_would_cancel(tmp_path, gemini
     assert enrollment.load_policy(repo) is None
 
 
-def test_enrollment_protects_the_repository_gemini_settings(tmp_path):
+@pytest.mark.parametrize("protect", [(), ("--protect", "tests/**")])
+def test_enrollment_protects_the_repository_gemini_settings(tmp_path, protect):
+    # A custom set too: the file can switch every hook off for the next session.
     repo = _repo(tmp_path)
-    theustad.main(["enroll", "--repo", str(repo), "--no-census"])
+    theustad.main(["enroll", "--repo", str(repo), "--no-census", *protect])
 
-    assert ".gemini/settings.json" in enrollment.load_policy(repo).patterns
+    patterns = enrollment.load_policy(repo).patterns
+    assert ".gemini/settings.json" in patterns and ".claude/settings.json" in patterns

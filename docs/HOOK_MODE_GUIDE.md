@@ -124,7 +124,10 @@ inputs:
 ```
 
 Only the user chooses these enrollment arguments. Hook invocations refuse
-them. The policy is stored under `~/.theustad/enrollments/`; a session receives
+them. Whatever `--protect` names, the hosts' own repository settings
+(`.claude/settings.json`, `.claude/settings.local.json`,
+`.gemini/settings.json`) stay protected: each can switch hooks off for the
+next session. The policy is stored under `~/.theustad/enrollments/`; a session receives
 a frozen copy so re-enrollment cannot change an active session.
 
 ## 5. Install the two Claude Code hooks
