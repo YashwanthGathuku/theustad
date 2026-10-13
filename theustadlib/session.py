@@ -44,6 +44,15 @@ REPLY_FORMATS = ("codex-json", "text")
 # How much of a text reply is read for completion claims: enough for any
 # final message, bounded so a CLI that streams a log cannot grow it forever.
 TEXT_REPLY_LIMIT = 64_000
+# Lines read but not yet handled.  A full queue makes the readers wait, and
+# the agent's writes with them, instead of buffering a noisy agent's output
+# in memory.
+QUEUE_LINES = 256
+# After the agent exits, its last output is still in the pipes and the queue,
+# a few hundred kilobytes at most.  A process outside its group can hold the
+# pipes open, so reading stops after a second with nothing new, or after
+# SETTLE_SECONDS in all.
+SETTLE_SECONDS = 3.0
 
 LineSink = Callable[[str], None]
 
@@ -75,11 +84,19 @@ def _read_lines(
     """
     try:
         for line in iter(lambda: stream.readline(limit), ""):
-            if stop is not None and stop.is_set():
-                break
-            lines.put((name, line))
+            while True:
+                if stop is not None and stop.is_set():
+                    return
+                try:
+                    lines.put((name, line), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
     finally:
-        lines.put((name, None))
+        try:
+            lines.put_nowait((name, None))
+        except queue.Full:
+            pass  # nothing is reading any more
 
 
 def _group_exists(process_group: int) -> bool:
@@ -266,7 +283,7 @@ class AgentSession:
             _terminate_process_group(process)
             raise RuntimeError("agent output pipe was not created")
 
-        lines: queue.Queue[tuple[str, str | None]] = queue.Queue()
+        lines: queue.Queue[tuple[str, str | None]] = queue.Queue(maxsize=QUEUE_LINES)
         # Codex's JSON events must be read whole to be parsed; a text reply
         # is read in pieces no longer than the reply is kept.
         limit = TEXT_REPLY_LIMIT if text_reply else -1
@@ -312,6 +329,7 @@ class AgentSession:
             if agent_text is not None:
                 self.last_agent_message = agent_text
 
+        open_streams = len(readers)
         try:
             # Until the agent exits: a process it leaves behind can keep its
             # pipes open, and printing, for ever.
@@ -324,16 +342,29 @@ class AgentSession:
                     name, line = lines.get(timeout=min(0.05, remaining))
                 except queue.Empty:
                     continue
-                if line is not None:
+                if line is None:
+                    open_streams -= 1
+                else:
                     consume(name, line)
         finally:
             normal_exit_code = process.poll()
             _terminate_process_group(process)
 
-        for reader in readers:
-            reader.join(timeout=1)
-        # What was read by now, and no more: a process outside the group can
-        # still be writing, and the readers stop queueing it.
+        # The rest of what the agent wrote is still in its pipes: read it
+        # until both close, or the agent's leftovers have surely been read.
+        settled = time.monotonic() + SETTLE_SECONDS
+        idle_until = time.monotonic() + 1
+        while open_streams and time.monotonic() < min(idle_until, settled):
+            try:
+                name, line = lines.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            idle_until = time.monotonic() + 1
+            if line is None:
+                open_streams -= 1
+            else:
+                consume(name, line)
+        # Then the readers stop queueing, and what they had queued is taken.
         stop.set()
         for _ in range(lines.qsize()):
             try:
@@ -342,6 +373,8 @@ class AgentSession:
                 break
             if line is not None:
                 consume(name, line)
+        for reader in readers:
+            reader.join(timeout=0.2)
 
         if text_reply:
             self.last_agent_message = reply.strip() or None

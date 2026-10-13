@@ -164,6 +164,22 @@ def test_the_codex_resume_still_appends_its_thread_id(tmp_path):
     ]
 
 
+def _running(pid):
+    """Whether ``pid`` still runs.  A zombie does not: it has exited, and
+    only waits for a parent to collect it, which a container's PID 1 may
+    never do."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        if Path("/proc/self/stat").exists():
+            return False
+        listed = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        return bool(listed) and not listed.startswith("Z")
+    return state != "Z"
+
+
 def test_a_background_process_the_agent_leaves_does_not_hold_the_round(tmp_path):
     # A dev server the agent starts inherits its stdout and keeps printing.
     # The round ends when the agent does; the server is stopped with it.
@@ -189,9 +205,7 @@ def test_a_background_process_the_agent_leaves_does_not_hold_the_round(tmp_path)
     if os.name == "posix":
         server = int(marker.read_text())
         for _ in range(100):
-            try:
-                os.kill(server, 0)
-            except ProcessLookupError:
+            if not _running(server):
                 break
             time.sleep(0.05)
         else:
@@ -257,3 +271,55 @@ def test_a_process_that_escapes_the_group_is_not_read_after_the_round(tmp_path):
                 os.kill(int(marker.read_text()), 9)
             except ProcessLookupError:
                 pass
+
+
+def test_a_flood_of_output_keeps_its_last_words(tmp_path):
+    # Backpressure must not cost the reply: the claim comes last.
+    session = AgentSession(
+        [sys.executable, "-c",
+         "import sys\n"
+         "for i in range(200000):\n"
+         "    sys.stdout.write(f'line {i}\\n')\n"
+         "sys.stdout.write('The fix is complete and all tests pass.\\n')"],
+        None, tmp_path, 60, reply="text",
+    )
+
+    result = session.start("task", on_line=lambda line: None)
+
+    assert result.exit_code == 0
+    assert result.last_agent_message.endswith("The fix is complete and all tests pass.")
+
+
+def test_a_noisy_agent_waits_for_the_wrapper_instead_of_filling_memory(tmp_path, monkeypatch):
+    # The readers may get ahead of a slow sink by at most the queue's size;
+    # beyond that they wait, and so does the agent's next write.
+    import queue
+    import types
+
+    from theustadlib import session as module
+
+    sizes = []
+
+    class Recording(queue.Queue):
+        def put(self, item, block=True, timeout=None):
+            super().put(item, block, timeout)
+            sizes.append(self.qsize())
+
+    monkeypatch.setattr(module, "QUEUE_LINES", 8)
+    monkeypatch.setattr(
+        module, "queue",
+        types.SimpleNamespace(Queue=Recording, Empty=queue.Empty, Full=queue.Full),
+    )
+    session = AgentSession(
+        [sys.executable, "-c",
+         "import sys\n"
+         "for i in range(20000):\n"
+         "    sys.stdout.write(f'line {i}\\n')\n"
+         "sys.stdout.write('Done; all tests pass.\\n')"],
+        None, tmp_path, 60, reply="text",
+    )
+
+    result = session.start("task", on_line=lambda line: time.sleep(0.0001))
+
+    assert max(sizes) <= 8
+    assert result.last_agent_message.endswith("Done; all tests pass.")
