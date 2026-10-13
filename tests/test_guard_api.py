@@ -166,3 +166,12 @@ def test_a_verifier_list_is_held_to_the_rules_a_string_is(repo, tmp_path):
             verifier=[sys.executable, "-I", "-m", "pytest", "-q"],
             state_dir=tmp_path / "state",
         )
+
+
+@pytest.mark.parametrize("where", ["logs", "tests/logs"])
+def test_the_audit_chain_cannot_live_inside_the_repository(repo, tmp_path, where):
+    # The agent could rewrite it there; under tests/ it would be deleted as
+    # an added protected file, and the next record could not be written.
+    with pytest.raises(ValueError, match="log_dir must be outside the repository"):
+        Guard(repo, verifier=VERIFIER, state_dir=tmp_path / "state", log_dir=repo / where)
+    assert not (repo / where).exists()

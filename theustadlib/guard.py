@@ -193,7 +193,8 @@ class Guard:
     (glob patterns relative to the repository); they default to the tests and
     test configuration.  ``census=False`` skips recording which tests exist.
     State and the audit chain go to a new temporary directory unless
-    ``state_dir`` names one; it must be outside the repository.
+    ``state_dir`` names one, or ``log_dir`` for the chain; both must be
+    outside the repository.
     """
 
     def __init__(
@@ -244,6 +245,11 @@ class Guard:
         self.log_dir = (
             Path(log_dir).resolve() if log_dir is not None else self.state_dir / "logs"
         )
+        # The agent works in the repository: a chain there is one it could
+        # rewrite, and one under a protected path is deleted with the rest of
+        # what was added there when the protected files are restored.
+        if self.log_dir == self.repo or self.repo in self.log_dir.parents:
+            raise ValueError("log_dir must be outside the repository")
         self.timeout = timeout
         self.with_census = census
         self.verifier_runner = verifier_runner

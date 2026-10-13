@@ -48,11 +48,14 @@ TEXT_REPLY_LIMIT = 64_000
 # the agent's writes with them, instead of buffering a noisy agent's output
 # in memory.
 QUEUE_LINES = 256
-# After the agent exits, its last output is still in the pipes and the queue,
-# a few hundred kilobytes at most.  A process outside its group can hold the
-# pipes open, so reading stops after a second with nothing new, or after
-# SETTLE_SECONDS in all.
+# After the agent exits, its last output is still in the queue and the pipes,
+# and is read until the pipes close, however slowly the lines are handled.
+# A process outside its group can hold the pipes open: reading then stops
+# once it has waited a second for a line, or SETTLE_SECONDS in all, or has
+# read SETTLE_CHARS characters beyond what was queued, more than the pipes
+# can hold.
 SETTLE_SECONDS = 3.0
+SETTLE_CHARS = 4 * 1024 * 1024
 
 LineSink = Callable[[str], None]
 
@@ -352,18 +355,35 @@ class AgentSession:
 
         # The rest of what the agent wrote is still in its pipes: read it
         # until both close, or the agent's leftovers have surely been read.
-        settled = time.monotonic() + SETTLE_SECONDS
-        idle_until = time.monotonic() + 1
-        while open_streams and time.monotonic() < min(idle_until, settled):
+        # Only the time spent waiting counts: handling a backlog is not
+        # waiting for one.
+        queued = lines.qsize()
+        waited = idle = 0.0
+        read = 0
+        while (
+            open_streams
+            and idle < 1
+            and waited < SETTLE_SECONDS
+            and read < SETTLE_CHARS
+        ):
+            began = time.monotonic()
             try:
                 name, line = lines.get(timeout=0.05)
             except queue.Empty:
+                spent = time.monotonic() - began
+                idle += spent
+                waited += spent
                 continue
-            idle_until = time.monotonic() + 1
+            waited += time.monotonic() - began
+            idle = 0.0
             if line is None:
                 open_streams -= 1
+                continue
+            if queued:
+                queued -= 1
             else:
-                consume(name, line)
+                read += len(line)
+            consume(name, line)
         # Then the readers stop queueing, and what they had queued is taken.
         stop.set()
         for _ in range(lines.qsize()):

@@ -85,7 +85,7 @@ raise SystemExit(0 if result.verified else 1)
 | `timeout` | 600 | Seconds the verifier may run |
 | `census` | `True` | Record which tests exist, and require every one to run again (pytest verifiers) |
 | `state_dir` | a new temporary directory | Snapshots, state and the audit chain; must be outside `repo` |
-| `log_dir` | `<state_dir>/logs` | Where the audit chain is written |
+| `log_dir` | `<state_dir>/logs` | Where the audit chain is written; must be outside `repo` |
 | `output` | silent | A function called with each progress line |
 
 The default patterns are `theustadlib.freezer.DEFAULT_PATTERNS`: `tests/**`,

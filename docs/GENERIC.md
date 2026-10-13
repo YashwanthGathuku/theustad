@@ -39,7 +39,7 @@ theustad --repo /path/to/project --agent claude --task task.md \
 | `--max-retries N` | 3 | Times the agent is sent back |
 | `--timeout SECONDS` | 600 | For each agent run and each verifier run |
 | `--state-dir DIR` | a new temporary directory | Snapshots and state; keep it outside the repository |
-| `--log DIR` | `<state-dir>/logs` | Where the audit chain is written |
+| `--log DIR` | `<state-dir>/logs` | Where the audit chain is written; keep it outside the repository |
 | `--no-census` | | Skip the test census |
 
 ## Presets

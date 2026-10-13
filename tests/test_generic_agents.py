@@ -323,3 +323,80 @@ def test_a_noisy_agent_waits_for_the_wrapper_instead_of_filling_memory(tmp_path,
 
     assert max(sizes) <= 8
     assert result.last_agent_message.endswith("Done; all tests pass.")
+
+
+def test_a_slow_handler_still_gets_the_agents_last_words(tmp_path, monkeypatch):
+    # The agent exits with thousands of lines still in its pipe.  Handling
+    # them is not waiting for them: however long that takes, the reply,
+    # which comes last, is read.
+    from theustadlib import session as module
+
+    monkeypatch.setattr(module, "SETTLE_SECONDS", 0.3)
+    session = AgentSession(
+        [sys.executable, "-c",
+         "import sys\n"
+         "for i in range(3000):\n"
+         "    sys.stdout.write(f'line {i}\\n')\n"
+         "sys.stdout.write('Done; all tests pass.\\n')"],
+        None, tmp_path, 60, reply="text",
+    )
+
+    result = session.start("task", on_line=lambda line: time.sleep(0.001))
+
+    assert result.exit_code == 0
+    assert result.last_agent_message.endswith("Done; all tests pass.")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a new session is POSIX-only")
+def test_a_process_that_escapes_the_group_and_floods_does_not_hold_the_round(
+    tmp_path, monkeypatch
+):
+    # It never pauses, and its lines are handled more slowly than it writes
+    # them, so the wrapper never waits for one: what it has written runs out.
+    import threading
+
+    from theustadlib import session as module
+
+    monkeypatch.setattr(module, "SETTLE_CHARS", 5_000)
+    marker = tmp_path / "daemon.pid"
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "import subprocess, sys\n"
+        "daemon = subprocess.Popen([sys.executable, '-c', "
+        "'while True:\\n    print(\"tick\", flush=True)'], start_new_session=True)\n"
+        f"open({str(marker)!r}, 'w').write(str(daemon.pid))\n"
+        "print('Done; all tests pass.', flush=True)\n"
+    )
+    session = AgentSession([sys.executable, str(agent)], None, tmp_path, 20, reply="text")
+    results = []
+    round_ = threading.Thread(
+        target=lambda: results.append(
+            session.start("task", on_line=lambda line: time.sleep(0.001))
+        ),
+        daemon=True,
+    )
+    try:
+        round_.start()
+        round_.join(timeout=30)
+        assert not round_.is_alive(), "the round was still reading the flood"
+        assert results[0].exit_code == 0
+    finally:
+        if marker.exists():
+            try:
+                os.kill(int(marker.read_text()), 9)
+            except ProcessLookupError:
+                pass
+
+
+def test_the_wrapper_refuses_an_audit_chain_inside_the_repository(world):
+    tmp_path, repo, agent = world
+    log = tmp_path / "calls.json"
+
+    completed = _wrapper(
+        tmp_path, repo, "--agent", "custom", "--cmd", _command(agent, log, "{task}"),
+        "--log", str(repo / "tests" / "logs"),
+    )
+
+    assert completed.returncode == 2
+    assert "log_dir must be outside the repository" in completed.stderr
+    assert not log.exists()
