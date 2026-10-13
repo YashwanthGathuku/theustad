@@ -20,7 +20,7 @@ from . import census, claudesettings, enrollment, geminisettings, groksettings
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
-from .freezer import Manifest, Tampering, check, freeze, restore, revert
+from .freezer import Manifest, Tampering, check, count_files, freeze, restore, revert
 from .verifier import VerificationResult, run as run_verifier
 
 
@@ -631,9 +631,10 @@ def _tamper_data(stage: str, tampering: Tampering) -> dict[str, Any]:
 
 
 NO_PROTECTED_INPUTS = (
-    "TheUstad WARNING: the enrolled protected patterns matched nothing in "
-    "this repository, so TAMPERED can never be reported for this session. "
-    "Re-run `theustad.py enroll --protect-add ...` against the real test and "
+    "TheUstad WARNING: the enrolled protected patterns matched no test or "
+    "verifier-configuration file in this repository, so nothing stops the "
+    "agent from rewriting the tests this session is judged by. Re-run "
+    "`theustad.py enroll --protect-add ...` against the real test and "
     "verifier-configuration paths."
 )
 
@@ -782,7 +783,8 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     # Both of these are indistinguishable from a real baseline at Stop time,
     # so they have to be said out loud while the session can still be fixed.
     warnings: list[str] = []
-    if not manifest.entries:
+    # The agent settings TheUstad always protects hold no test.
+    if not count_files(manifest, excluding=enrollment.HOST_SETTINGS_PATTERNS):
         audit.append(
             round_number=0,
             kind="warning",

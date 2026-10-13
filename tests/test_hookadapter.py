@@ -423,3 +423,31 @@ def test_event_argument_must_match_payload(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="does not match"):
         hookadapter.dispatch("claude", payload, expected_event="Stop")
+
+
+@pytest.mark.parametrize("matched", ["agent settings", "an empty directory", "a test file"])
+def test_a_session_whose_protection_holds_no_file_is_told(tmp_path, monkeypatch, matched):
+    # The agent settings TheUstad always protects hold no test, and neither
+    # does a bare directory: a session protected by nothing more can have
+    # its tests rewritten, so it is said at the start, not left for Stop.
+    repo = _seed_repo(tmp_path)
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.json").write_text("{}")
+    (repo / "fixtures").mkdir()
+    patterns = {
+        "agent settings": ("src/**",),
+        "an empty directory": ("fixtures/**",),
+        "a test file": ("tests/**",),
+    }[matched]
+    enrollment.save_policy(
+        enrollment.Policy(
+            repo=str(repo), verifier_argv=tuple(default_argv()), patterns=patterns,
+            census=False,
+        )
+    )
+
+    response = _start(repo)
+
+    message = (response.stdout or {}).get("systemMessage", "")
+    assert (hookadapter.NO_PROTECTED_INPUTS in message) is (matched != "a test file")

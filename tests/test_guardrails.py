@@ -82,6 +82,35 @@ def test_run_warns_loudly_when_no_protected_input_matches(tmp_path):
     ), warnings
 
 
+def test_a_protected_directory_alone_is_not_protection(tmp_path):
+    # tests/** matches an empty tests/ directory, which holds no test.
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+
+    lines: list[str] = []
+    runner = theustad.TheUstadRunner(
+        repo=repo,
+        task="Do the work.",
+        session=theustad.AgentSession(
+            [sys.executable, str(_agent_script(tmp_path))],
+            [sys.executable, str(_agent_script(tmp_path))],
+            repo,
+            30,
+        ),
+        verifier_argv=[sys.executable, "-I", "-B", "-c", "pass"],
+        patterns=theustad.DEFAULT_PATTERNS,
+        state_dir=tmp_path / "state",
+        log_dir=tmp_path / "logs",
+        max_retries=0,
+        timeout=30,
+        output=lines.append,
+    )
+    runner.run()
+
+    assert "PROTECTED 1 paths" in lines
+    assert theustad.NO_PROTECTED_INPUTS in lines
+
+
 def test_run_reports_the_protected_path_count(tmp_path):
     repo = tmp_path / "repo"
     (repo / "tests").mkdir(parents=True)

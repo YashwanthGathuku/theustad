@@ -506,6 +506,20 @@ def restore(repo: str | os.PathLike[str], manifest: Manifest) -> None:
         )
 
 
+def count_files(manifest: Manifest, excluding: Iterable[str] = ()) -> int:
+    """Protected regular files, leaving out any ``excluding`` matches.
+
+    A directory entry protects no content of its own: a pattern that matched
+    only an empty ``tests/`` protects nothing the verdict depends on.
+    """
+    skip = _normalize_patterns(excluding)
+    return sum(
+        1
+        for path, entry in manifest.entries.items()
+        if entry.file_type == "file" and not _matches(path, skip)
+    )
+
+
 def revert(repo: str | os.PathLike[str], manifest: Manifest) -> Tampering:
     """Put the protected paths back as frozen, and say what had changed."""
     changed = check(repo, manifest)

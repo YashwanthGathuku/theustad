@@ -39,6 +39,7 @@ from theustadlib.freezer import (
     Manifest,
     Tampering,
     check,
+    count_files,
     freeze,
     restore,
     revert,
@@ -285,7 +286,7 @@ class TheUstadRunner:
         manifest = freeze(self.repo, self.patterns, self.state_dir)
         audit = AuditChain(self.log_dir)
         self.output(f"PROTECTED {len(manifest.entries)} paths")
-        if not manifest.entries:
+        if not count_files(manifest):
             # An empty manifest silently voids the whole anti-tampering
             # guarantee, so it must never be indistinguishable from a real one.
             audit.append(
