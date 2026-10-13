@@ -1145,12 +1145,13 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(_grok_plugin_status())
     # Grok holds a prompt back without a word in prompt mode, so the reason
     # has to be findable here.
-    unclosed = enrollment.live_sessions(groksettings.VENDOR, policy.repo)
+    unclosed = enrollment.held_sessions(groksettings.VENDOR, policy.repo)
     if unclosed:
         _console_output(
             f"GROK_SESSIONS open {' '.join(item.session_id for item in unclosed)} "
-            "(a new Grok session here takes no baseline until these close; "
-            "quit Grok Build, or if it was killed, run close-sessions)"
+            "(a new Grok session here takes no baseline until these close on a "
+            "clean verdict; quit Grok Build, or if it was killed or interrupted, "
+            "run close-sessions)"
         )
     return 0
 
@@ -1229,7 +1230,7 @@ def _close_sessions(args: argparse.Namespace) -> int:
     the Grok holding it is gone, after looking at what it left.
     """
     repo = args.repo.resolve(strict=False)
-    unclosed = enrollment.live_sessions(groksettings.VENDOR, repo)
+    unclosed = enrollment.held_sessions(groksettings.VENDOR, repo)
     if not unclosed:
         _console_output(f"NO_OPEN_SESSIONS {repo}")
         return 1
@@ -1250,6 +1251,7 @@ def _close_sessions(args: argparse.Namespace) -> int:
         return 2
     for binding in unclosed:
         enrollment.mark_ended(Path(binding.state_dir))
+        enrollment.mark_released(Path(binding.state_dir))
         _console_output(f"CLOSED grok {binding.session_id}")
     return 0
 

@@ -548,6 +548,77 @@ def has_ended(state_dir: Path) -> bool:
     return (state_dir / "ended.json").is_file()
 
 
+def mark_settled(state_dir: Path, verdict: str) -> None:
+    """Record that this session's last turn closed on a clean verdict.
+
+    It is the only evidence, short of the host's own closing Stop, that the
+    tree a session left behind is one the verifier passed.
+    """
+    _atomic_json(state_dir / "settled.json", {"verdict": verdict})
+
+
+def clear_settled(state_dir: Path) -> None:
+    """A new turn has begun: the last clean verdict no longer covers the tree."""
+    try:
+        (state_dir / "settled.json").unlink()
+    except FileNotFoundError:
+        pass
+
+
+def is_settled(state_dir: Path) -> bool:
+    return (state_dir / "settled.json").is_file()
+
+
+def mark_released(state_dir: Path) -> None:
+    """Record that the operator closed this session with ``close-sessions``."""
+    _atomic_json(state_dir / "released.json", {"released": True})
+
+
+def is_released(state_dir: Path) -> bool:
+    return (state_dir / "released.json").is_file()
+
+
+def frees_baseline(state_dir: Path) -> bool:
+    """Whether a closed session left a tree a new baseline may be taken on.
+
+    The operator's ``close-sessions`` frees it outright.  Otherwise the host
+    must have closed it AND TheUstad must have recorded a clean end: a last
+    turn settled on VERIFIED (or an allowed PASS_NO_CLAIM) with no prompt
+    since, or a terminal verdict.  A closing Stop alone is no such evidence:
+    the host sends one on SIGINT, SIGTERM and SIGHUP too, after any edit.
+    """
+    if is_released(state_dir):
+        return True
+    if not has_ended(state_dir):
+        return False
+    try:
+        terminal = terminal_verdict(state_dir) is not None
+    except ValueError:
+        terminal = False
+    return is_settled(state_dir) or terminal
+
+
+def held_sessions(vendor: str, repo: str | os.PathLike[str]) -> list[SessionBinding]:
+    """``vendor``'s bound sessions in ``repo`` that keep a new baseline back."""
+    root = home() / "sessions" / vendor
+    if not root.is_dir():
+        return []
+    repository = Path(repo).resolve(strict=False)
+    found = []
+    for path in sorted(root.glob("*.json")):
+        try:
+            value = _read_json(path)
+            binding = SessionBinding.from_dict(value) if value is not None else None
+        except (TypeError, ValueError):
+            continue
+        if binding is None or Path(binding.repo).resolve(strict=False) != repository:
+            continue
+        state_dir = Path(binding.state_dir)
+        if (state_dir / "manifest.json").is_file() and not frees_baseline(state_dir):
+            found.append(binding)
+    return found
+
+
 def live_sessions(vendor: str, repo: str | os.PathLike[str]) -> list[SessionBinding]:
     """``vendor``'s bound sessions in ``repo`` the host has not closed.
 

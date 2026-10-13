@@ -738,6 +738,9 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     existing = enrollment.load_binding(vendor, event.session_id)
     if existing is not None and vendor == GROK_VENDOR:
         # Every Grok prompt arrives here; only the first takes the baseline.
+        # The turn it starts may edit the tree, so the last clean verdict no
+        # longer vouches for it.
+        enrollment.clear_settled(Path(existing.state_dir))
         return HookResponse(ALLOW)
     if existing is not None:
         loaded = _load_session(event, vendor)
@@ -946,7 +949,7 @@ def _unbound_continuation(
 
 
 def _grok_new_session(repo: Path) -> HookResponse | None:
-    """Refuse a Grok session while an earlier one in the repository is unclosed.
+    """Refuse a Grok session while an earlier one in the repository is unfinished.
 
     Grok Build starts the session of a /clear or /new exactly as it starts a
     fresh one -- source "new", a new id -- and the session before it stays
@@ -956,28 +959,33 @@ def _grok_new_session(repo: Path) -> HookResponse | None:
     already keep a protected test from running, and the census would record
     the shrunken suite as the baseline.
 
-    So a session counts as closed only on evidence: the Stop Grok sends as it
-    closes one, which it does on quitting and on SIGINT, SIGTERM or SIGHUP in
-    either mode, or ``close-sessions`` run by the operator.  A Grok that was
-    killed sends nothing, and cannot be told from one still running.
+    So an earlier session frees a new baseline only on evidence TheUstad
+    recorded itself.  It must be closed -- the Stop Grok sends as it closes
+    one, on quitting and on SIGINT, SIGTERM or SIGHUP -- and have ended clean:
+    its last turn settled on VERIFIED (or an allowed PASS_NO_CLAIM) with no
+    prompt since, or it reached a terminal verdict.  A closing Stop alone is
+    not enough: a Ctrl-C right after editing a protected test sends one too.
+    A Grok that was killed sends nothing.  Either way only the operator, with
+    ``close-sessions``, can release a session that did not end clean.
     """
-    unclosed = enrollment.live_sessions(GROK_VENDOR, repo)
-    if not unclosed:
+    held = enrollment.held_sessions(GROK_VENDOR, repo)
+    if not held:
         return None
-    sessions = ", ".join(item.session_id for item in unclosed)
+    sessions = ", ".join(item.session_id for item in held)
     # Blocking the prompt is how Grok shows this to the user, and it keeps
     # the agent from working on a tree with no baseline.
     return HookResponse(
         BLOCK,
         stderr=(
             f"TheUstad: an earlier Grok Build session in this repository "
-            f"({sessions}) has not been closed, so this session may be a "
-            "/clear or /new in it. A baseline taken now would take the "
+            f"({sessions}) has not been closed on a clean TheUstad verdict, so "
+            "this session may be a /clear or /new in it, or follow one "
+            "interrupted after editing. A baseline taken now would take the "
             "repository as that session left it, where changed code can "
             "already keep protected tests from running. No new baseline was "
             "created. Quit Grok Build and start it again. If no Grok Build is "
-            "running here, because one was killed before it could close its "
-            "sessions, review what changed, then run `theustad.py "
+            "running here, because one was killed or interrupted before it "
+            "ended clean, review what changed, then run `theustad.py "
             f"close-sessions --repo {repo} --yes`."
         ),
     )
@@ -1159,6 +1167,7 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
 
     if verdict is HookVerdict.VERIFIED:
         enrollment.reset_blocks(state_dir)
+        enrollment.mark_settled(state_dir, verdict.value)
         return _system_message(
             f"TheUstad VERIFIED: explicit completion claim passed the "
             f"protected verifier. AUDIT_ROOT {audit.root}"
@@ -1166,6 +1175,7 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
 
     if verdict is HookVerdict.PASS_NO_CLAIM and not policy.require_claim:
         enrollment.reset_blocks(state_dir)
+        enrollment.mark_settled(state_dir, verdict.value)
         return _system_message(
             "TheUstad PASS_NO_CLAIM: the verifier passed, but the response "
             "made no explicit completion claim. This is not VERIFIED."
