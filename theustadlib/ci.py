@@ -53,11 +53,12 @@ from .verifier import run as run_verifier
 CONFIG_NAME = ".theustad.json"
 # A change that edits the workflow running this check, or the policy file it
 # reads, is editing its own judge.
-CI_PATTERNS = (*DEFAULT_PATTERNS, ".github/workflows/**", CONFIG_NAME)
+WORKFLOW_PATTERN = ".github/workflows/**"
+CI_PATTERNS = (*DEFAULT_PATTERNS, WORKFLOW_PATTERN, CONFIG_NAME)
 # Protected so the change cannot point the check somewhere else, but neither
 # holds an acceptance test: a policy that matches nothing besides these
 # protects no test at all.
-_CHECK_INPUTS = _normalize_patterns((CONFIG_NAME, ".github/workflows/**"))
+_CHECK_INPUTS = _normalize_patterns((CONFIG_NAME, WORKFLOW_PATTERN))
 DEFAULT_TIMEOUT = 1800.0
 _CONFIG_TYPES: dict[str, tuple[type, ...]] = {
     "verifier": (str,),
@@ -296,8 +297,12 @@ def resolve_policy(
         else list(config.get("protect", CI_PATTERNS))
     )
     patterns = [*base_patterns, *config.get("protect_add", ()), *protect_add]
-    if CONFIG_NAME not in patterns:
-        patterns.append(CONFIG_NAME)
+    # The policy and the workflows that run the check stay protected whatever
+    # a policy names: a pull request free to edit either could hand the check
+    # `verifier: true`.
+    for required in (WORKFLOW_PATTERN, CONFIG_NAME):
+        if required not in patterns:
+            patterns.append(required)
     return CIPolicy(
         verifier_argv=tuple(verifier_argv),
         patterns=tuple(dict.fromkeys(patterns)),

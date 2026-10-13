@@ -118,7 +118,8 @@ a security policy would otherwise silently keep the default.
 Default protected patterns: `tests/**`, `conftest.py`, `**/conftest.py`,
 `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`, `pytest.py`,
 `pytest/**`, `sitecustomize.py`, `usercustomize.py`, `.github/workflows/**`, and
-`.theustad.json` itself.
+`.theustad.json` itself. The last two stay protected whatever `protect` says:
+a pull request that could edit either could hand the check `verifier: true`.
 
 For a JavaScript project, name the test runner directly and protect its
 configuration:
@@ -126,7 +127,7 @@ configuration:
 ```json
 {
   "verifier": "npx jest --ci",
-  "protect": ["tests/**", "__tests__/**", "jest.config.js", ".github/workflows/**"],
+  "protect": ["tests/**", "__tests__/**", "jest.config.js"],
   "census": false
 }
 ```

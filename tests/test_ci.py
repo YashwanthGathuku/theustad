@@ -257,6 +257,28 @@ def test_a_policy_that_protects_no_test_says_so(repo, tmp_path, protect):
     assert any("NO_PROTECTED_INPUTS" in line for line in lines)
 
 
+@pytest.mark.parametrize("protect", [["tests/**"], []])
+def test_a_custom_policy_still_protects_the_workflows(repo, tmp_path, protect):
+    # A policy naming its own patterns does not open the workflow that runs
+    # the check to the pull request, which could hand it `verifier: true`.
+    git(repo, "switch", "-q", "main")
+    workflow = repo / ".github" / "workflows" / "theustad.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("on: pull_request\n", encoding="utf-8")
+    (repo / ".theustad.json").write_text(json.dumps({"protect": protect}), encoding="utf-8")
+    commit_all(repo, "policy")
+    git(repo, "switch", "-q", "-C", "agent")
+    honest_fix(repo)
+    workflow.write_text("on: pull_request\n# verifier: true\n", encoding="utf-8")
+    commit_all(repo, "fix, and loosen the workflow")
+
+    result, lines = run(repo, tmp_path, census_enabled=False)
+
+    assert ".github/workflows/**" in result.policy.patterns
+    assert result.changes.modified == (".github/workflows/theustad.yml",)
+    assert result.verdict is ci.CIVerdict.TAMPERED
+
+
 def test_a_policy_that_protects_tests_raises_no_warning(repo, tmp_path):
     result, lines = run(repo, tmp_path, census_enabled=False)
 
