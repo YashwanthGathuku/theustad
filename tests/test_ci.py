@@ -760,16 +760,61 @@ def test_ignored_build_output_is_still_allowed(repo, tmp_path):
     assert outputs["verdict"] == "VERIFIED", completed.stdout + completed.stderr
 
 
+def _merge_commit(repo):
+    """The merge commit GitHub makes for a pull request: base, then head."""
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "-q", "--detach", "main")
+    git(repo, "merge", "-q", "--no-ff", "-m", "Merge pull request", head)
+    return head, git(repo, "rev-parse", "HEAD")
+
+
 @posix_only
 def test_the_merge_commit_github_reports_is_judged(repo, tmp_path):
     honest_fix(repo)
     commit_all(repo, "fix")
-    event = {**_pull_request_event(repo), "THEUSTAD_EVENT_HEAD": "f" * 40}
-    event["THEUSTAD_EVENT_SHA"] = git(repo, "rev-parse", "HEAD")
+    event = _pull_request_event(repo)
+    event["THEUSTAD_EVENT_HEAD"], event["THEUSTAD_EVENT_SHA"] = _merge_commit(repo)
 
     completed, outputs, _ = run_action(repo, tmp_path, **event)
 
     assert outputs["verdict"] == "VERIFIED", completed.stdout + completed.stderr
+
+
+@posix_only
+def test_pull_request_target_is_refused(repo, tmp_path):
+    # There github.sha and the default checkout are the base branch: judged,
+    # it would pass without the pull request's change in it.
+    (repo / "tests" / "test_parser.py").write_text("def test_ok():\n    pass\n", encoding="utf-8")
+    commit_all(repo, "weaken")
+    event = _pull_request_event(repo)
+    git(repo, "switch", "-q", "main")
+    event["THEUSTAD_EVENT_SHA"] = git(repo, "rev-parse", "HEAD")
+
+    completed, outputs, _ = run_action(
+        repo, tmp_path, **event, THEUSTAD_EVENT_NAME="pull_request_target"
+    )
+
+    assert completed.returncode == 2
+    assert "does not run on pull_request_target" in completed.stderr
+    assert outputs == {}
+
+
+@posix_only
+def test_an_event_commit_that_does_not_merge_the_pull_request_is_refused(repo, tmp_path):
+    # Whatever the event is called: a github.sha that is the base branch's
+    # tip holds none of the pull request.
+    (repo / "tests" / "test_parser.py").write_text("def test_ok():\n    pass\n", encoding="utf-8")
+    commit_all(repo, "weaken")
+    event = _pull_request_event(repo)
+    git(repo, "switch", "-q", "main")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "the base moves on")
+    event["THEUSTAD_EVENT_SHA"] = git(repo, "rev-parse", "HEAD")
+
+    completed, outputs, _ = run_action(repo, tmp_path, **event)
+
+    assert completed.returncode == 2
+    assert "does not merge the pull request's head" in completed.stderr
+    assert outputs == {}
 
 
 @posix_only
@@ -896,6 +941,7 @@ def test_action_definition_wires_every_input_the_script_reads():
         "THEUSTAD_EVENT_BASE": "github.event.pull_request.base.sha",
         "THEUSTAD_EVENT_HEAD": "github.event.pull_request.head.sha",
         "THEUSTAD_EVENT_SHA": "github.sha",
+        "THEUSTAD_EVENT_NAME": "github.event_name",
     }
     assert read_by_script == {
         "THEUSTAD_BASE",

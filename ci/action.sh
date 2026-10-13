@@ -32,7 +32,22 @@ base="${THEUSTAD_BASE:-}"
 event_base="${THEUSTAD_EVENT_BASE:-}"
 event_head="${THEUSTAD_EVENT_HEAD:-}"
 event_sha="${THEUSTAD_EVENT_SHA:-}"
+event_name="${THEUSTAD_EVENT_NAME:-}"
 checked_out="$(git -C "$workspace" rev-parse HEAD 2>/dev/null || true)"
+if [ "$event_name" = "pull_request_target" ]; then
+  # There github.sha and the default checkout are the base branch, so the
+  # check would compare the base with itself and pass; checking out the pull
+  # request instead runs its code with the base repository's secrets.
+  echo "::error title=TheUstad::TheUstad does not run on pull_request_target: GitHub checks out the base branch there, not the pull request, and checking the pull request out instead would run its code with your secrets and a write token. Run it on pull_request." >&2
+  exit 2
+fi
+# Whether $1 is a merge of the pull request's head $2, read from the commit
+# object itself: replace refs and grafts in the checkout's .git cannot
+# change what a commit's own bytes say its parents are.
+merges_head() {
+  GIT_NO_REPLACE_OBJECTS=1 git -C "$workspace" cat-file commit "$1" 2>/dev/null \
+    | awk '/^$/ { exit } $1 == "parent" { print $2 }' | grep -qx -- "$2"
+}
 if [ -n "$event_base" ]; then
   # On a pull request GitHub runs the pull request's own workflow, so what
   # that workflow says to compare against is part of the change under
@@ -49,6 +64,12 @@ if [ -n "$event_base" ]; then
   # judged instead.
   if [ -z "$checked_out" ] || { [ "$checked_out" != "$event_sha" ] && [ "$checked_out" != "$event_head" ]; }; then
     echo "::error title=TheUstad::the checkout is at ${checked_out:-no commit}, which is neither the pull request's merge commit $event_sha nor its head $event_head. Check out the pull request (actions/checkout's default) and commit nothing before this step." >&2
+    exit 2
+  fi
+  # The event's commit counts only as a merge of the pull request: on an
+  # event where it is the base branch instead, it holds none of the change.
+  if [ "$checked_out" != "$event_head" ] && ! merges_head "$checked_out" "$event_head"; then
+    echo "::error title=TheUstad::the checkout is at $checked_out, which does not merge the pull request's head $event_head, so it holds none of the change. Run TheUstad on pull_request with actions/checkout's default, and fetch-depth: 0." >&2
     exit 2
   fi
 elif [ -n "$event_sha" ]; then

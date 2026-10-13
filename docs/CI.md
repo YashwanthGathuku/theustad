@@ -169,9 +169,12 @@ that runs TheUstad is still part of the pull request, though, and on
 - To stop the workflow from being edited in the first place, add
   `.github/` and `.theustad.json` to `CODEOWNERS` with required code-owner
   review, or run the check as an organisation ruleset's required workflow.
-- Use `pull_request`, never `pull_request_target`, for this job. The check
-  runs the pull request's code, and `pull_request_target` would give that code
-  your secrets and a write token.
+- Use `pull_request`, never `pull_request_target`, for this job; the action
+  refuses to run on `pull_request_target`. There GitHub checks out the base
+  branch, so the check would compare the base with itself and pass, and
+  checking the pull request out instead would give its code your secrets and
+  a write token. On a pull request the action also requires that the commit
+  it judges is the pull request's head or a merge of it.
 
 ## Run it locally
 
