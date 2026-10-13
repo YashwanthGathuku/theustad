@@ -18,6 +18,7 @@ import stat
 from pathlib import Path
 from typing import Any, Mapping
 
+from . import geminisettings
 from .verifier import is_python_interpreter
 
 
@@ -36,6 +37,11 @@ HANDLER_TIMEOUT = 3600
 # What Claude Code applies to a command hook that names no timeout of its own.
 CLAUDE_DEFAULT_COMMAND_TIMEOUT = 600
 BACKUP_SUFFIX = ".theustad-backup"
+# The events each host fires at a session's start and a turn's end, by the
+# names its settings use; Gemini CLI's turn ends with AfterAgent.
+_HOST_EVENTS = {geminisettings.VENDOR: geminisettings.HOOK_EVENTS}
+# Hosts whose timeouts are not seconds.
+_TIMEOUT_SCALE = {geminisettings.VENDOR: geminisettings.TIMEOUT_SCALE}
 PLUGIN_VENDOR = "claude-plugin"
 _CLI_NAME = "theustad.py"
 
@@ -73,6 +79,11 @@ def in_plugin_cache(path: Path, environ: Mapping[str, str] | None = None) -> boo
     return True
 
 
+def host_events(vendor: str = "claude") -> tuple[str, ...]:
+    """The settings keys ``vendor``'s TheUstad handlers are installed under."""
+    return _HOST_EVENTS.get(vendor, HOOK_EVENTS)
+
+
 def handler_event(handler: Any, vendor: str = "claude") -> str | None:
     """The event a settings handler runs TheUstad for, or ``None``.
 
@@ -92,7 +103,7 @@ def handler_event(handler: Any, vendor: str = "claude") -> str | None:
         return None
     if Path(argv[-4]).name != _CLI_NAME:
         return None
-    return argv[-1] if argv[-1] in HOOK_EVENTS else None
+    return argv[-1] if argv[-1] in host_events(vendor) else None
 
 
 def effective_timeout(handler: Mapping[str, Any]) -> float:
@@ -242,7 +253,7 @@ def read_settings(path: Path) -> dict[str, Any]:
 # There a missing theustad.py would make Python exit 2 with an error on
 # stderr -- a block -- on every Stop, for ever, so the command first checks
 # the CLI is still there and otherwise exits 1, which lets the stop through.
-GUARDED_VENDORS = frozenset({"codex"})
+GUARDED_VENDORS = frozenset({"codex", geminisettings.VENDOR})
 
 
 def command(python: str, cli: str, event: str, vendor: str = "claude") -> str:
@@ -258,7 +269,7 @@ def handler(
     return {
         "type": "command",
         "command": command(python, cli, event, vendor),
-        "timeout": HANDLER_TIMEOUT,
+        "timeout": HANDLER_TIMEOUT * _TIMEOUT_SCALE.get(vendor, 1),
     }
 
 
@@ -297,7 +308,7 @@ def with_hooks(
     """
     updated = copy.deepcopy(dict(settings))
     hooks = _hooks_section(updated)
-    for event in HOOK_EVENTS:
+    for event in host_events(vendor):
         groups = _without_ours(hooks.get(event, []), event, vendor)
         groups.append({"hooks": [handler(python, cli, event, vendor)]})
         hooks[event] = groups

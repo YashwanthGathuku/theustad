@@ -31,8 +31,11 @@ MIN_HOOK_MARGIN = 15.0
 _MARGIN_TOLERANCE = 1e-6
 HOOK_PATTERNS = (
     *DEFAULT_PATTERNS,
+    # Each host's repository settings can switch hooks off for the next
+    # session: Claude Code's disableAllHooks, Gemini CLI's hooksConfig.
     ".claude/settings.json",
     ".claude/settings.local.json",
+    ".gemini/settings.json",
 )
 
 

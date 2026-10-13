@@ -9,7 +9,7 @@ import shlex
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -21,6 +21,7 @@ from theustadlib import (
     claudesettings,
     codexsettings,
     copilotsettings,
+    geminisettings,
     enrollment,
     hookadapter,
 )
@@ -765,7 +766,12 @@ def _hook_invocation() -> tuple[str, str]:
 
 
 # The agents `install-hooks` writes user-level hooks for, by vendor.
-HOOK_AGENTS = {"claude": "Claude Code", "codex": "Codex", "copilot": "Copilot CLI"}
+HOOK_AGENTS = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "copilot": "Copilot CLI",
+    "gemini": "Gemini CLI",
+}
 
 
 def _agent_hooks_path(agent: str) -> Path:
@@ -773,6 +779,8 @@ def _agent_hooks_path(agent: str) -> Path:
         return codexsettings.hooks_path()
     if agent == copilotsettings.VENDOR:
         return copilotsettings.hooks_path()
+    if agent == geminisettings.VENDOR:
+        return geminisettings.settings_path()
     return claudesettings.user_settings_path()
 
 
@@ -792,7 +800,8 @@ def _install_hooks(args: argparse.Namespace) -> int:
         return 0
     backup = claudesettings.write_settings(path, updated)
     _console_output(
-        f"INSTALLED {HOOK_AGENTS[args.agent]} hooks SessionStart, Stop in {path}"
+        f"INSTALLED {HOOK_AGENTS[args.agent]} hooks "
+        f"{', '.join(claudesettings.host_events(args.agent))} in {path}"
     )
     if backup is not None:
         _console_output(f"BACKUP {backup}")
@@ -812,6 +821,18 @@ def _install_hooks(args: argparse.Namespace) -> int:
         _console_output(
             "Next: enroll a repository with `enroll --repo PATH`, then start a "
             "new Codex session in it."
+        )
+        return 0
+    if args.agent == geminisettings.VENDOR:
+        names = _gemini_hook_names(claudesettings.installed_handlers(updated, args.agent))
+        off = geminisettings.switched_off(updated, names)
+        if off is not None:
+            _console_output(f"THEUSTAD_WARNING {off[1]}", stream=sys.stderr)
+        _console_output(
+            "Gemini CLI runs hooks only in a folder you trust, and `gemini -p` "
+            "refuses one you have not. Next: enroll a repository with "
+            "`enroll --repo PATH`, trust it in Gemini CLI, then start a new "
+            "session in it and confirm both hooks with /hooks panel."
         )
         return 0
     if args.agent == copilotsettings.VENDOR:
@@ -969,6 +990,58 @@ def _copilot_hook_status(
     return f"COPILOT_HOOKS {state} {path}", installed
 
 
+def _gemini_hook_names(installed: Mapping[str, list[dict[str, Any]]] | None) -> set[str]:
+    """What Gemini CLI calls TheUstad's handlers: a handler's name, else its command."""
+    return {
+        str(item.get("name") or item.get("command"))
+        for handlers in (installed or {}).values()
+        for item in handlers
+    }
+
+
+def _gemini_hook_status(
+    repo: str | Path, hook_timeout: float | None = None
+) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+    """The GEMINI_HOOKS status line for ``repo``, and the handlers it read.
+
+    Besides the handlers themselves, a settings file Gemini CLI merges can
+    switch them off -- the repository's own ``.gemini/settings.json`` among
+    them -- so ``installed`` also means no file does.
+    """
+    try:
+        path = geminisettings.settings_path()
+    except ValueError:
+        return "GEMINI_HOOKS unknown (no home directory; set GEMINI_CLI_HOME)", {}
+    try:
+        settings = claudesettings.read_settings(path)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return f"GEMINI_HOOKS unreadable {path}", {}
+    installed = claudesettings.installed_handlers(settings, geminisettings.VENDOR)
+    state = _hook_state(
+        installed, repo, vendor=geminisettings.VENDOR, hook_timeout=hook_timeout
+    )
+    if state == "unsafe":
+        return (
+            f"GEMINI_HOOKS unsafe {path} (they run TheUstad from inside {repo}; "
+            "install them from a clone outside it)"
+        ), installed
+    if state == "short":
+        detail = _short_detail(
+            installed, geminisettings.VENDOR, hook_timeout, "install-hooks --agent gemini"
+        )
+        return f"GEMINI_HOOKS short {path} {detail}", installed
+    if state != "installed":
+        return f"GEMINI_HOOKS {state} {path}", installed
+    off = geminisettings.switched_off(settings, _gemini_hook_names(installed), repo)
+    if off is not None:
+        verdict, why = off
+        effect = "so Gemini CLI runs none of them" if verdict == "disabled" else (
+            "so whether Gemini CLI runs them is unknown"
+        )
+        return f"GEMINI_HOOKS {verdict} {path} ({why}, {effect})", installed
+    return f"GEMINI_HOOKS installed {path}", installed
+
+
 def _calibrate(
     repo: Path, verifier_argv: Sequence[str], timeout: float, runs: int = 3
 ) -> tuple[float, bool]:
@@ -1030,6 +1103,7 @@ def _enroll(args: argparse.Namespace) -> int:
     settings_path, installed, disabled = _installed_hook_state()
     codex_line, codex_installed = _codex_hook_status(repo)
     copilot_line, copilot_installed = _copilot_hook_status(repo)
+    gemini_line, gemini_installed = _gemini_hook_status(repo)
     for where, found, effective_timeout in (
         (settings_path, installed, claudesettings.effective_timeout),
         (
@@ -1042,11 +1116,16 @@ def _enroll(args: argparse.Namespace) -> int:
             copilot_installed,
             copilotsettings.effective_timeout,
         ),
+        (
+            geminisettings.settings_path() if gemini_installed else None,
+            gemini_installed,
+            geminisettings.effective_timeout,
+        ),
     ):
         for handlers in (found or {}).values():
             for installed_handler in handlers:
                 # Claude Code and Codex default a command hook to 600s,
-                # Copilot CLI to 30s.
+                # Copilot CLI to 30s, Gemini CLI to 60s.
                 limit = effective_timeout(installed_handler)
                 if limit < hook_timeout:
                     raise ValueError(
@@ -1132,6 +1211,8 @@ def _enroll(args: argparse.Namespace) -> int:
         _console_output(codex_line)
     if copilot_installed:
         _console_output(copilot_line)
+    if gemini_installed:
+        _console_output(gemini_line)
     _console_output(
         "Or merge this block into ~/.claude/settings.json yourself, then inspect it with /hooks:"
     )
@@ -1183,6 +1264,7 @@ def _status(args: argparse.Namespace) -> int:
         _console_output(f"CLAUDE_HOOKS {hooks} {settings_path}")
     _console_output(_codex_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_copilot_hook_status(policy.repo, policy.hook_timeout)[0])
+    _console_output(_gemini_hook_status(policy.repo, policy.hook_timeout)[0])
     return 0
 
 
@@ -1206,7 +1288,7 @@ def _hook_state(
     if disabled:
         return "disabled"
     if installed is None or not all(
-        event in installed for event in claudesettings.HOOK_EVENTS
+        event in installed for event in claudesettings.host_events(vendor)
     ):
         return "not-installed"
     handlers = [item for group in installed.values() for item in group]
@@ -1221,11 +1303,10 @@ def _hook_state(
 
 def _shortest_timeout(installed, vendor: str) -> float:
     """The least time the host gives any of ``installed``, by its own default."""
-    limit = (
-        copilotsettings.effective_timeout
-        if vendor == copilotsettings.VENDOR
-        else claudesettings.effective_timeout
-    )
+    limit = {
+        copilotsettings.VENDOR: copilotsettings.effective_timeout,
+        geminisettings.VENDOR: geminisettings.effective_timeout,
+    }.get(vendor, claudesettings.effective_timeout)
     return min(limit(item) for group in installed.values() for item in group)
 
 

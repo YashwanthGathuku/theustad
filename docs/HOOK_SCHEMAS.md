@@ -160,6 +160,49 @@ adapter reads, with paths and the session id redacted.
 `tests/test_copilot_live.py` replays a tampered and an honest session in
 prompt mode and an honest one in the terminal UI when the binary is installed.
 
+## Gemini CLI `SessionStart` and `AfterAgent`
+
+Recorded from gemini-cli 0.63.0 in prompt mode (`-p --yolo`) against a local
+stand-in for the Gemini API (`tests/fixtures/gemini_mock_api.py`, through
+`GOOGLE_GEMINI_BASE_URL`), in a trusted folder, with a hook that wrote its
+stdin to disk. Gemini CLI's end of a turn is `AfterAgent`.
+
+- Every event: `session_id`, `transcript_path`, `cwd`, `hook_event_name`,
+  `timestamp` (ISO 8601).
+- `SessionStart`: `source` (`startup`, `resume` or `clear`).
+- `AfterAgent`: `prompt` (the user's original prompt, on a retry too),
+  `prompt_response`, `stop_hook_active`.
+- **`prompt_response` is cumulative**: every reply since the prompt, joined
+  by newlines, a rejected one included. The transcript at `transcript_path`
+  (JSON lines) holds each reply as a `{"type": "gemini", "content": ...}`
+  entry, written before the hook runs; `parse_gemini` takes the last one
+  when `prompt_response` ends with it, and no reply otherwise.
+
+Output, as observed:
+
+- `{"decision": "deny", "reason": ...}` (or `"block"`) on stdout at exit 0
+  rejects the turn; so does exit 2 with the reason on stderr, and so does
+  any exit other than 0 and 1 with text on stdout or stderr. Gemini sends the
+  reason to the model as the next prompt and fires `AfterAgent` again with
+  `stop_hook_active: true`. An empty reason becomes "No reason provided".
+- Exit 1 is a warning and lets the turn end, as does a timeout.
+- **No limit on rejections**: 500 denies gave 501 `AfterAgent` calls; model
+  requests stopped after 17, hook calls did not.
+- `timeout` is in milliseconds; none means 60000.
+- `SessionStart` is awaited: the first model request followed a five-second
+  hook's end.
+- Hooks run through the shell in `cwd`, with `GEMINI_PROJECT_DIR`,
+  `GEMINI_CWD`, `GEMINI_SESSION_ID` and `CLAUDE_PROJECT_DIR` set.
+- Headless Gemini CLI refuses an untrusted folder (exit 55); in a trusted one
+  the workspace's `.gemini/settings.json` is merged above the user's. Its
+  `hooksConfig.enabled: false` runs no hook at all, the user's included, and
+  `hooksConfig.disabled` (a union over every settings file) turns off the
+  hooks it names. Written during a session, it takes effect at the next one.
+
+Fixtures: `tests/fixtures/hooks/gemini/session_start.json`,
+`after_agent.json`, `after_agent_retry.json` and the matching
+`transcript.jsonl`, with paths and the session id redacted.
+
 ## Grok Build `SessionStart` and `Stop`, through Claude Code's hooks
 
 Recorded from grok 1.0.52 in prompt mode (`-p`) against the same stand-in
@@ -200,8 +243,8 @@ Fixtures: `tests/fixtures/hooks/grok/session_start.json`, `stop.json` and
 
 `SubagentStop`, `StopFailure`, substring matches, missing identity fields,
 unknown vendors, and a command/payload event mismatch are rejected.
-`parse_codex`, `parse_copilot` and `parse_grok` are their own parsers, not
-aliases of `parse_claude`: similar-looking vendor schemas are not treated as
+`parse_codex`, `parse_copilot`, `parse_gemini` and `parse_grok` are their own
+parsers, not aliases of `parse_claude`: similar-looking vendor schemas are not treated as
 interchangeable, and a Claude Code payload is refused as a Codex or Copilot
 one. A Grok payload is recognised by its `hookEventName` key, which Claude
 Code never sends.

@@ -16,7 +16,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import census, claudesettings, enrollment
+from . import census, claudesettings, enrollment, geminisettings
 from .census import CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
@@ -350,6 +350,95 @@ def parse_copilot(payload: dict[str, Any]) -> HookEvent:
     )
 
 
+# How much of a Gemini CLI transcript is read, from its end, for the reply.
+GEMINI_TRANSCRIPT_WINDOW = 16 * 1024 * 1024
+
+
+def _gemini_reply(transcript_path: Any, response: str) -> str:
+    """This turn's last reply, from the Gemini CLI session transcript.
+
+    ``prompt_response`` holds every reply since the user's prompt, a retry's
+    included, joined by newlines, so on its own it would credit this turn
+    with a claim an earlier reply made.  The transcript records each reply
+    as a ``gemini`` entry before the hook runs.  The last one is taken only
+    when ``prompt_response`` ends with it; otherwise there is no reply,
+    never an earlier one.
+    """
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return ""
+    try:
+        with open(transcript_path, "rb") as handle:
+            handle.seek(0, 2)
+            size = handle.tell()
+            handle.seek(max(0, size - GEMINI_TRANSCRIPT_WINDOW))
+            data = handle.read()
+    except OSError:
+        return ""
+    lines = data.split(b"\n")
+    if size > GEMINI_TRANSCRIPT_WINDOW:
+        lines = lines[1:]  # the first may be cut part way through
+    reply = None
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("type") == "gemini":
+            content = record.get("content")
+            reply = content if isinstance(content, str) else None
+    if not reply or not (response == reply or response.endswith("\n" + reply)):
+        return ""
+    return reply
+
+
+def parse_gemini(payload: dict[str, Any]) -> HookEvent:
+    """Parse Gemini CLI's SessionStart or AfterAgent command-hook input.
+
+    Recorded from gemini-cli 0.63.0; see docs/HOOK_SCHEMAS.md.  AfterAgent is
+    its end of a turn: a ``deny`` sends ``reason`` to the model as the next
+    prompt and fires AfterAgent again with ``stop_hook_active`` true.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("hook payload must be a JSON object")
+    hook_name = _required_text(payload, "hook_event_name")
+    event_names = {"SessionStart": "session_start", geminisettings.STOP_EVENT: "stop"}
+    try:
+        event = event_names[hook_name]
+    except KeyError as error:
+        raise ValueError(f"unsupported Gemini hook event: {hook_name}") from error
+
+    session_id = _required_text(payload, "session_id")
+    cwd = Path(_required_text(payload, "cwd")).expanduser().resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError(f"hook cwd is not a directory: {cwd}")
+    transcript = payload.get("transcript_path")
+    if transcript is not None and not isinstance(transcript, str):
+        raise ValueError("hook payload transcript_path must be a string")
+
+    if event == "session_start":
+        return HookEvent(
+            session_id=session_id,
+            cwd=cwd,
+            event=event,
+            source=_required_text(payload, "source"),
+            raw=payload,
+        )
+    stop_value = payload.get("stop_hook_active")
+    if not isinstance(stop_value, bool):
+        raise ValueError("AfterAgent payload requires boolean stop_hook_active")
+    response = payload.get("prompt_response")
+    if not isinstance(response, str):
+        raise ValueError("AfterAgent payload requires string prompt_response")
+    return HookEvent(
+        session_id=session_id,
+        cwd=cwd,
+        event=event,
+        stop_active=stop_value,
+        last_assistant_message=_gemini_reply(transcript, response),
+        raw=payload,
+    )
+
+
 GROK_VENDOR = "grok"
 # Grok Build names a session reopened from disk "load", which the
 # continuation rules read as a resume.  Its "new" stays as it is: a fresh
@@ -458,6 +547,7 @@ ADAPTERS = {
     "claude": parse_claude,
     "codex": parse_codex,
     "copilot": parse_copilot,
+    geminisettings.VENDOR: parse_gemini,
     GROK_VENDOR: parse_grok,
 }
 # The agent each vendor names, for messages that tell its user what to do.
@@ -465,6 +555,7 @@ HOSTS = {
     "claude": "Claude Code",
     "codex": "Codex",
     "copilot": "Copilot",
+    geminisettings.VENDOR: "Gemini CLI",
     GROK_VENDOR: "Grok Build",
 }
 
@@ -997,7 +1088,10 @@ HANDLERS = {
 }
 
 
-_HOOK_NAMES = {"session_start": "SessionStart", "stop": "Stop"}
+def _command_event(vendor: str, name: str | None) -> str | None:
+    """TheUstad's event for the host event a hook command names."""
+    session_start, stop = claudesettings.host_events(vendor)
+    return {session_start: "session_start", stop: "stop"}.get(name or "")
 
 
 def dispatch(
@@ -1010,7 +1104,7 @@ def dispatch(
     if parser is None:
         raise ValueError(f"unsupported hook vendor: {vendor}")
     event = parser(payload)
-    if expected_event is not None and _HOOK_NAMES[event.event] != expected_event:
+    if expected_event is not None and _command_event(vendor, expected_event) != event.event:
         raise ValueError(
             "hook command event does not match hook_event_name in payload"
         )
@@ -1050,13 +1144,13 @@ def _plugin_defers(payload: dict[str, Any]) -> bool:
     )
 
 
-# Codex sets no limit on how often a Stop hook may send the agent back, so a
-# fault that recurs on every Stop would loop -- and spend tokens -- for ever.
-# Claude Code ends a turn after eight consecutive continuations; the same
-# bound applies to faults under Codex.  Verdicts need none: the policy's
-# max_blocks already ends them with RETRY_EXHAUSTED.
+# Codex and Gemini CLI set no limit on how often a Stop hook may send the
+# agent back, so a fault that recurs on every Stop would loop -- and spend
+# tokens -- for ever.  Claude Code ends a turn after eight consecutive
+# continuations; the same bound applies to faults under those two.  Verdicts
+# need none: the policy's max_blocks already ends them with RETRY_EXHAUSTED.
 HOST_LOOP_LIMIT = 8
-_UNBOUNDED_HOSTS = frozenset({"codex"})
+_UNBOUNDED_HOSTS = frozenset({"codex", geminisettings.VENDOR})
 
 
 def _fault_streak(
@@ -1074,7 +1168,7 @@ def _fault_streak(
         return 0
     if not isinstance(payload, dict):
         payload = {}
-    if (event or payload.get("hook_event_name")) != "Stop":
+    if _command_event(vendor, event or payload.get("hook_event_name")) != "stop":
         return 0
     session_id = payload.get("session_id")
     if not isinstance(session_id, str) or not session_id:

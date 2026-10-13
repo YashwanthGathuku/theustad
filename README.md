@@ -102,15 +102,16 @@ after installation, then follow [the plugin guide](docs/PLUGIN_GUIDE.md).
 | Claude Code hook (experimental) | Guardrail | Automatic verification when Claude tries to stop | The Claude Code plugin or `install-hooks`, then `enroll`: [Claude Code guide](docs/CLAUDE_CODE.md) |
 | Codex CLI hook (experimental) | Guardrail | Automatic verification when Codex finishes a turn | `install-hooks --agent codex`, trust them in Codex's `/hooks`, then `enroll`: [Codex guide](docs/CODEX.md) |
 | Copilot CLI hook (experimental) | Guardrail | Automatic verification when GitHub Copilot CLI finishes a turn | `install-hooks --agent copilot`, then `enroll`: [Copilot guide](docs/COPILOT.md) |
+| Gemini CLI hook (experimental) | Guardrail | Automatic verification when Gemini CLI finishes a turn | `install-hooks --agent gemini`, trust the repository in Gemini CLI, then `enroll`: [Gemini guide](docs/GEMINI.md) |
 | Grok Build (experimental) | Guardrail | Automatic verification when Grok Build finishes a turn | Grok runs the Claude Code hooks: `install-hooks`, then `enroll`: [Claude Code guide](docs/CLAUDE_CODE.md#grok-build-runs-these-hooks-too) |
 
 **Which one?** If agents open pull requests, start with the pull request
 check. It works with Codex, Claude Code, opencode, aider or anything else,
 because it judges the finished change rather than the agent. It reads the
 tests and the policy from the commit the change started from, so the change
-cannot edit its own judge. Add the Claude Code, Codex or Copilot CLI hooks, or
-the Codex plugin, when you want the agent stopped and sent back while it is
-still working.
+cannot edit its own judge. Add the Claude Code, Codex, Copilot CLI or Gemini
+CLI hooks, or the Codex plugin, when you want the agent stopped and sent back
+while it is still working.
 
 Use one interface per working tree at a time; the pull request check runs in
 CI on the finished change, so it can sit behind any of the others. All modes
