@@ -185,6 +185,10 @@ chat completions API (a `[model.*]` entry with `base_url` in
   times a turn. Other exit codes and timeouts let the stop through.
 - `SessionStart` is not awaited: the turn's first model request went out
   before a five-second `SessionStart` hook had started.
+- In the terminal UI, `/clear` and `/new` start a session with a new
+  `sessionId` and `source: "new"`. The earlier session stays open; when Grok
+  quits, every session gets `SessionEnd` and a closing Stop
+  (`reason: "shutdown"`).
 - Hooks run through `sh -c` with `GROK_HOOK_EVENT`, `GROK_SESSION_ID`,
   `GROK_WORKSPACE_ROOT` and `CLAUDE_PROJECT_DIR` set; `timeout` is in seconds
   and 3600 is honoured.

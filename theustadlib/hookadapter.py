@@ -351,10 +351,10 @@ def parse_copilot(payload: dict[str, Any]) -> HookEvent:
 
 
 GROK_VENDOR = "grok"
-# Grok Build's SessionStart sources, as the continuation rules read them: it
-# names a fresh session (including one from /new or /clear) "new", and one
-# reopened from disk "load".
-_GROK_SOURCES = {"new": "startup", "load": "resume"}
+# Grok Build names a session reopened from disk "load", which the
+# continuation rules read as a resume.  Its "new" stays as it is: a fresh
+# session, or one from /clear or /new, which Grok does not tell apart.
+_GROK_SOURCES = {"load": "resume"}
 
 
 def is_grok_payload(payload: Any) -> bool:
@@ -425,6 +425,19 @@ def parse_grok(payload: dict[str, Any]) -> HookEvent:
         session_crons=_grok_list(payload, "sessionCrons"),
         raw=payload,
     )
+
+
+def _grok_ended(payload: dict[str, Any]) -> None:
+    """Mark the session Grok is closing, so a later "new" one need not wait on it."""
+    session_id = payload.get("sessionId")
+    if not isinstance(session_id, str) or not session_id:
+        return
+    try:
+        binding = enrollment.load_binding(GROK_VENDOR, session_id)
+        if binding is not None:
+            enrollment.mark_ended(Path(binding.state_dir))
+    except (OSError, ValueError):
+        pass  # Grok ignores this Stop's answer; nothing here may block it
 
 
 def _grok_session_end(payload: dict[str, Any]) -> bool:
@@ -577,6 +590,10 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         refusal = _unbound_continuation(event, vendor, repo)
         if refusal is not None:
             return refusal
+    elif vendor == GROK_VENDOR and event.source == "new":
+        refusal = _grok_new_session(repo)
+        if refusal is not None:
+            return refusal
 
     state_dir = enrollment.session_state_dir(repo, vendor, event.session_id)
     try:
@@ -725,6 +742,33 @@ def _unbound_continuation(
         "editing, and reset the retry counter. No new baseline was created; "
         "restart Claude Code to begin a session TheUstad can verify."
     )
+
+
+def _grok_new_session(repo: Path) -> HookResponse | None:
+    """Refuse a Grok session that may be a /clear over a changed tree.
+
+    Grok Build starts the session of a /clear or /new exactly as it starts a
+    fresh one -- source "new", a new id -- and the session before it keeps
+    running.  Freezing now would take the protected inputs as that session
+    left them, which SPEC 4.8a forbids for a clear.  So while a Grok session
+    in this repository is still open, and its protected inputs no longer
+    match its baseline, no new baseline is taken.  A fresh start after Grok
+    quit is not held back: Grok closes every session with a Stop of its own,
+    which marks it ended.
+    """
+    for binding in enrollment.live_sessions(GROK_VENDOR, repo):
+        state_dir = Path(binding.state_dir)
+        manifest = enrollment.load_manifest(state_dir, repo)
+        if manifest is None or not check(repo, manifest).clean:
+            return _system_message(
+                "TheUstad: this Grok Build session may be a /clear or /new in "
+                "a session that is still open, and that session's protected "
+                "inputs have changed since its baseline. Re-freezing now would "
+                "take them as they stand after editing. No new baseline was "
+                "created; quit Grok Build and start it again to begin a "
+                "session TheUstad can verify."
+            )
+    return None
 
 
 def _retry_exhausted(
@@ -1116,6 +1160,7 @@ def main(argv: Sequence[str]) -> int:
             # in every repository.
             vendor = GROK_VENDOR
         if vendor == GROK_VENDOR and _grok_session_end(payload):
+            _grok_ended(payload)
             return ALLOW
         response = dispatch(vendor, payload, expected_event=expected_event)
         # Emitting is inside the guard too: a BrokenPipeError or an

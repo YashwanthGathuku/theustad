@@ -530,6 +530,43 @@ def mark_terminal(state_dir: Path, verdict: str) -> None:
     _atomic_json(state_dir / "terminal.json", {"verdict": verdict})
 
 
+def mark_ended(state_dir: Path) -> None:
+    """Record that the host closed this session; nothing will continue it."""
+    _atomic_json(state_dir / "ended.json", {"ended": True})
+
+
+def has_ended(state_dir: Path) -> bool:
+    return (state_dir / "ended.json").is_file()
+
+
+def live_sessions(vendor: str, repo: str | os.PathLike[str]) -> list[SessionBinding]:
+    """``vendor``'s bound sessions in ``repo`` the host has not closed.
+
+    A session that reached a terminal verdict is finished as well.
+    """
+    root = home() / "sessions" / vendor
+    if not root.is_dir():
+        return []
+    repository = Path(repo).resolve(strict=False)
+    found = []
+    for path in sorted(root.glob("*.json")):
+        try:
+            value = _read_json(path)
+            binding = SessionBinding.from_dict(value) if value is not None else None
+        except (TypeError, ValueError):
+            continue
+        if binding is None or Path(binding.repo).resolve(strict=False) != repository:
+            continue
+        state_dir = Path(binding.state_dir)
+        if (
+            (state_dir / "manifest.json").is_file()
+            and terminal_verdict(state_dir) is None
+            and not has_ended(state_dir)
+        ):
+            found.append(binding)
+    return found
+
+
 def terminal_verdict(state_dir: Path) -> str | None:
     value = _read_json(state_dir / "terminal.json")
     if value is None:

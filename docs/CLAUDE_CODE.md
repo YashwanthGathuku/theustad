@@ -146,7 +146,14 @@ name: `verify-chain --repo PATH --vendor grok`. Recorded with grok 1.0.52
 - Grok blocks a stop on exit 2 with the reason on stderr, as Claude Code
   does, and ends a turn itself after eight blocks.
 - When the session closes, Grok fires one more Stop, which it ignores.
-  TheUstad lets it through without running the tests again.
+  TheUstad lets it through without running the tests again, and records that
+  the session ended.
+- **`/clear` and `/new` look like a fresh start.** Grok gives the new session
+  a new id and the source `new`, as it does a fresh one, and keeps the
+  earlier session open until it quits. So while a Grok session in the
+  repository is still open and its protected files have changed since its
+  baseline, TheUstad takes no new baseline and blocks the new session's
+  stops. Quit Grok and start it again.
 - **Grok does not wait for `SessionStart` hooks.** The first turn starts
   while TheUstad is still taking its baseline, so a change the agent makes
   before the baseline lands becomes part of it. A real model takes seconds to

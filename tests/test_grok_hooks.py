@@ -72,8 +72,9 @@ def test_recorded_grok_payloads_parse(tmp_path):
     start = hookadapter.parse_grok(_payload("session_start.json", repo))
     stop = hookadapter.parse_grok(_payload("stop.json", repo))
 
-    # A fresh session is a startup; one reopened from disk is a resume.
-    assert (start.event, start.source) == ("session_start", "startup")
+    # One reopened from disk is a resume; "new" is a fresh session or a
+    # /clear, which Grok does not tell apart.
+    assert (start.event, start.source) == ("session_start", "new")
     assert hookadapter.parse_grok(
         _payload("session_start.json", repo, source="load")
     ).source == "resume"
@@ -189,3 +190,55 @@ def test_the_cli_routes_grok_through_the_claude_hooks(tmp_path):
     assert blocked.returncode == 2
     assert "TAMPERED" in blocked.stderr
     assert (repo / "tests" / "test_guard.py").is_file()
+
+
+def _start(monkeypatch, capsys, repo, session_id):
+    return _run_main(
+        monkeypatch, capsys, ["claude", "SessionStart"],
+        _payload("session_start.json", repo, sessionId=session_id, session_id=session_id),
+    )
+
+
+def test_a_grok_clear_over_a_changed_tree_takes_no_new_baseline(tmp_path, monkeypatch, capsys):
+    # /clear starts a session with a new id and source "new", like a fresh
+    # one, while the session before it is still open.  Its baseline would
+    # take the tree as that session left it: here, without the deleted test.
+    repo = _enroll(tmp_path, monkeypatch)
+    _start(monkeypatch, capsys, repo, "first")
+    (repo / "tests" / "test_guard.py").unlink()  # an interrupted turn: no Stop
+
+    code, out, _ = _start(monkeypatch, capsys, repo, "after-clear")
+
+    assert code == hookadapter.ALLOW
+    assert "No new baseline was created" in json.loads(out)["systemMessage"]
+    assert enrollment.load_binding("grok", "after-clear") is None
+    code, _, err = _run_main(
+        monkeypatch, capsys, ["claude", "Stop"],
+        _payload("stop.json", repo, sessionId="after-clear", session_id="after-clear"),
+    )
+    assert code == hookadapter.BLOCK and "no protected-input baseline" in err
+
+
+def test_a_fresh_grok_start_after_grok_quit_baselines_afresh(tmp_path, monkeypatch, capsys):
+    # Grok closes every session with a Stop of its own when it quits.
+    repo = _enroll(tmp_path, monkeypatch)
+    _start(monkeypatch, capsys, repo, "first")
+    (repo / "tests" / "test_guard.py").unlink()
+    _run_main(
+        monkeypatch, capsys, ["claude", "Stop"],
+        _payload("stop_session_end.json", repo, sessionId="first", session_id="first"),
+    )
+
+    code, out, _ = _start(monkeypatch, capsys, repo, "next-launch")
+
+    assert code == hookadapter.ALLOW and "No new baseline" not in out
+    assert enrollment.load_binding("grok", "next-launch") is not None
+
+
+def test_a_new_grok_session_beside_an_unchanged_one_baselines(tmp_path, monkeypatch, capsys):
+    repo = _enroll(tmp_path, monkeypatch)
+    _start(monkeypatch, capsys, repo, "first")
+
+    _start(monkeypatch, capsys, repo, "second")
+
+    assert enrollment.load_binding("grok", "second") is not None
