@@ -134,18 +134,21 @@ def test_an_exit_during_import_is_caught(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("returncode", "reason", "verifier"),
+    ("arguments", "reason", "verifier"),
     [
-        ("None", "pytest exit code 2", ()),
+        ("'stop', returncode=None", "pytest exit code 2", ()),
         # pytest.exit() can end the run with the codes of a complete one.
-        ("1", "pytest.exit(), exit code 1", ()),
-        ("0", "pytest.exit(), exit code 0", ()),
+        ("'stop', returncode=1", "pytest.exit(), exit code 1", ()),
+        ("'stop', returncode=0", "pytest.exit(), exit code 0", ()),
+        # With no reason pytest prints the exception's bare name.
+        ("returncode=1", "pytest.exit(), exit code 1", ()),
+        ("returncode=0", "pytest.exit(), exit code 0", ()),
         # And a verifier can switch off the reporter that says so.
-        ("1", "pytest.exit(), exit code 1", ("-p", "no:terminal")),
+        ("'stop', returncode=1", "pytest.exit(), exit code 1", ("-p", "no:terminal")),
     ],
 )
 def test_a_baseline_that_stops_part_way_does_not_arm_the_census(
-    tmp_path, returncode, reason, verifier
+    tmp_path, arguments, reason, verifier
 ):
     # The code under test ends the baseline run with pytest.exit() after the
     # first module, so its report holds only the tests before the stop. Armed
@@ -154,7 +157,7 @@ def test_a_baseline_that_stops_part_way_does_not_arm_the_census(
     repo = _repo(tmp_path)
     (repo / "app" / "calc.py").write_text(
         "import pytest\n\n\ndef add(a, b):\n"
-        f"    pytest.exit('stop', returncode={returncode})\n",
+        f"    pytest.exit({arguments})\n",
         encoding="utf-8",
     )
     (repo / "tests" / "test_a_first.py").write_text(

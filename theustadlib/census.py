@@ -250,8 +250,10 @@ COMPLETE_RUN_EXIT_CODES = frozenset({0, 1})
 # What pytest prints when pytest.exit() ends a run, whatever return code it
 # was given -- pytest.exit(returncode=1) stops part way and still exits 1:
 # the Exit exception between rows of "!" (pytest 8.4 and 9.1, at every
-# verbosity).
-_EXIT_MARKER = re.compile(r"^!+ (?:_pytest\.outcomes\.)?Exit: .*$", re.MULTILINE)
+# verbosity), followed by ": reason" -- or by nothing, when it was given none.
+_EXIT_MARKER = re.compile(
+    r"^!+ (?:_pytest\.outcomes\.)?Exit(?:: .*| !+)?$", re.MULTILINE
+)
 
 
 def incomplete_run(result: VerificationResult) -> str | None:
