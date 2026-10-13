@@ -151,7 +151,9 @@ that runs TheUstad is still part of the pull request, though, and on
   rest of the job, which can do the same.
 - Steps before the check that run the pull request's own code, such as
   `pip install -e .` or a setup script, can still change what the tests see,
-  in ignored files or outside the checkout. That is the same boundary as the
+  in ignored files or outside the checkout. A protected input among ignored
+  files is removed before the tests run; any other ignored path is judged
+  with the change, and the action names it in a warning. That is the same boundary as the
   census: code under test runs with the job's permissions. They can also
   replace what runs the check -- put a `python3` of their own on
   `$GITHUB_PATH`, or overwrite the action's files -- and an impostor reports

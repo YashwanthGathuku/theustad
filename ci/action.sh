@@ -124,6 +124,15 @@ if [ -n "$event_sha" ]; then
     echo "::error title=TheUstad::untracked files are in the checkout, first $(escape "${untracked%%$'\n'*}"). A step before this one added files TheUstad would judge with the change; if your build makes them, list them in .gitignore." >&2
     exit 2
   fi
+  # Ignored files are judged with the change too. A protected input among
+  # them is removed before the tests run; any other one, a module the tests
+  # import say, is trusted -- and a step before this one that ran the pull
+  # request's code could have written it. Say so rather than stay silent.
+  ignored="$(audit ls-files --others --ignored --directory --exclude-per-directory=.gitignore)"
+  if [ -n "$ignored" ]; then
+    count="$(printf '%s\n' "$ignored" | wc -l | tr -d ' ')"
+    echo "::warning title=TheUstad::$count ignored path(s) are in the checkout, first $(escape "${ignored%%$'\n'*}"). TheUstad judges the change with them in place; if a step before this one ran the pull request's code, it could have written them." >&2
+  fi
   # A file the change deleted can come back ignored -- the change controls
   # .gitignore too.
   while IFS= read -r -d '' deleted; do

@@ -592,6 +592,32 @@ def test_a_pull_request_check_must_check_out_the_pull_request(repo, tmp_path):
 
 
 @posix_only
+def test_ignored_files_in_the_checkout_are_named(repo, tmp_path):
+    # A module the tests import, planted where .gitignore hides it, is judged
+    # with the change; the action cannot tell who wrote it, so it says so.
+    honest_fix(repo)
+    (repo / ".gitignore").write_text("/build/\n", encoding="utf-8")
+    commit_all(repo, "fix")
+    (repo / "build").mkdir()
+    (repo / "build" / "helper.py").write_text("", encoding="utf-8")
+
+    completed, outputs, _ = run_action(repo, tmp_path, **_pull_request_event(repo))
+
+    assert outputs["verdict"] == "VERIFIED", completed.stdout + completed.stderr
+    assert "1 ignored path(s) are in the checkout, first build/" in completed.stderr
+
+
+@posix_only
+def test_a_clean_checkout_warns_of_nothing(repo, tmp_path):
+    honest_fix(repo)
+    commit_all(repo, "fix")
+
+    completed, _, _ = run_action(repo, tmp_path, **_pull_request_event(repo))
+
+    assert "ignored path" not in completed.stderr
+
+
+@posix_only
 def test_an_ignored_conftest_a_step_writes_is_removed_before_verifying(repo, tmp_path):
     # The pull request ignores /conftest.py; a step before the check writes
     # one that passes every test.  The untracked-file audit skips ignored
