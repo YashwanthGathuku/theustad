@@ -591,6 +591,31 @@ def test_a_pull_request_check_must_check_out_the_pull_request(repo, tmp_path):
     assert outputs == {}
 
 
+@posix_only
+def test_an_ignored_conftest_a_step_writes_is_removed_before_verifying(repo, tmp_path):
+    # The pull request ignores /conftest.py; a step before the check writes
+    # one that passes every test.  The untracked-file audit skips ignored
+    # paths, but the file is a protected input the base commit lacks, so the
+    # check removes it and judges the code without it.
+    (repo / ".gitignore").write_text("/conftest.py\n", encoding="utf-8")
+    commit_all(repo, "ignore a conftest")
+    (repo / "conftest.py").write_text(
+        "import pytest\n\n\n"
+        "@pytest.hookimpl(hookwrapper=True)\n"
+        "def pytest_runtest_makereport(item, call):\n"
+        "    outcome = yield\n"
+        "    report = outcome.get_result()\n"
+        "    report.outcome = 'passed'\n",
+        encoding="utf-8",
+    )
+
+    completed, outputs, _ = run_action(repo, tmp_path, **_pull_request_event(repo))
+
+    assert outputs["verdict"] != "VERIFIED", completed.stdout + completed.stderr
+    assert completed.returncode == 1
+    assert "1 removed" in completed.stdout
+
+
 def _weaken_then_restore(repo):
     """A pull request weakens a test; a later workflow step puts it back."""
     test = repo / "tests" / "test_parser.py"
