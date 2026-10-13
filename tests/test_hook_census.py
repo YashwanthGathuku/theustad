@@ -479,3 +479,46 @@ def _protected_entry_count(session) -> int:
     manifests = list(session.home.rglob("manifest.json"))
     assert len(manifests) == 1, [str(path) for path in manifests]
     return len(json.loads(manifests[0].read_text())["entries"])
+
+
+WRITES_A_FIXTURE = (
+    "from pathlib import Path\n\n\ndef test_writes_a_fixture():\n"
+    "    Path(__file__).with_name('generated.txt').write_text('made by the suite')\n"
+)
+REWRITES_A_FIXTURE = (
+    "from pathlib import Path\n\n\ndef test_rewrites_a_fixture():\n"
+    "    Path(__file__).with_name('data.txt').write_text('rewritten by the suite')\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("extra", "path", "kept"),
+    [
+        ({"test_writes.py": WRITES_A_FIXTURE}, "generated.txt", None),
+        (
+            {"test_rewrites.py": REWRITES_A_FIXTURE, "data.txt": "as committed"},
+            "data.txt",
+            "as committed",
+        ),
+    ],
+)
+def test_what_the_census_probe_changes_is_not_blamed_on_the_agent(
+    tmp_path, extra, path, kept
+):
+    # The probe runs the suite after the freeze and before the agent acts.
+    # A test that writes a protected path changed the tree, and the first
+    # Stop called that the agent's tampering before verification.
+    session = _Session(tmp_path, extra=extra)
+    written = session.repo / "tests" / path
+
+    assert (written.read_text() if written.exists() else None) == kept
+    assert f"tests/{path}" in session.started.stdout
+    assert any(
+        f"tests/{path}" in record["data"].get("message", "")
+        for record in session.audit()
+        if record["kind"] == "warning"
+    )
+    response = session.stop(HONEST)
+    assert "before verification" not in response.stderr
+    # The verifier writes it again, which is what that warning is for.
+    assert "during verification" in response.stderr

@@ -56,6 +56,10 @@ class Tampering:
         return self.added
 
     @property
+    def paths(self) -> list[str]:
+        return sorted({*self.modified, *self.deleted, *self.added})
+
+    @property
     def clean(self) -> bool:
         return not (self.modified or self.deleted or self.added)
 
@@ -500,3 +504,11 @@ def restore(repo: str | os.PathLike[str], manifest: Manifest) -> None:
             f"modified={remaining.modified}, deleted={remaining.deleted}, "
             f"added={remaining.added}"
         )
+
+
+def revert(repo: str | os.PathLike[str], manifest: Manifest) -> Tampering:
+    """Put the protected paths back as frozen, and say what had changed."""
+    changed = check(repo, manifest)
+    if changed:
+        restore(repo, manifest)
+    return changed

@@ -26,7 +26,11 @@ from theustadlib import (
     enrollment,
     hookadapter,
 )
-from theustadlib.census import CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
+from theustadlib.census import (
+    CENSUS_CHANGED_PROTECTED,
+    CENSUS_EVIDENCE,
+    CENSUS_UNSUPERVISED,
+)
 from theustadlib.chain import AuditChain
 from theustadlib.chain import verify as verify_audit_chain
 from theustadlib.claims import Claim, find_claims
@@ -37,6 +41,7 @@ from theustadlib.freezer import (
     check,
     freeze,
     restore,
+    revert,
 )
 from theustadlib.session import (
     DEFAULT_INITIAL_CMD,
@@ -318,6 +323,17 @@ class TheUstadRunner:
             # Not left behind: a round's report only has to look like this
             # one, and the verifier process can reach this directory.
             census.clear_report(probe_report)
+            # The probe ran the suite after the freeze, before the agent: what
+            # it changed among the protected files is not the agent's doing.
+            changed = revert(self.repo, manifest)
+            if changed:
+                message = CENSUS_CHANGED_PROTECTED.format(paths=", ".join(changed.paths))
+                audit.append(
+                    round_number=0,
+                    kind="warning",
+                    data={"message": message, "paths": changed.paths},
+                )
+                self.output(message)
             if collected:
                 baseline_census = collected
                 self.output(

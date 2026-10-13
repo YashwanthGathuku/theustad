@@ -361,6 +361,26 @@ ambiguity: where several tokens could be the interpreter, **all** of them must
 be safe, so an unreadable launcher cannot hide an isolated Python behind an
 option's operand.
 
+### When the suite writes protected files
+
+The baseline run happens after the protected files are frozen and before the
+agent acts. A test that writes among them, a generated fixture under `tests/`
+for instance, changes the frozen tree before the agent has done anything.
+TheUstad puts those files back and names them, at `SessionStart` and in the
+wrapper's output:
+
+```text
+THEUSTAD_WARNING running the verifier for the test census changed protected
+files: tests/generated.txt. They were put back, and the agent is not blamed
+for it. ...
+```
+
+The verifier will usually write them again at every round, and a protected
+file changed during verification is `TAMPERED`, because it cannot be told
+from the agent's code rewriting a test as it runs. So no round can verify
+until the tests write somewhere else, or the protected patterns
+(`--protect`) leave those files out.
+
 ### What the census does not defend against
 
 The report is written by the verifier, and the verifier executes the source

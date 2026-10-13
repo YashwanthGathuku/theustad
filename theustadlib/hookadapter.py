@@ -17,10 +17,10 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import census, claudesettings, enrollment, geminisettings, groksettings
-from .census import CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
+from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
-from .freezer import Tampering, check, freeze, restore
+from .freezer import Manifest, Tampering, check, freeze, restore, revert
 from .verifier import VerificationResult, run as run_verifier
 
 
@@ -752,7 +752,9 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     enrollment.save_session_policy(state_dir, policy)
     enrollment.reset_blocks(state_dir)
 
-    census_summary = _take_census_baseline(repo, state_dir, policy)
+    census_summary, probe_changes = _take_census_baseline(
+        repo, state_dir, policy, manifest
+    )
 
     audit = AuditChain(state_dir / "logs")
     audit.append(
@@ -798,6 +800,14 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             data={"message": message, "verifier": list(policy.verifier_argv)},
         )
         warnings.append(message)
+    if probe_changes:
+        message = CENSUS_CHANGED_PROTECTED.format(paths=", ".join(probe_changes.paths))
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "paths": probe_changes.paths},
+        )
+        warnings.append(message)
 
     if warnings:
         return _system_message("\n\n".join(warnings))
@@ -805,8 +815,8 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
 
 
 def _take_census_baseline(
-    repo: Path, state_dir: Path, policy: enrollment.Policy
-) -> dict[str, Any]:
+    repo: Path, state_dir: Path, policy: enrollment.Policy, manifest: Manifest
+) -> tuple[dict[str, Any], Tampering | None]:
     """Record which acceptance tests exist before the agent touches anything.
 
     It has to happen here rather than at Stop: a module-level skip planted
@@ -815,9 +825,14 @@ def _take_census_baseline(
     opposite reason -- the repository moves on between enrolling and a
     session, and a stale baseline would report honestly retired tests as
     missing.
+
+    The probe runs the repository's own suite after the protected files are
+    frozen, before the agent acts, so whatever it changes among them is put
+    back here and returned, rather than charged to the agent at the first
+    Stop.
     """
     if not (policy.census and census.is_pytest_verifier(policy.verifier_argv)):
-        return {"armed": False, "tests": 0, "detail": "not supervising"}
+        return {"armed": False, "tests": 0, "detail": "not supervising"}, None
 
     report = state_dir / "census-baseline.xml"
     census.clear_report(report)
@@ -839,6 +854,7 @@ def _take_census_baseline(
         detail = census.incomplete_run(probe) or ("no report" if not collected else "")
         if detail:
             collected = None
+    changed = revert(repo, manifest)
 
     # A baseline of entries that asserted nothing supervises nothing: pytest
     # abandons the run on a collection error, so the whole report can be one
@@ -854,7 +870,7 @@ def _take_census_baseline(
         "armed": bool(collected),
         "tests": len(carrying),
         "detail": detail,
-    }
+    }, (changed or None)
 
 
 def _unbound_continuation(

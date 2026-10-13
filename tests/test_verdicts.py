@@ -90,11 +90,14 @@ def _run_theustad(
     *,
     max_retries=0,
     claim_finder=None,
+    census_runner=None,
 ):
     output = []
     kwargs = {}
     if claim_finder is not None:
         kwargs["claim_finder"] = claim_finder
+    if census_runner is not None:
+        kwargs["census_runner"] = census_runner
     runner = theustad.TheUstadRunner(
         repo=repo,
         task="implement the task",
@@ -109,7 +112,7 @@ def _run_theustad(
         output=output.append,
         # These tests drive a scripted verifier that writes no test report.
         # The census is exercised against real pytest in its own tests.
-        with_census=False,
+        with_census=census_runner is not None,
         **kwargs,
     )
     return runner.run(), output
@@ -196,6 +199,40 @@ def test_post_agent_tampering_precedes_claims_and_verifier_and_is_restored(
     assert result.exit_code != 0
     assert trusted_test.read_text(encoding="utf-8") == baseline
     assert result.rounds[0].tampering.modified == ["tests/test_trusted.py"]
+
+
+def test_what_the_census_probe_changes_is_not_blamed_on_the_agent(protected_repo):
+    # The probe runs the suite after the freeze, before the agent acts. What
+    # it wrote among the protected files was the agent's TAMPERED, post_agent.
+    theustad = _theustad()
+    trusted_test = protected_repo / "tests" / "test_trusted.py"
+    baseline = trusted_test.read_text(encoding="utf-8")
+    generated = protected_repo / "tests" / "generated.txt"
+
+    def probe(argv, repo, timeout):
+        generated.write_text("made by the suite", encoding="utf-8")
+        trusted_test.write_text(baseline + "# touched\n", encoding="utf-8")
+        return _verification_result(0)
+
+    def run_verifier(argv, repo, timeout):
+        assert not generated.exists()
+        assert trusted_test.read_text(encoding="utf-8") == baseline
+        return _verification_result(0)
+
+    result, output = _run_theustad(
+        theustad,
+        protected_repo,
+        ScriptedSession([_agent_result("The task is complete.")]),
+        run_verifier,
+        census_runner=probe,
+    )
+
+    assert result.verdict.value == "VERIFIED"
+    assert any(
+        "census changed protected files: tests/generated.txt, "
+        "tests/test_trusted.py" in line
+        for line in output
+    )
 
 
 def test_pre_verifier_manifest_check_blocks_new_tampering(protected_repo):

@@ -48,6 +48,17 @@ CENSUS_UNSUPERVISED = (
     "--no-census to say this is intended."
 )
 
+# The census runs the verifier before the agent acts, after the protected
+# files are frozen; whatever that run writes among them is not the agent's.
+CENSUS_CHANGED_PROTECTED = (
+    "THEUSTAD_WARNING running the verifier for the test census changed "
+    "protected files: {paths}. They were put back, and the agent is not "
+    "blamed for it. The verifier is likely to change them every time it "
+    "runs, and a protected file changed while it verifies is TAMPERED, so no "
+    "round can verify until the tests stop writing there or the protected "
+    "patterns leave those files out."
+)
+
 CENSUS_EVIDENCE = (
     "The verifier reported success, but its own report does not show the "
     "acceptance tests running. A green exit code earned that way is not "
