@@ -160,14 +160,47 @@ adapter reads, with paths and the session id redacted.
 `tests/test_copilot_live.py` replays a tampered and an honest session in
 prompt mode and an honest one in the terminal UI when the binary is installed.
 
+## Grok Build `SessionStart` and `Stop`, through Claude Code's hooks
+
+Recorded from grok 1.0.52 in prompt mode (`-p`) against the same stand-in
+chat completions API (a `[model.*]` entry with `base_url` in
+`$GROK_HOME/config.toml`), with recording hooks in `~/.grok/hooks/` and in
+`~/.claude/settings.json`. Grok runs both, with the same payload.
+
+- Keys are camelCase: `hookEventName` (`session_start`, `stop`), `sessionId`,
+  `cwd`, `workspaceRoot`, `timestamp`, `permissionMode`; on Stop also
+  `transcriptPath`, `promptId`, `reason`, `stopHookActive`,
+  `lastAssistantMessage`, `backgroundTasks`, `sessionCrons`. `SessionStart`
+  carries `source` (`new`, or `load` for a session reopened from disk).
+- Snake_case aliases are added for `hook_event_name` (Claude Code's
+  PascalCase value), `session_id`, `transcript_path` and `permission_mode`,
+  but not for `stop_hook_active` or `last_assistant_message`. Read as Claude
+  Code's, a Grok Stop fails to parse; `parse_grok` reads Grok's own names.
+- A Stop with `reason` other than `end_turn` (`shutdown`, `channel_closed`)
+  is the one Grok fires as the session closes, with no
+  `lastAssistantMessage`. Its answer is ignored.
+- A Stop blocks with exit 2 and the reason on stderr, or with
+  `{"decision": "block", "reason": ...}` on stdout. Grok sends the reason to
+  the model and fires Stop again with `stopHookActive: true`, up to eight
+  times a turn. Other exit codes and timeouts let the stop through.
+- `SessionStart` is not awaited: the turn's first model request went out
+  before a five-second `SessionStart` hook had started.
+- Hooks run through `sh -c` with `GROK_HOOK_EVENT`, `GROK_SESSION_ID`,
+  `GROK_WORKSPACE_ROOT` and `CLAUDE_PROJECT_DIR` set; `timeout` is in seconds
+  and 3600 is honoured.
+
+Fixtures: `tests/fixtures/hooks/grok/session_start.json`, `stop.json` and
+`stop_session_end.json`, with paths and the session id redacted.
+
 ## Fail-closed parsing
 
 `SubagentStop`, `StopFailure`, substring matches, missing identity fields,
 unknown vendors, and a command/payload event mismatch are rejected.
-`parse_codex` and `parse_copilot` are their own parsers, not aliases of
-`parse_claude`: similar-looking vendor schemas are not treated as
+`parse_codex`, `parse_copilot` and `parse_grok` are their own parsers, not
+aliases of `parse_claude`: similar-looking vendor schemas are not treated as
 interchangeable, and a Claude Code payload is refused as a Codex or Copilot
-one.
+one. A Grok payload is recognised by its `hookEventName` key, which Claude
+Code never sends.
 
 ## Required live-capture promotion checkpoint
 

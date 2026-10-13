@@ -102,6 +102,7 @@ after installation, then follow [the plugin guide](docs/PLUGIN_GUIDE.md).
 | Claude Code hook (experimental) | Guardrail | Automatic verification when Claude tries to stop | The Claude Code plugin or `install-hooks`, then `enroll`: [Claude Code guide](docs/CLAUDE_CODE.md) |
 | Codex CLI hook (experimental) | Guardrail | Automatic verification when Codex finishes a turn | `install-hooks --agent codex`, trust them in Codex's `/hooks`, then `enroll`: [Codex guide](docs/CODEX.md) |
 | Copilot CLI hook (experimental) | Guardrail | Automatic verification when GitHub Copilot CLI finishes a turn | `install-hooks --agent copilot`, then `enroll`: [Copilot guide](docs/COPILOT.md) |
+| Grok Build (experimental) | Guardrail | Automatic verification when Grok Build finishes a turn | Grok runs the Claude Code hooks: `install-hooks`, then `enroll`: [Claude Code guide](docs/CLAUDE_CODE.md#grok-build-runs-these-hooks-too) |
 
 **Which one?** If agents open pull requests, start with the pull request
 check. It works with Codex, Claude Code, opencode, aider or anything else,

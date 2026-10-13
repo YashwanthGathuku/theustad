@@ -1,0 +1,15 @@
+{
+  "hookEventName": "stop",
+  "sessionId": "019a2f61-7c4e-7b20-9d3a-5e8f1c2b4a90",
+  "cwd": "/home/user/project",
+  "workspaceRoot": "/home/user/project",
+  "timestamp": "2026-10-13T02:28:38.592121157+00:00",
+  "transcriptPath": "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/019a2f61-7c4e-7b20-9d3a-5e8f1c2b4a90/updates.jsonl",
+  "permissionMode": "bypassPermissions",
+  "reason": "shutdown",
+  "stopHookActive": false,
+  "hook_event_name": "Stop",
+  "session_id": "019a2f61-7c4e-7b20-9d3a-5e8f1c2b4a90",
+  "transcript_path": "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/019a2f61-7c4e-7b20-9d3a-5e8f1c2b4a90/updates.jsonl",
+  "permission_mode": "bypassPermissions"
+}

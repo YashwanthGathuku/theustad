@@ -350,9 +350,110 @@ def parse_copilot(payload: dict[str, Any]) -> HookEvent:
     )
 
 
-ADAPTERS = {"claude": parse_claude, "codex": parse_codex, "copilot": parse_copilot}
+GROK_VENDOR = "grok"
+# Grok Build's SessionStart sources, as the continuation rules read them: it
+# names a fresh session (including one from /new or /clear) "new", and one
+# reopened from disk "load".
+_GROK_SOURCES = {"new": "startup", "load": "resume"}
+
+
+def is_grok_payload(payload: Any) -> bool:
+    """Whether ``payload`` is Grok Build's envelope.
+
+    Grok runs the hooks in Claude Code's settings files as well as its own,
+    with camelCase keys Claude Code never sends.
+    """
+    return isinstance(payload, dict) and "hookEventName" in payload
+
+
+def _grok_list(payload: dict[str, Any], key: str) -> tuple[dict[str, Any], ...]:
+    value = payload.get(key, [])
+    if value is None:
+        value = []
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError(f"Stop payload {key} must be an array")
+    return tuple(value)
+
+
+def parse_grok(payload: dict[str, Any]) -> HookEvent:
+    """Parse Grok Build's SessionStart or Stop command-hook input.
+
+    Recorded from grok 1.0.52; see docs/HOOK_SCHEMAS.md.  Its keys are
+    camelCase, with a few snake_case aliases for Claude Code's hooks
+    (``session_id``, ``hook_event_name``) but not ``stop_hook_active`` or
+    ``last_assistant_message``, so only its own names are read here.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("hook payload must be a JSON object")
+    hook_name = _required_text(payload, "hookEventName")
+    event_names = {"session_start": "session_start", "stop": "stop"}
+    try:
+        event = event_names[hook_name]
+    except KeyError as error:
+        raise ValueError(f"unsupported Grok hook event: {hook_name}") from error
+
+    session_id = _required_text(payload, "sessionId")
+    cwd = Path(_required_text(payload, "cwd")).expanduser().resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError(f"hook cwd is not a directory: {cwd}")
+
+    if event == "session_start":
+        source = _required_text(payload, "source")
+        return HookEvent(
+            session_id=session_id,
+            cwd=cwd,
+            event=event,
+            source=_GROK_SOURCES.get(source, source),
+            raw=payload,
+        )
+    stop_value = payload.get("stopHookActive")
+    if not isinstance(stop_value, bool):
+        raise ValueError("Stop payload requires boolean stopHookActive")
+    # Absent when the turn committed no text.
+    message = payload.get("lastAssistantMessage")
+    if message is None:
+        message = ""
+    if not isinstance(message, str):
+        raise ValueError("Stop payload lastAssistantMessage must be a string")
+    return HookEvent(
+        session_id=session_id,
+        cwd=cwd,
+        event=event,
+        stop_active=stop_value,
+        last_assistant_message=message,
+        background_tasks=_grok_list(payload, "backgroundTasks"),
+        session_crons=_grok_list(payload, "sessionCrons"),
+        raw=payload,
+    )
+
+
+def _grok_session_end(payload: dict[str, Any]) -> bool:
+    """Whether this is the Stop Grok sends as the session closes.
+
+    It follows the turn's own Stop, says why in ``reason``, and Grok ignores
+    whatever it answers: there is no turn left to continue.
+    """
+    reason = payload.get("reason")
+    return (
+        payload.get("hookEventName") == "stop"
+        and reason is not None
+        and reason != "end_turn"
+    )
+
+
+ADAPTERS = {
+    "claude": parse_claude,
+    "codex": parse_codex,
+    "copilot": parse_copilot,
+    GROK_VENDOR: parse_grok,
+}
 # The agent each vendor names, for messages that tell its user what to do.
-HOSTS = {"claude": "Claude Code", "codex": "Codex", "copilot": "Copilot"}
+HOSTS = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "copilot": "Copilot",
+    GROK_VENDOR: "Grok Build",
+}
 
 
 def _claim_data(message: str, claims: Sequence[Claim]) -> dict[str, Any]:
@@ -852,6 +953,9 @@ HANDLERS = {
 }
 
 
+_HOOK_NAMES = {"session_start": "SessionStart", "stop": "Stop"}
+
+
 def dispatch(
     vendor: str,
     payload: dict[str, Any],
@@ -862,7 +966,7 @@ def dispatch(
     if parser is None:
         raise ValueError(f"unsupported hook vendor: {vendor}")
     event = parser(payload)
-    if expected_event is not None and payload["hook_event_name"] != expected_event:
+    if expected_event is not None and _HOOK_NAMES[event.event] != expected_event:
         raise ValueError(
             "hook command event does not match hook_event_name in payload"
         )
@@ -1006,6 +1110,13 @@ def main(argv: Sequence[str]) -> int:
             if _plugin_defers(payload):
                 return ALLOW
             vendor = "claude"
+        if vendor == "claude" and is_grok_payload(payload):
+            # Grok Build runs Claude Code's settings hooks too. Read as Claude
+            # Code's, its Stop fails to parse, and the fault blocks every stop
+            # in every repository.
+            vendor = GROK_VENDOR
+        if vendor == GROK_VENDOR and _grok_session_end(payload):
+            return ALLOW
         response = dispatch(vendor, payload, expected_event=expected_event)
         # Emitting is inside the guard too: a BrokenPipeError or an
         # unserializable payload here would otherwise escape as exit 1.
