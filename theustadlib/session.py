@@ -293,9 +293,10 @@ class AgentSession:
             if agent_text is not None:
                 self.last_agent_message = agent_text
 
-        open_streams = len(streams)
         try:
-            while process.poll() is None or open_streams:
+            # Until the agent exits: a process it leaves behind can keep its
+            # pipes open, and printing, for ever.
+            while process.poll() is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
@@ -303,12 +304,8 @@ class AgentSession:
                 try:
                     name, line = lines.get(timeout=min(0.05, remaining))
                 except queue.Empty:
-                    if process.poll() is not None:
-                        break
                     continue
-                if line is None:
-                    open_streams -= 1
-                else:
+                if line is not None:
                     consume(name, line)
         finally:
             normal_exit_code = process.poll()
@@ -316,7 +313,9 @@ class AgentSession:
 
         for reader in readers:
             reader.join(timeout=1)
-        while True:
+        # What was read by now, and no more: a process outside the group can
+        # still be writing.
+        for _ in range(lines.qsize()):
             try:
                 name, line = lines.get_nowait()
             except queue.Empty:

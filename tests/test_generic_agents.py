@@ -5,9 +5,11 @@ The real CLIs are driven in tests/test_generic_live.py.
 """
 
 import json
+import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -160,3 +162,37 @@ def test_the_codex_resume_still_appends_its_thread_id(tmp_path):
         ["codex", "exec", "resume", "thread-1", "fix it"],
         ["agent", "--continue", "fix it"],
     ]
+
+
+def test_a_background_process_the_agent_leaves_does_not_hold_the_round(tmp_path):
+    # A dev server the agent starts inherits its stdout and keeps printing.
+    # The round ends when the agent does; the server is stopped with it.
+    agent = tmp_path / "agent.py"
+    marker = tmp_path / "server.pid"
+    agent.write_text(
+        "import subprocess, sys\n"
+        "server = subprocess.Popen([sys.executable, '-c', "
+        "'import time\\nwhile True:\\n    print(\"tick\", flush=True)\\n    time.sleep(0.005)'])\n"
+        f"open({str(marker)!r}, 'w').write(str(server.pid))\n"
+        "print('The fix is complete and all tests pass.', flush=True)\n"
+    )
+    session = AgentSession(
+        [sys.executable, str(agent)], None, tmp_path, 20, reply="text"
+    )
+
+    started = time.monotonic()
+    result = session.start("task")
+
+    assert time.monotonic() - started < 10
+    assert not result.timed_out and result.exit_code == 0
+    assert "The fix is complete" in result.last_agent_message
+    if os.name == "posix":
+        server = int(marker.read_text())
+        for _ in range(100):
+            try:
+                os.kill(server, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("the agent's background process was left running")

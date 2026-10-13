@@ -4,6 +4,7 @@ Each test plays the agent itself, editing the repository between checks,
 with real pytest as the verifier.
 """
 
+import json
 import shlex
 import subprocess
 import sys
@@ -132,3 +133,25 @@ def test_the_cli_module_exports_the_api():
     import theustad
 
     assert theustad.Guard is Guard and theustad.Verdict is Verdict
+
+
+@pytest.mark.parametrize("why", ["not pytest", "no tests ran"])
+def test_a_census_that_stands_down_says_so_in_the_audit_chain(repo, tmp_path, why):
+    # A VERIFIED chain must not hide that the tests' running went unchecked.
+    if why == "not pytest":
+        verifier = [sys.executable, "-B", "-c", "pass"]
+    else:
+        (repo / "tests" / "test_calc.py").unlink()
+        verifier = VERIFIER
+    guard = Guard(repo, verifier=verifier, state_dir=tmp_path / "state")
+    _fix(repo)
+    guard.check("Fixed; all tests pass.")
+    guard.close()
+
+    warnings = [
+        record["data"]["message"]
+        for record in map(json.loads, guard.audit_path.read_text().splitlines())
+        if record["kind"] == "warning"
+    ]
+    assert any("census did not arm" in message for message in warnings), warnings
+    assert guard.census_tests is None

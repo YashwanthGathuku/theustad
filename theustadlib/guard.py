@@ -274,9 +274,11 @@ class Guard:
             return manifest, self.audit, None
         if not census.is_pytest_verifier(self.verifier_argv):
             # Standing down silently would look exactly like having nothing
-            # to report.
-            self.warnings.append(CENSUS_UNSUPERVISED.format(detail="not supervising"))
-            self.output(self.warnings[-1])
+            # to report, in the audit chain as much as on screen.
+            self._warn(
+                CENSUS_UNSUPERVISED.format(detail="not supervising"),
+                verifier=list(self.verifier_argv),
+            )
             return manifest, self.audit, None
 
         # Taken before the agent runs: a module-level skip planted later
@@ -314,11 +316,10 @@ class Guard:
         # Either nothing was collected, or this verifier does not write the
         # report the census reads. Neither is the agent's doing, so the census
         # stands down instead of blocking every round -- said out loud.
-        message = CENSUS_UNSUPERVISED.format(
-            detail=incomplete or "no usable baseline report"
+        self._warn(
+            CENSUS_UNSUPERVISED.format(detail=incomplete or "no usable baseline report"),
+            verifier=list(self.verifier_argv),
         )
-        self.warnings.append(message)
-        self.output(message)
         return manifest, self.audit, None
 
     # -- judging ---------------------------------------------------------
