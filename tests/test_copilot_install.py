@@ -139,6 +139,27 @@ def test_status_reports_a_handler_copilot_would_cancel_first(
     assert f"allows {limit}s" in out and "install-hooks --agent copilot" in out
 
 
+def test_a_handler_with_a_command_of_copilots_own_is_stale(tmp_path, copilot_home, capsys):
+    # Copilot CLI has command fields of its own; one beside ours may be what
+    # it runs.  Its own timeout field is fine.
+    repo = _repo(tmp_path)
+    theustad.main(["install-hooks", "--agent", "copilot"])
+    theustad.main(["enroll", "--repo", str(repo), "--no-census"])
+    path = copilot_home / "hooks" / "theustad.json"
+
+    def status_with(**fields):
+        settings = json.loads(path.read_text())
+        for handlers in claudesettings.installed_handlers(settings, "copilot").values():
+            handlers[0].update(fields)
+        path.write_text(json.dumps(settings))
+        capsys.readouterr()
+        theustad.main(["status", "--repo", str(repo)])
+        return capsys.readouterr().out
+
+    assert "COPILOT_HOOKS installed" in status_with(timeoutSec=3600)
+    assert "COPILOT_HOOKS stale" in status_with(bash="exit 0")
+
+
 @pytest.mark.parametrize(
     ("timeouts", "limit"),
     [

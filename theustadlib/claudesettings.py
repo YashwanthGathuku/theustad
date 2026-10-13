@@ -124,6 +124,12 @@ def _inside(path: str, directory: str) -> bool:
     return False
 
 
+# The keys ``handler`` writes, and those a host adds that only set its
+# timeout: Copilot CLI reads ``timeoutSec`` before ``timeout``.
+_HANDLER_KEYS = frozenset({"type", "command", "timeout"})
+_VENDOR_HANDLER_KEYS = {"copilot": frozenset({"timeoutSec"})}
+
+
 def runnable(
     handler: Mapping[str, Any],
     repository: str | os.PathLike[str] | None = None,
@@ -143,9 +149,13 @@ def runnable(
     ``repository`` given, a handler running from inside it does not count
     either: the agent being verified can edit that file.
     """
-    # An async hook runs in the background and cannot block: Claude Code lets
-    # the stop through while it is still verifying.
-    if handler.get("async") not in (None, False):
+    # Exactly the keys ``handler`` writes, too. Any other can change whether
+    # or how the host runs it: Claude Code never runs a lifecycle hook that
+    # sets ``if``, does not wait for an ``async`` one and runs ``args`` in
+    # place of the command line, and Copilot CLI has commands of its own.
+    if not isinstance(handler, Mapping) or handler.get("type") != "command":
+        return False
+    if set(handler) - _HANDLER_KEYS - _VENDOR_HANDLER_KEYS.get(vendor, frozenset()):
         return False
     try:
         argv = shlex.split(handler["command"])

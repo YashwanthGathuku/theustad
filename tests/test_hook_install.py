@@ -446,17 +446,31 @@ def test_plugin_still_defers_to_a_handler_outside_the_repository(
     assert _plugin_hook("Stop", _stop_payload(repo), monkeypatch) == hookadapter.ALLOW
 
 
-@pytest.mark.parametrize("value", [True, "true"])
-def test_plugin_does_not_defer_to_an_async_handler(tmp_path, monkeypatch, capsys, value):
-    # An async hook runs in the background: Claude Code ends the turn without
-    # waiting for it, so it never blocks a stop, whatever it decides.
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        # Claude Code ends the turn without waiting for an async hook.
+        ("async", True),
+        ("async", "true"),
+        # It never runs a lifecycle hook that sets `if`.
+        ("if", "Bash(git *)"),
+        # And these change what runs.
+        ("args", ["--version"]),
+        ("shell", "powershell"),
+    ],
+)
+def test_plugin_does_not_defer_to_a_handler_install_hooks_did_not_write(
+    tmp_path, monkeypatch, capsys, field, value
+):
+    # The command is still exactly ours, but the handler around it no longer
+    # blocks a stop, or no longer runs that command.
     monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
     repo = _repo(tmp_path)
     theustad.main(["enroll", "--repo", str(repo), "--no-census"])
     theustad.main(["install-hooks"])
     settings = claudesettings.read_settings(settings_file())
     for handlers in claudesettings.installed_handlers(settings).values():
-        handlers[0]["async"] = value
+        handlers[0][field] = value
     claudesettings.write_settings(settings_file(), settings)
     capsys.readouterr()
 
@@ -466,7 +480,7 @@ def test_plugin_does_not_defer_to_an_async_handler(tmp_path, monkeypatch, capsys
 
     theustad.main(["status", "--repo", str(repo)])
     assert "CLAUDE_HOOKS stale" in capsys.readouterr().out
-    # Installing again writes the handler that waits.
+    # Installing again writes the handler as it should be.
     theustad.main(["install-hooks"])
     capsys.readouterr()
     theustad.main(["status", "--repo", str(repo)])

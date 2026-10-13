@@ -56,7 +56,7 @@ changes, for example after a reinstall from another path, Codex asks again.
 - `CODEX_HOOKS untrusted`: Codex will not run them yet, or they changed since
   you trusted them
 - `CODEX_HOOKS disabled`: hooks are turned off in Codex's `config.toml`
-- `CODEX_HOOKS stale`: a handler cannot start, or is not the command
+- `CODEX_HOOKS stale`: a handler cannot start, or is not the handler
   `install-hooks` writes
 - `CODEX_HOOKS unsafe`: a handler runs TheUstad from inside that repository
 - `CODEX_HOOKS short`: a handler's timeout is below the repository's hook
