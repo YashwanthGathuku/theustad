@@ -59,6 +59,8 @@ changes, for example after a reinstall from another path, Codex asks again.
 - `CODEX_HOOKS stale`: a handler cannot start, or is not the command
   `install-hooks` writes
 - `CODEX_HOOKS unsafe`: a handler runs TheUstad from inside that repository
+- `CODEX_HOOKS short`: a handler's timeout is below the repository's hook
+  timeout, so Codex would cancel a Stop that is still verifying
 
 Reading trust needs Python 3.11 or newer. On Python 3.10 `status` says the
 trust is unknown; check `/hooks` in Codex instead.

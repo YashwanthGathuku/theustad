@@ -111,10 +111,13 @@ starts, so enrolling or re-enrolling never changes a session already running.
 - `stale`: a handler cannot start, names a relative path, or is not the
   command `install-hooks` writes
 - `unsafe`: a handler runs TheUstad from inside that repository
+- `short`: a handler's timeout has been cut below the repository's hook
+  timeout since enrollment, so Claude Code would cancel a Stop that is still
+  verifying and let it through
 - `disabled`: your settings set `disableAllHooks`, so no hook runs at all
 
-Run `install-hooks` again, from a clone outside the repository, to fix either
-of the last two. `unenroll --repo PATH --yes` removes the policy.
+Run `install-hooks` again, from a clone outside the repository, to fix
+`stale`, `unsafe` or `short`. `unenroll --repo PATH --yes` removes the policy.
 
 ## 3. What a session looks like
 

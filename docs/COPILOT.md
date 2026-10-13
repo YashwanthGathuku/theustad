@@ -52,6 +52,9 @@ new Copilot session in the repository, interactive or with `-p`.
 - `COPILOT_HOOKS stale`: a handler cannot start, or is not the command
   `install-hooks` writes
 - `COPILOT_HOOKS unsafe`: a handler runs TheUstad from inside that repository
+- `COPILOT_HOOKS short`: a handler's `timeoutSec` or `timeout`, or Copilot's
+  30-second default when it names neither, is below the repository's hook
+  timeout, so Copilot would cancel a Stop that is still verifying
 
 ## What a session looks like
 

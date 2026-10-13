@@ -156,6 +156,23 @@ def test_status_says_when_it_cannot_read_trust(tmp_path, capsys):
     assert "trust unknown" in capsys.readouterr().out
 
 
+def test_status_reports_a_handler_codex_would_cancel_first(tmp_path, codex_home, capsys):
+    repo = _repo(tmp_path)
+    theustad.main(["install-hooks", "--agent", "codex"])
+    theustad.main(["enroll", "--repo", str(repo), "--no-census"])
+    path = codex_home / "hooks.json"
+    settings = json.loads(path.read_text())
+    claudesettings.installed_handlers(settings, "codex")["Stop"][0]["timeout"] = 30
+    path.write_text(json.dumps(settings))
+    capsys.readouterr()
+
+    theustad.main(["status", "--repo", str(repo)])
+
+    out = capsys.readouterr().out
+    assert f"CODEX_HOOKS short {path}" in out
+    assert "allows 30s" in out and "install-hooks --agent codex" in out
+
+
 def test_enroll_refuses_a_deadline_the_codex_hooks_would_cancel(tmp_path, codex_home, capsys):
     repo = _repo(tmp_path)
     codex_home.mkdir()

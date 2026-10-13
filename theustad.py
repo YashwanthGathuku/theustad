@@ -879,7 +879,9 @@ def _installed_hook_state() -> tuple[
     return path, claudesettings.installed_handlers(settings), disabled
 
 
-def _codex_hook_status(repo: str | Path) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+def _codex_hook_status(
+    repo: str | Path, hook_timeout: float | None = None
+) -> tuple[str, dict[str, list[dict[str, Any]]]]:
     """The CODEX_HOOKS status line for ``repo``, and the handlers it read.
 
     Codex runs a user hook only once the user has trusted it, so "installed"
@@ -894,12 +896,19 @@ def _codex_hook_status(repo: str | Path) -> tuple[str, dict[str, list[dict[str, 
     except (OSError, ValueError, UnicodeDecodeError):
         return f"CODEX_HOOKS unreadable {path}", {}
     installed = claudesettings.installed_handlers(settings, codexsettings.VENDOR)
-    state = _hook_state(installed, repo, vendor=codexsettings.VENDOR)
+    state = _hook_state(
+        installed, repo, vendor=codexsettings.VENDOR, hook_timeout=hook_timeout
+    )
     if state == "unsafe":
         return (
             f"CODEX_HOOKS unsafe {path} (they run TheUstad from inside {repo}; "
             "install them from a clone outside it)"
         ), installed
+    if state == "short":
+        detail = _short_detail(
+            installed, codexsettings.VENDOR, hook_timeout, "install-hooks --agent codex"
+        )
+        return f"CODEX_HOOKS short {path} {detail}", installed
     if state != "installed":
         return f"CODEX_HOOKS {state} {path}", installed
     trust = codexsettings.trust_state(path, settings)
@@ -923,7 +932,7 @@ def _codex_hook_status(repo: str | Path) -> tuple[str, dict[str, list[dict[str, 
 
 
 def _copilot_hook_status(
-    repo: str | Path,
+    repo: str | Path, hook_timeout: float | None = None
 ) -> tuple[str, dict[str, list[dict[str, Any]]]]:
     """The COPILOT_HOOKS status line for ``repo``, and the handlers it read."""
     try:
@@ -940,6 +949,7 @@ def _copilot_hook_status(
         repo,
         disabled=bool(installed) and copilotsettings.disabled(settings),
         vendor=copilotsettings.VENDOR,
+        hook_timeout=hook_timeout,
     )
     if state == "unsafe":
         return (
@@ -951,6 +961,11 @@ def _copilot_hook_status(
             f"COPILOT_HOOKS disabled {path} (the file sets disableAllHooks, so "
             "Copilot CLI runs none of them)"
         ), installed
+    if state == "short":
+        detail = _short_detail(
+            installed, copilotsettings.VENDOR, hook_timeout, "install-hooks --agent copilot"
+        )
+        return f"COPILOT_HOOKS short {path} {detail}", installed
     return f"COPILOT_HOOKS {state} {path}", installed
 
 
@@ -1147,7 +1162,11 @@ def _status(args: argparse.Namespace) -> int:
         _console_output("CLAUDE_HOOKS unknown (no home directory; set CLAUDE_CONFIG_DIR)")
     elif installed is None:
         _console_output(f"CLAUDE_HOOKS unreadable {settings_path}")
-    elif (hooks := _hook_state(installed, policy.repo, disabled)) == "disabled":
+    elif (
+        hooks := _hook_state(
+            installed, policy.repo, disabled, hook_timeout=policy.hook_timeout
+        )
+    ) == "disabled":
         _console_output(
             f"CLAUDE_HOOKS disabled {settings_path} (disableAllHooks is true, so "
             "no hook runs)"
@@ -1157,22 +1176,32 @@ def _status(args: argparse.Namespace) -> int:
             f"CLAUDE_HOOKS unsafe {settings_path} (they run TheUstad from "
             f"inside {policy.repo}; install them from a clone outside it)"
         )
+    elif hooks == "short":
+        detail = _short_detail(installed, "claude", policy.hook_timeout, "install-hooks")
+        _console_output(f"CLAUDE_HOOKS short {settings_path} {detail}")
     else:
         _console_output(f"CLAUDE_HOOKS {hooks} {settings_path}")
-    _console_output(_codex_hook_status(policy.repo)[0])
-    _console_output(_copilot_hook_status(policy.repo)[0])
+    _console_output(_codex_hook_status(policy.repo, policy.hook_timeout)[0])
+    _console_output(_copilot_hook_status(policy.repo, policy.hook_timeout)[0])
     return 0
 
 
 def _hook_state(
-    installed, repo, disabled: bool = False, vendor: str = "claude"
+    installed,
+    repo,
+    disabled: bool = False,
+    vendor: str = "claude",
+    hook_timeout: float | None = None,
 ) -> str:
-    """``disabled``, ``installed``, ``stale``, ``unsafe`` or ``not-installed``.
+    """``disabled``, ``installed``, ``stale``, ``unsafe``, ``short``, ``not-installed``.
 
     Only handlers that can start, in the shape ``install-hooks`` writes and
     from outside ``repo``, count as installed: Claude Code treats a hook that
     cannot start as non-blocking, so anything less enforces nothing.  And
-    none of it counts while ``disableAllHooks`` is set.
+    none of it counts while ``disableAllHooks`` is set.  With the
+    repository's ``hook_timeout`` given, a handler the host would cancel
+    before then is ``short``: the settings can change after enrollment, and
+    every host lets a timed-out Stop through.
     """
     if disabled:
         return "disabled"
@@ -1185,7 +1214,27 @@ def _hook_state(
         return "stale"
     if not all(claudesettings.runnable(item, repo, vendor) for item in handlers):
         return "unsafe"
+    if hook_timeout is not None and _shortest_timeout(installed, vendor) < hook_timeout:
+        return "short"
     return "installed"
+
+
+def _shortest_timeout(installed, vendor: str) -> float:
+    """The least time the host gives any of ``installed``, by its own default."""
+    limit = (
+        copilotsettings.effective_timeout
+        if vendor == copilotsettings.VENDOR
+        else claudesettings.effective_timeout
+    )
+    return min(limit(item) for group in installed.values() for item in group)
+
+
+def _short_detail(installed, vendor: str, hook_timeout: float, reinstall: str) -> str:
+    return (
+        f"(a TheUstad handler allows {_shortest_timeout(installed, vendor):g}s, "
+        f"below this repository's {hook_timeout:g}s hook timeout, so a Stop "
+        f"still verifying would be cancelled and let through; run `{reinstall}` again)"
+    )
 
 
 def _unenroll(args: argparse.Namespace) -> int:

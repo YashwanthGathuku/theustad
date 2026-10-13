@@ -112,6 +112,33 @@ def test_status_flags_hooks_that_run_theustad_from_inside_the_repository(
     assert "COPILOT_HOOKS unsafe" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("edit", "limit"), [({"timeoutSec": 1}, 1), ({"timeout": None}, 30)])
+def test_status_reports_a_handler_copilot_would_cancel_first(
+    tmp_path, copilot_home, capsys, edit, limit
+):
+    # Copilot lets a timed-out hook's Stop through; enrollment checked the
+    # timeout, but the file can change after it.
+    repo = _repo(tmp_path)
+    theustad.main(["install-hooks", "--agent", "copilot"])
+    theustad.main(["enroll", "--repo", str(repo), "--no-census"])
+    path = copilot_home / "hooks" / "theustad.json"
+    settings = json.loads(path.read_text())
+    handler = claudesettings.installed_handlers(settings, "copilot")["Stop"][0]
+    for key, value in edit.items():
+        if value is None:
+            del handler[key]
+        else:
+            handler[key] = value
+    path.write_text(json.dumps(settings))
+    capsys.readouterr()
+
+    theustad.main(["status", "--repo", str(repo)])
+
+    out = capsys.readouterr().out
+    assert f"COPILOT_HOOKS short {path}" in out
+    assert f"allows {limit}s" in out and "install-hooks --agent copilot" in out
+
+
 @pytest.mark.parametrize(
     ("timeouts", "limit"),
     [

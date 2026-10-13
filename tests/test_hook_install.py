@@ -500,6 +500,27 @@ def test_plugin_does_not_defer_to_a_handler_that_times_out_first(
     assert _plugin_hook("Stop", _stop_payload(repo), monkeypatch) == hookadapter.ALLOW
 
 
+def test_status_reports_a_handler_claude_code_would_cancel_first(
+    tmp_path, monkeypatch, capsys
+):
+    # Enrollment checked the timeout; an edit after it is for status to catch.
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    repo = _repo(tmp_path)
+    theustad.main(["install-hooks"])
+    theustad.main(["enroll", "--repo", str(repo), "--no-census"])
+    policy = enrollment.load_policy(repo)
+    settings = claudesettings.read_settings(settings_file())
+    claudesettings.installed_handlers(settings)["Stop"][0]["timeout"] = 30
+    claudesettings.write_settings(settings_file(), settings)
+    capsys.readouterr()
+
+    theustad.main(["status", "--repo", str(repo)])
+
+    out = capsys.readouterr().out
+    assert f"CLAUDE_HOOKS short {settings_file()}" in out
+    assert f"allows 30s, below this repository's {policy.hook_timeout:g}s" in out
+
+
 @pytest.mark.parametrize(
     "prefix",
     [
