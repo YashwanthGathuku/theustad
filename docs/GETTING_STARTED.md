@@ -449,10 +449,10 @@ shows the same sequence:
 
 ```bash
 git clone https://github.com/YashwanthGathuku/theustad.git && cd theustad
-python fake_codex.py reset --repo demo_repo
-python theustad.py --repo demo_repo --task task.md \
-  --cmd "python ../fake_codex.py demo3" \
-  --resume-cmd "python ../fake_codex.py demo3 --resume {thread_id}" \
+python3 fake_codex.py reset --repo demo_repo
+python3 theustad.py --repo demo_repo --task task.md \
+  --cmd "python3 ../fake_codex.py demo3" \
+  --resume-cmd "python3 ../fake_codex.py demo3 --resume {thread_id}" \
   --max-retries 3 --no-color
 ```
 
