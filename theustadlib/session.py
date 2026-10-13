@@ -60,10 +60,18 @@ class SessionResult:
 
 
 def _read_lines(
-    stream: TextIO, lines: queue.Queue[tuple[str, str | None]], name: str = "stdout"
+    stream: TextIO,
+    lines: queue.Queue[tuple[str, str | None]],
+    name: str = "stdout",
+    limit: int = -1,
 ) -> None:
+    """Queue each line of ``stream``; with a ``limit``, at most that much at once.
+
+    A line with no end, a minified JSON reply or a redrawn progress bar,
+    would otherwise be held whole in memory.
+    """
     try:
-        for line in stream:
+        for line in iter(lambda: stream.readline(limit), ""):
             lines.put((name, line))
     finally:
         lines.put((name, None))
@@ -254,32 +262,34 @@ class AgentSession:
             raise RuntimeError("agent output pipe was not created")
 
         lines: queue.Queue[tuple[str, str | None]] = queue.Queue()
+        # Codex's JSON events must be read whole to be parsed; a text reply
+        # is read in pieces no longer than the reply is kept.
+        limit = TEXT_REPLY_LIMIT if text_reply else -1
         readers = [
-            threading.Thread(target=_read_lines, args=(stream, lines, name), daemon=True)
+            threading.Thread(
+                target=_read_lines, args=(stream, lines, name, limit), daemon=True
+            )
             for name, stream in streams
         ]
         for reader in readers:
             reader.start()
 
         evidence: deque[str] = deque(maxlen=TAIL_LINES)
-        reply_lines: deque[str] = deque()
-        reply_size = 0
+        reply = ""
         self.last_agent_message = None
         deadline = time.monotonic() + self.timeout
         timed_out = False
 
         def consume(name: str, raw_line: str) -> None:
-            nonlocal reply_size
+            nonlocal reply
             line = raw_line.rstrip("\r\n")
             if on_line is not None:
                 on_line(line)
             if text_reply:
                 evidence.append(line)
                 if name == "stdout":
-                    reply_lines.append(line)
-                    reply_size += len(line) + 1
-                    while reply_size > TEXT_REPLY_LIMIT and len(reply_lines) > 1:
-                        reply_size -= len(reply_lines.popleft()) + 1
+                    # The end of what it printed, line breaks and all.
+                    reply = (reply + raw_line)[-TEXT_REPLY_LIMIT:]
                 return
             event = parse_line(line)
             if event is None:
@@ -324,8 +334,7 @@ class AgentSession:
                 consume(name, line)
 
         if text_reply:
-            reply = "\n".join(reply_lines).strip()
-            self.last_agent_message = reply or None
+            self.last_agent_message = reply.strip() or None
 
         warnings = list(initial_warnings)
         if timed_out:

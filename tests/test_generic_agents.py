@@ -196,3 +196,22 @@ def test_a_background_process_the_agent_leaves_does_not_hold_the_round(tmp_path)
             time.sleep(0.05)
         else:
             pytest.fail("the agent's background process was left running")
+
+
+def test_a_reply_with_no_line_breaks_is_still_bounded(tmp_path):
+    # Minified JSON, or a progress line redrawn with \r: one line, no end.
+    from theustadlib.session import TEXT_REPLY_LIMIT
+
+    size = 5 * TEXT_REPLY_LIMIT
+    session = AgentSession(
+        [sys.executable, "-c",
+         f"import sys; sys.stdout.write('x' * {size} + ' All tests pass.')"],
+        None, tmp_path, 30, reply="text",
+    )
+
+    result = session.start("task")
+
+    assert result.exit_code == 0
+    assert len(result.last_agent_message) <= 2 * TEXT_REPLY_LIMIT
+    assert result.last_agent_message.endswith("All tests pass.")
+    assert all(len(line) <= TEXT_REPLY_LIMIT for line in result.non_json_tail)
