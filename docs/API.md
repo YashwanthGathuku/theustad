@@ -39,6 +39,9 @@ when it is not `None`.
 
 ## A complete example: driving an agent CLI
 
+Pass the agent's exit status along with its reply: an agent that claims
+success and then fails is `AGENT_ERROR`, never `VERIFIED`.
+
 ```python
 import subprocess
 import uuid
@@ -49,21 +52,25 @@ PROJECT = "/path/to/project"
 session = str(uuid.uuid4())
 
 
-def claude(prompt: str, first: bool) -> str:
+def claude(prompt: str, first: bool) -> dict:
+    """Run Claude Code once; return what guard.check() needs."""
     resume = ["--session-id", session] if first else ["--resume", session]
-    run = subprocess.run(
-        ["claude", "-p", *resume, "--permission-mode", "acceptEdits", prompt],
-        cwd=PROJECT, capture_output=True, text=True, timeout=900,
-    )
-    return run.stdout
+    try:
+        run = subprocess.run(
+            ["claude", "-p", *resume, "--permission-mode", "acceptEdits", prompt],
+            cwd=PROJECT, capture_output=True, text=True, timeout=900,
+        )
+    except subprocess.TimeoutExpired:
+        return {"reply": "", "agent_timed_out": True}
+    return {"reply": run.stdout, "agent_exit_code": run.returncode}
 
 
 with Guard(PROJECT, verifier=f"{PROJECT}/.venv/bin/python -m pytest -q") as guard:
-    result = guard.check(claude("Fix the bug in calc.py.", first=True))
+    result = guard.check(**claude("Fix the bug in calc.py.", first=True))
     for _ in range(3):
         if result.verified or result.feedback is None:
             break
-        result = guard.check(claude(result.feedback, first=False))
+        result = guard.check(**claude(result.feedback, first=False))
 
 raise SystemExit(0 if result.verified else 1)
 ```
