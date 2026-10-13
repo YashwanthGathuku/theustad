@@ -102,7 +102,9 @@ def _run_theustad(
         repo=repo,
         task="implement the task",
         session=session,
-        verifier_argv=[sys.executable, "-I", "-m", "pytest", "-q"],
+        # -B, or the verifier is refused: isolated Python would write
+        # bytecode into the protected tree.
+        verifier_argv=[sys.executable, "-I", "-B", "-m", "pytest", "-q"],
         patterns=("tests/**",),
         state_dir=repo.parent / "state",
         log_dir=repo.parent / "logs",

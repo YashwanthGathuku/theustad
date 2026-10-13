@@ -64,14 +64,19 @@ def _read_lines(
     lines: queue.Queue[tuple[str, str | None]],
     name: str = "stdout",
     limit: int = -1,
+    stop: threading.Event | None = None,
 ) -> None:
     """Queue each line of ``stream``; with a ``limit``, at most that much at once.
 
     A line with no end, a minified JSON reply or a redrawn progress bar,
-    would otherwise be held whole in memory.
+    would otherwise be held whole in memory.  Once ``stop`` is set nothing
+    more is queued: a process the agent left outside its group can keep the
+    pipe open and printing after the round has ended.
     """
     try:
         for line in iter(lambda: stream.readline(limit), ""):
+            if stop is not None and stop.is_set():
+                break
             lines.put((name, line))
     finally:
         lines.put((name, None))
@@ -265,9 +270,13 @@ class AgentSession:
         # Codex's JSON events must be read whole to be parsed; a text reply
         # is read in pieces no longer than the reply is kept.
         limit = TEXT_REPLY_LIMIT if text_reply else -1
+        stop = threading.Event()
         readers = [
             threading.Thread(
-                target=_read_lines, args=(stream, lines, name, limit), daemon=True
+                target=_read_lines,
+                args=(stream, lines, name, limit, stop),
+                daemon=True,
+                name=f"theustad-agent-{name}",
             )
             for name, stream in streams
         ]
@@ -324,7 +333,8 @@ class AgentSession:
         for reader in readers:
             reader.join(timeout=1)
         # What was read by now, and no more: a process outside the group can
-        # still be writing.
+        # still be writing, and the readers stop queueing it.
+        stop.set()
         for _ in range(lines.qsize()):
             try:
                 name, line = lines.get_nowait()

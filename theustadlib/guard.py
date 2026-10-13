@@ -47,6 +47,7 @@ from .freezer import (
 )
 from .verifier import (
     VerificationResult,
+    bytecode_conflict,
     default_argv,
     parse_command as parse_verifier_command,
     run as run_verifier,
@@ -223,6 +224,11 @@ class Guard:
             self.verifier_argv = tuple(verifier)
         if not self.verifier_argv:
             raise ValueError("verifier command cannot be empty")
+        # A list skips parse_command, not its rule: a verifier that writes
+        # bytecode into the protected tests makes every honest check TAMPERED.
+        conflict = bytecode_conflict(self.verifier_argv, self.repo)
+        if conflict is not None:
+            raise ValueError(conflict)
         self.patterns = tuple(DEFAULT_PATTERNS if patterns is None else patterns)
         # Resolved here: the census report path is handed to a verifier whose
         # working directory is the repository, so a relative state directory

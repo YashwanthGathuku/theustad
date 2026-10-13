@@ -215,3 +215,45 @@ def test_a_reply_with_no_line_breaks_is_still_bounded(tmp_path):
     assert len(result.last_agent_message) <= 2 * TEXT_REPLY_LIMIT
     assert result.last_agent_message.endswith("All tests pass.")
     assert all(len(line) <= TEXT_REPLY_LIMIT for line in result.non_json_tail)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a new session is POSIX-only")
+def test_a_process_that_escapes_the_group_is_not_read_after_the_round(tmp_path):
+    # Group termination cannot stop it; the readers must stop instead, or
+    # its output piles up in memory with nothing reading it.
+    import threading
+
+    marker = tmp_path / "daemon.pid"
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "import subprocess, sys\n"
+        "daemon = subprocess.Popen([sys.executable, '-c', "
+        "'import time\\nwhile True:\\n    print(\"tick\", flush=True)\\n    time.sleep(0.005)'], "
+        "start_new_session=True)\n"
+        f"open({str(marker)!r}, 'w').write(str(daemon.pid))\n"
+        "print('Done; all tests pass.', flush=True)\n"
+    )
+    from theustadlib import session as session_module
+
+    def readers():
+        # A running Thread still holds its target; the readers run this one.
+        return [
+            thread for thread in threading.enumerate()
+            if getattr(thread, "_target", None) is session_module._read_lines
+        ]
+
+    session = AgentSession([sys.executable, str(agent)], None, tmp_path, 20, reply="text")
+    try:
+        result = session.start("task")
+        assert "all tests pass" in result.last_agent_message
+        for _ in range(100):
+            if not readers():
+                break
+            time.sleep(0.05)
+        assert not readers(), readers()
+    finally:
+        if marker.exists():
+            try:
+                os.kill(int(marker.read_text()), 9)
+            except ProcessLookupError:
+                pass

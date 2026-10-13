@@ -155,3 +155,14 @@ def test_a_census_that_stands_down_says_so_in_the_audit_chain(repo, tmp_path, wh
     ]
     assert any("census did not arm" in message for message in warnings), warnings
     assert guard.census_tests is None
+
+
+def test_a_verifier_list_is_held_to_the_rules_a_string_is(repo, tmp_path):
+    # Isolated Python ignores PYTHONDONTWRITEBYTECODE and writes bytecode
+    # into the protected tests: every honest check would be TAMPERED.
+    with pytest.raises(ValueError, match="bytecode"):
+        Guard(
+            repo,
+            verifier=[sys.executable, "-I", "-m", "pytest", "-q"],
+            state_dir=tmp_path / "state",
+        )
