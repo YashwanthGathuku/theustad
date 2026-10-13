@@ -487,6 +487,32 @@ def test_plugin_does_not_defer_to_a_handler_install_hooks_did_not_write(
     assert "CLAUDE_HOOKS installed" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("matcher", "covered"), [("compact", False), ("resume|clear", False), ("", True), ("*", True)])
+def test_plugin_does_not_defer_to_a_handler_a_matcher_filters(
+    tmp_path, monkeypatch, capsys, matcher, covered
+):
+    # A SessionStart group matching "compact" never runs for a startup, so
+    # that session would have no baseline and every Stop would block.
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    repo = _repo(tmp_path)
+    theustad.main(["enroll", "--repo", str(repo), "--no-census"])
+    theustad.main(["install-hooks"])
+    settings = claudesettings.read_settings(settings_file())
+    for groups in settings["hooks"].values():
+        groups[0]["matcher"] = matcher
+    claudesettings.write_settings(settings_file(), settings)
+    capsys.readouterr()
+
+    assert claudesettings.covers("SessionStart", repository=repo) is covered
+    theustad.main(["status", "--repo", str(repo)])
+    state = "installed" if covered else "stale"
+    assert f"CLAUDE_HOOKS {state}" in capsys.readouterr().out
+    theustad.main(["install-hooks"])
+    capsys.readouterr()
+    theustad.main(["status", "--repo", str(repo)])
+    assert "CLAUDE_HOOKS installed" in capsys.readouterr().out
+
+
 def test_plugin_does_not_defer_to_a_handler_that_times_out_first(
     tmp_path, monkeypatch, capsys
 ):

@@ -111,7 +111,8 @@ starts, so enrolling or re-enrolling never changes a session already running.
 - `not-installed`
 - `stale`: a handler cannot start, names a relative path, or is not the
   handler `install-hooks` writes: the same command, with no other field such
-  as `async` or `if` beside it
+  as `async` or `if` beside it, in a group with no `matcher` that would skip
+  some sessions (a `SessionStart` matcher of `compact` never sees a startup)
 - `unsafe`: a handler runs TheUstad from inside that repository
 - `short`: a handler's timeout has been cut below the repository's hook
   timeout since enrollment, so Claude Code would cancel a Stop that is still

@@ -214,10 +214,21 @@ def runnable(
     return True
 
 
+# Matchers that let a group run for every session. Any other narrows it: a
+# SessionStart group matching "compact" never runs for a startup, so that
+# session would have no baseline. ``install-hooks`` writes no matcher.
+_UNFILTERED_MATCHERS = (None, "", "*")
+
+
 def installed_handlers(
     settings: Mapping[str, Any], vendor: str = "claude"
 ) -> dict[str, list[dict[str, Any]]]:
-    """TheUstad handlers in ``settings``, by event."""
+    """TheUstad handlers in ``settings``, by event.
+
+    One in a group whose matcher narrows it comes back carrying that
+    matcher, which ``runnable`` does not accept: the host would skip it for
+    some sessions.
+    """
     found: dict[str, list[dict[str, Any]]] = {}
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
@@ -229,8 +240,11 @@ def installed_handlers(
             handlers = group.get("hooks") if isinstance(group, dict) else None
             if not isinstance(handlers, list):
                 continue
+            matcher = group.get("matcher")
             for handler in handlers:
                 if handler_event(handler, vendor) == event:
+                    if matcher not in _UNFILTERED_MATCHERS:
+                        handler = {**handler, "matcher": matcher}
                     found.setdefault(event, []).append(handler)
     return found
 
