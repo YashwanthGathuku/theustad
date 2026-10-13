@@ -1,4 +1,11 @@
-"""Codex agent session execution and JSONL retention."""
+"""Agent session execution: start an agent CLI, resume it, read its reply.
+
+Two kinds of agent are read. Codex prints JSON events, and its reply and
+thread id come from those (``codex-json``). Every other CLI the wrapper
+drives prints its reply as plain text on stdout (``text``): Claude Code,
+Copilot, Gemini and Grok in prompt mode, or any script. Their stderr is
+kept as evidence but never read as the reply.
+"""
 
 import os
 import queue
@@ -6,6 +13,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -32,6 +40,10 @@ DEFAULT_RESUME_TEMPLATE = (
 )
 TAIL_LINES = 30
 TIMEOUT_EXIT_CODE = 124
+REPLY_FORMATS = ("codex-json", "text")
+# How much of a text reply is read for completion claims: enough for any
+# final message, bounded so a CLI that streams a log cannot grow it forever.
+TEXT_REPLY_LIMIT = 64_000
 
 LineSink = Callable[[str], None]
 
@@ -47,12 +59,14 @@ class SessionResult:
     warnings: tuple[str, ...]
 
 
-def _read_lines(stream: TextIO, lines: queue.Queue[str | None]) -> None:
+def _read_lines(
+    stream: TextIO, lines: queue.Queue[tuple[str, str | None]], name: str = "stdout"
+) -> None:
     try:
         for line in stream:
-            lines.put(line)
+            lines.put((name, line))
     finally:
-        lines.put(None)
+        lines.put((name, None))
 
 
 def _group_exists(process_group: int) -> bool:
@@ -117,25 +131,45 @@ def _render_template(
 
 
 class AgentSession:
-    """Start and resume one exact Codex session."""
+    """Start one agent session and resume exactly that session.
+
+    ``initial_cmd`` may name ``{task}`` and ``{session}``; without ``{task}``
+    the task is appended.  ``resume_template`` may name ``{message}``,
+    ``{session}``, ``{thread_id}`` and ``{task}``.  ``{session}`` is an id
+    chosen for this run, for CLIs that take one (``--session-id``).  With no
+    resume template the agent is started again on the task and the message
+    together, for a CLI that cannot continue a session.
+    """
 
     def __init__(
         self,
         initial_cmd: Sequence[str],
-        resume_template: Sequence[str],
+        resume_template: Sequence[str] | None,
         repo: str | os.PathLike[str],
         timeout: float,
+        *,
+        reply: str = "codex-json",
+        session_id: str | None = None,
     ):
-        if not initial_cmd or not resume_template:
+        if not initial_cmd or (resume_template is not None and not resume_template):
             raise ValueError("agent command templates cannot be empty")
         if timeout <= 0:
             raise ValueError("agent timeout must be positive")
+        if reply not in REPLY_FORMATS:
+            raise ValueError(f"reply format must be one of {', '.join(REPLY_FORMATS)}")
 
         self.initial_cmd = tuple(initial_cmd)
-        self.resume_template = tuple(resume_template)
+        self.resume_template = (
+            tuple(resume_template) if resume_template is not None else None
+        )
         self.repo = Path(repo)
         self.timeout = timeout
-        self.thread_id: str | None = None
+        self.reply = reply
+        self.session_id = session_id or str(uuid.uuid4())
+        self.task: str | None = None
+        # A text agent has no thread id of its own to report: the session
+        # id the run chose is the one that names its session.
+        self.thread_id: str | None = None if reply == "codex-json" else self.session_id
         self.last_agent_message: str | None = None
         self.non_json_tail: tuple[str, ...] = ()
         self.exit_code: int | None = None
@@ -143,7 +177,10 @@ class AgentSession:
         self.warnings: tuple[str, ...] = ()
 
     def start(self, task: str, *, on_line: LineSink | None = None) -> SessionResult:
-        argv, used = _render_template(self.initial_cmd, {"task": task})
+        self.task = task
+        argv, used = _render_template(
+            self.initial_cmd, {"task": task, "session": self.session_id}
+        )
         if "task" not in used:
             argv.append(task)
         return self._run(argv, (), on_line)
@@ -151,6 +188,17 @@ class AgentSession:
     def resume(
         self, message: str, *, on_line: LineSink | None = None
     ) -> SessionResult:
+        if self.resume_template is None:
+            # Nothing to continue: the agent starts again, told the task and
+            # what TheUstad found, under the same session id.
+            prompt = f"{self.task or ''}\n\n{message}".strip()
+            argv, used = _render_template(
+                self.initial_cmd, {"task": prompt, "session": self.session_id}
+            )
+            if "task" not in used:
+                argv.append(prompt)
+            return self._run(argv, (), on_line)
+
         warnings: tuple[str, ...] = ()
         if self.thread_id is None:
             thread_value = "--last"
@@ -162,13 +210,20 @@ class AgentSession:
 
         argv, used = _render_template(
             self.resume_template,
-            {"thread_id": thread_value, "message": message},
+            {
+                "thread_id": thread_value,
+                "message": message,
+                "session": self.session_id,
+                "task": self.task or "",
+            },
         )
-        if "thread_id" not in used:
+        # Codex's resume takes the thread id as an operand; another CLI's
+        # template says where its session goes, or takes none.
+        if "thread_id" not in used and "session" not in used and self.reply == "codex-json":
             argv.append(thread_value)
         if "message" not in used:
             argv.append(message)
-        return self._run(argv, warnings, on_line)
+        return self._run(argv, warnings if self.reply == "codex-json" else (), on_line)
 
     def _run(
         self,
@@ -176,11 +231,13 @@ class AgentSession:
         initial_warnings: tuple[str, ...],
         on_line: LineSink | None,
     ) -> SessionResult:
+        text_reply = self.reply == "text"
         process = subprocess.Popen(
             argv,
             cwd=self.repo,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE if text_reply else subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -189,27 +246,41 @@ class AgentSession:
             start_new_session=os.name == "posix",
             env=child_environment(),
         )
-        if process.stdout is None:
+        streams = [("stdout", process.stdout)]
+        if text_reply:
+            streams.append(("stderr", process.stderr))
+        if any(stream is None for _, stream in streams):
             _terminate_process_group(process)
             raise RuntimeError("agent output pipe was not created")
 
-        lines: queue.Queue[str | None] = queue.Queue()
-        reader = threading.Thread(
-            target=_read_lines,
-            args=(process.stdout, lines),
-            daemon=True,
-        )
-        reader.start()
+        lines: queue.Queue[tuple[str, str | None]] = queue.Queue()
+        readers = [
+            threading.Thread(target=_read_lines, args=(stream, lines, name), daemon=True)
+            for name, stream in streams
+        ]
+        for reader in readers:
+            reader.start()
 
         evidence: deque[str] = deque(maxlen=TAIL_LINES)
+        reply_lines: deque[str] = deque()
+        reply_size = 0
         self.last_agent_message = None
         deadline = time.monotonic() + self.timeout
         timed_out = False
 
-        def consume(raw_line: str) -> None:
+        def consume(name: str, raw_line: str) -> None:
+            nonlocal reply_size
             line = raw_line.rstrip("\r\n")
             if on_line is not None:
                 on_line(line)
+            if text_reply:
+                evidence.append(line)
+                if name == "stdout":
+                    reply_lines.append(line)
+                    reply_size += len(line) + 1
+                    while reply_size > TEXT_REPLY_LIMIT and len(reply_lines) > 1:
+                        reply_size -= len(reply_lines.popleft()) + 1
+                return
             event = parse_line(line)
             if event is None:
                 evidence.append(line)
@@ -222,30 +293,40 @@ class AgentSession:
             if agent_text is not None:
                 self.last_agent_message = agent_text
 
+        open_streams = len(streams)
         try:
-            while process.poll() is None:
+            while process.poll() is None or open_streams:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
                     break
                 try:
-                    line = lines.get(timeout=min(0.05, remaining))
+                    name, line = lines.get(timeout=min(0.05, remaining))
                 except queue.Empty:
+                    if process.poll() is not None:
+                        break
                     continue
-                if line is not None:
-                    consume(line)
+                if line is None:
+                    open_streams -= 1
+                else:
+                    consume(name, line)
         finally:
             normal_exit_code = process.poll()
             _terminate_process_group(process)
 
-        reader.join(timeout=1)
+        for reader in readers:
+            reader.join(timeout=1)
         while True:
             try:
-                line = lines.get_nowait()
+                name, line = lines.get_nowait()
             except queue.Empty:
                 break
             if line is not None:
-                consume(line)
+                consume(name, line)
+
+        if text_reply:
+            reply = "\n".join(reply_lines).strip()
+            self.last_agent_message = reply or None
 
         warnings = list(initial_warnings)
         if timed_out:
@@ -258,7 +339,7 @@ class AgentSession:
         else:
             exit_code = normal_exit_code
             if exit_code is None:
-                exit_code = process.returncode
+                exit_code = process.wait()
 
         self.exit_code = exit_code
         self.timed_out = timed_out
