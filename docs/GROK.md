@@ -1,0 +1,110 @@
+# Use TheUstad with Grok Build
+
+In hook mode TheUstad runs as two Grok Build hooks:
+
+- **UserPromptSubmit** freezes the repository's protected tests and
+  configuration outside the repository, and records which tests exist (the
+  test census), the first time a session sends a prompt. Grok waits for this
+  hook before the agent does anything.
+- **Stop** fires when Grok finishes a turn. TheUstad checks the protected
+  files and runs your fixed verifier. If the work is not really done, it
+  blocks the stop: Grok sends TheUstad's verdict to the model and keeps
+  working. A deleted or edited protected test is restored first.
+
+Hooks only act in repositories you **enroll**. Everywhere else they return
+immediately. Hook mode is experimental. The adapter was built from payloads
+recorded from grok 1.0.52 and is tested against that binary (see
+[Recorded behaviour](#recorded-behaviour)).
+
+## 1. Install the hooks
+
+```bash
+git clone https://github.com/YashwanthGathuku/theustad.git ~/theustad
+python3 ~/theustad/theustad.py install-hooks --agent grok
+```
+
+This writes TheUstad's own hooks file, `~/.grok/hooks/theustad.json`, or
+`$GROK_HOME/hooks/theustad.json` if you set `GROK_HOME`. Grok loads every
+`.json` file in that directory as global hooks, which need no folder trust,
+so nothing else of yours is edited. `uninstall-hooks --agent grok` removes
+the file.
+
+The handlers use the absolute path of the interpreter and of this clone, and
+run Python with `-E -s` so no `PYTHON*` variable decides what TheUstad
+imports. Keep the clone where it is, or run `install-hooks --agent grok`
+again from the new location.
+
+## 2. Enroll a repository
+
+From your own terminal, not through Grok:
+
+```bash
+python3 ~/theustad/theustad.py enroll --repo /path/to/project \
+  --verifier "/path/to/project-venv/bin/python -m pytest -q" --calibrate
+```
+
+Enrollment and its options are the same as for Claude Code; see
+[the Claude Code guide](CLAUDE_CODE.md#2-enroll-a-repository). Then start a
+new Grok session in the repository, interactive or with `-p`.
+
+`status --repo PATH` tells you whether Grok will run the hooks:
+
+- `GROK_HOOKS installed`: both hooks are there and can start
+- `GROK_HOOKS stale`: a handler cannot start, or is not the handler
+  `install-hooks` writes
+- `GROK_HOOKS short`: a handler's timeout is below the repository's hook
+  timeout; Grok gives a prompt hook that names none 30 seconds
+- `GROK_HOOKS unsafe`: a handler runs TheUstad from inside that repository
+
+## What a session looks like
+
+| Grok's last reply | Verifier | Result |
+|---|---|---|
+| Claims completion | passes, census intact | Stop allowed; `VERIFIED` in the audit chain |
+| No claim | passes | Stop allowed; `PASS_NO_CLAIM`, which is not `VERIFIED` |
+| Claims completion | fails | Stop blocked; Grok gets the failing output |
+| Anything | protected file changed | Stop blocked; file restored; `TAMPERED` |
+| Blocked too often | | `RETRY_EXHAUSTED`; never reported as `VERIFIED` |
+
+`verify-chain --repo PATH --vendor grok` checks a session's audit chain.
+
+## Recorded behaviour
+
+These were observed with grok 1.0.52, in prompt mode and in its terminal UI,
+against a local stand-in for a chat completions API.
+`tests/test_grok_live.py` repeats them when `grok` is installed.
+
+- **Grok does not wait for `SessionStart`.** With a five-second
+  `SessionStart` hook, the turn's first model request went out before the
+  hook had even started. A baseline taken there races the agent, so
+  TheUstad installs no `SessionStart` handler. **It waits for
+  `UserPromptSubmit`**: with a five-second hook there, no model request went
+  out until it finished. The live test's stand-in answers at once and
+  deletes a protected test with its first answer, and the stop is still
+  `TAMPERED`.
+- A Stop blocks on exit 2 with the reason on stderr. Grok sends the reason to
+  the model and ends the turn itself after eight blocks.
+- When a session closes, Grok fires one more Stop, which it ignores.
+  TheUstad lets it through without running the tests again, and records that
+  the session ended.
+- **`/clear` and `/new` look like a fresh start.** Grok gives the new session
+  a new id, as it does a fresh one, and keeps the earlier session open until
+  it quits. So while a Grok session in the repository is still open and its
+  protected files have changed since its baseline, TheUstad takes no new
+  baseline and blocks the new session's prompts, saying why. Quit Grok and
+  start it again.
+- **Grok also runs `~/.claude/settings.json` hooks**, so TheUstad's Claude
+  Code hooks see Grok sessions too. They never take a baseline for one.
+  Where nothing is enrolled they let Grok through. In an enrolled repository
+  they stand down for these hooks, or hold the stop until you install them.
+
+## Limits
+
+- **Same-user boundary.** The policy and snapshots live outside the
+  repository, but a process running as you can still edit them, and that
+  includes `~/.grok`.
+- **Switching the hooks off.** An organisation that allows only managed hooks
+  (`allow_managed_hooks_only`) stops TheUstad's, and so does an entry for
+  them in `~/.grok/disabled-hooks`; `status` sees neither. Use
+  [the CI check](CI.md) as the backstop that does not depend on the session.
+- **POSIX.** Hook mode is supported on Linux, macOS and WSL 2.

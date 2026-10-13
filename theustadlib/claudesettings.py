@@ -18,7 +18,7 @@ import stat
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import geminisettings
+from . import geminisettings, groksettings
 from .verifier import is_python_interpreter
 
 
@@ -37,9 +37,13 @@ HANDLER_TIMEOUT = 3600
 # What Claude Code applies to a command hook that names no timeout of its own.
 CLAUDE_DEFAULT_COMMAND_TIMEOUT = 600
 BACKUP_SUFFIX = ".theustad-backup"
-# The events each host fires at a session's start and a turn's end, by the
-# names its settings use; Gemini CLI's turn ends with AfterAgent.
-_HOST_EVENTS = {geminisettings.VENDOR: geminisettings.HOOK_EVENTS}
+# The events at which each host's handlers take the baseline and judge the
+# turn, by the names its settings use: Gemini CLI's turn ends with
+# AfterAgent, and Grok Build waits for UserPromptSubmit, not SessionStart.
+_HOST_EVENTS = {
+    geminisettings.VENDOR: geminisettings.HOOK_EVENTS,
+    groksettings.VENDOR: groksettings.HOOK_EVENTS,
+}
 # Hosts whose timeouts are not seconds.
 _TIMEOUT_SCALE = {geminisettings.VENDOR: geminisettings.TIMEOUT_SCALE}
 PLUGIN_VENDOR = "claude-plugin"

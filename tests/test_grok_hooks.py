@@ -1,9 +1,12 @@
-"""Grok Build runs Claude Code's settings hooks, with an envelope of its own.
+"""Hook mode for Grok Build: its own envelope, and when its baseline is taken.
 
-The payloads under fixtures/hooks/grok were recorded from grok 1.0.52 running
-the hooks in ~/.claude/settings.json (its Claude Code compatibility, on by
-default).  Read as Claude Code's, Grok's Stop failed to parse, and the fault
-blocked every stop in every repository.
+The payloads under fixtures/hooks/grok were recorded from grok 1.0.52.  Grok
+runs TheUstad's own hooks from ~/.grok/hooks, and also the hooks in
+~/.claude/settings.json (its Claude Code compatibility, on by default).
+
+Grok does not wait for SessionStart hooks, so a baseline taken there races
+the agent; it does wait for UserPromptSubmit.  TheUstad's Grok hooks take the
+baseline at the prompt, and its Claude Code hooks never take one for Grok.
 """
 
 import io
@@ -15,13 +18,14 @@ from pathlib import Path
 
 import pytest
 
-from theustadlib import enrollment, hookadapter
+from theustadlib import claudesettings, enrollment, groksettings, hookadapter
 from theustadlib.verifier import VerificationResult, default_argv
 
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).parent / "fixtures" / "hooks" / "grok"
 CLAUDE_FIXTURES = Path(__file__).parent / "fixtures" / "hooks" / "claude"
+SESSION = "019a2f61-7c4e-7b20-9d3a-5e8f1c2b4a90"
 
 
 def _seed_repo(tmp_path: Path) -> Path:
@@ -41,9 +45,12 @@ def _enroll(tmp_path, monkeypatch) -> Path:
     return repo
 
 
-def _payload(name, repo, **updates):
+def _payload(name, repo, session_id=SESSION, **updates):
     value = json.loads((FIXTURES / name).read_text())
-    value.update({"cwd": str(repo), "workspaceRoot": str(repo), **updates})
+    value.update({
+        "cwd": str(repo), "workspaceRoot": str(repo),
+        "sessionId": session_id, "session_id": session_id, **updates,
+    })
     return value
 
 
@@ -66,21 +73,44 @@ def _run_main(monkeypatch, capsys, argv, payload):
     return code, captured.out, captured.err
 
 
+def _prompt(monkeypatch, capsys, repo, session_id=SESSION):
+    return _run_main(
+        monkeypatch, capsys, ["grok", "UserPromptSubmit"],
+        _payload("user_prompt_submit.json", repo, session_id),
+    )
+
+
+def _stop(monkeypatch, capsys, repo, session_id=SESSION, vendor="grok", **updates):
+    return _run_main(
+        monkeypatch, capsys, [vendor, "Stop"], _payload("stop.json", repo, session_id, **updates)
+    )
+
+
+def _install_grok_hooks():
+    settings = claudesettings.with_hooks({}, sys.executable, str(ROOT / "theustad.py"), vendor="grok")
+    claudesettings.write_settings(groksettings.hooks_path(), settings)
+
+
 def test_recorded_grok_payloads_parse(tmp_path):
     repo = _seed_repo(tmp_path)
 
-    start = hookadapter.parse_grok(_payload("session_start.json", repo))
+    prompt = hookadapter.parse_grok(_payload("user_prompt_submit.json", repo))
     stop = hookadapter.parse_grok(_payload("stop.json", repo))
 
-    # One reopened from disk is a resume; "new" is a fresh session or a
-    # /clear, which Grok does not tell apart.
-    assert (start.event, start.source) == ("session_start", "new")
-    assert hookadapter.parse_grok(
-        _payload("session_start.json", repo, source="load")
-    ).source == "resume"
+    # A prompt carries no source, and Grok gives a fresh session, a /clear
+    # and a /new the same one.
+    assert (prompt.event, prompt.source) == ("session_start", "new")
     assert (stop.event, stop.stop_active) == ("stop", False)
     assert stop.last_assistant_message == "I fixed the parser and all tests pass."
     assert stop.background_tasks == () and stop.session_crons == ()
+
+
+def test_grok_session_start_takes_no_baseline(tmp_path):
+    # Grok does not wait for it: the agent can act before it starts.
+    repo = _seed_repo(tmp_path)
+
+    with pytest.raises(ValueError, match="unsupported Grok hook event"):
+        hookadapter.parse_grok(_payload("session_start.json", repo))
 
 
 def test_grok_is_told_apart_from_claude_code():
@@ -112,11 +142,41 @@ def test_a_malformed_grok_stop_fails_closed(tmp_path, field, value):
         hookadapter.parse_grok(payload)
 
 
+def test_a_grok_session_is_verified_from_a_baseline_taken_at_the_prompt(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+    monkeypatch.setattr(hookadapter, "run_verifier", lambda *_args: _result(0))
+    assert _prompt(monkeypatch, capsys, repo)[0] == hookadapter.ALLOW
+    guard = repo / "tests" / "test_guard.py"
+    guard.unlink()
+
+    code, _, err = _stop(monkeypatch, capsys, repo)
+
+    # Grok blocks a stop on exit 2 with the reason on stderr.
+    assert code == hookadapter.BLOCK and "TAMPERED" in err
+    assert guard.is_file()
+    assert _stop(monkeypatch, capsys, repo, stopHookActive=True)[0] == hookadapter.ALLOW
+    binding = enrollment.load_binding("grok", SESSION)
+    assert binding is not None and Path(binding.repo) == repo.resolve()
+
+
+def test_a_later_prompt_keeps_the_first_baseline(tmp_path, monkeypatch, capsys):
+    repo = _enroll(tmp_path, monkeypatch)
+    _prompt(monkeypatch, capsys, repo)
+    (repo / "tests" / "test_guard.py").unlink()
+
+    assert _prompt(monkeypatch, capsys, repo) == (hookadapter.ALLOW, "", "")
+    code, _, err = _stop(monkeypatch, capsys, repo)
+    assert code == hookadapter.BLOCK and "TAMPERED" in err
+
+
 @pytest.mark.parametrize("event", ["SessionStart", "Stop"])
 def test_the_claude_hooks_let_grok_through_where_nothing_is_enrolled(
     tmp_path, monkeypatch, capsys, event
 ):
     # Grok Build runs ~/.claude/settings.json hooks in every repository.
+    # Read as Claude Code's, its Stop failed to parse and the fault blocked.
     repo = _seed_repo(tmp_path)
     monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
     name = "session_start.json" if event == "SessionStart" else "stop.json"
@@ -126,48 +186,112 @@ def test_the_claude_hooks_let_grok_through_where_nothing_is_enrolled(
     assert (code, out, err) == (hookadapter.ALLOW, "", "")
 
 
-def test_the_stop_grok_sends_as_the_session_closes_is_let_through(
+def test_the_claude_hooks_never_baseline_a_grok_session(tmp_path, monkeypatch, capsys):
+    repo = _enroll(tmp_path, monkeypatch)
+
+    code, _, _ = _run_main(
+        monkeypatch, capsys, ["claude", "SessionStart"], _payload("session_start.json", repo)
+    )
+
+    assert code == hookadapter.ALLOW
+    assert enrollment.load_binding("grok", SESSION) is None
+    assert enrollment.load_binding("claude", SESSION) is None
+
+
+def test_the_claude_hooks_send_an_enrolled_grok_session_to_the_grok_hooks(
     tmp_path, monkeypatch, capsys
 ):
-    # Grok ignores the answer: there is no turn left to continue.  Verifying
-    # it would only run the tests again after the turn's own Stop.
+    # Without TheUstad's own Grok hooks nothing can verify the session, so
+    # the stop is held rather than let through unverified.
+    repo = _enroll(tmp_path, monkeypatch)
+
+    code, _, err = _stop(monkeypatch, capsys, repo, vendor="claude")
+
+    assert code == hookadapter.BLOCK
+    assert "install-hooks --agent grok" in err
+
+
+def test_the_claude_hooks_stand_down_for_the_grok_hooks(tmp_path, monkeypatch, capsys):
+    repo = _enroll(tmp_path, monkeypatch)
+    _install_grok_hooks()
+
+    assert _stop(monkeypatch, capsys, repo, vendor="claude") == (hookadapter.ALLOW, "", "")
+
+
+def test_the_claude_hooks_do_not_stand_down_for_grok_hooks_that_cut_the_verifier_short(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+    _install_grok_hooks()
+    settings = claudesettings.read_settings(groksettings.hooks_path())
+    for handlers in claudesettings.installed_handlers(settings, "grok").values():
+        del handlers[0]["timeout"]  # Grok then gives a prompt hook 30 s
+    claudesettings.write_settings(groksettings.hooks_path(), settings)
+
+    assert _stop(monkeypatch, capsys, repo, vendor="claude")[0] == hookadapter.BLOCK
+
+
+@pytest.mark.parametrize("vendor", ["grok", "claude"])
+def test_the_stop_grok_sends_as_the_session_closes_is_let_through(
+    tmp_path, monkeypatch, capsys, vendor
+):
+    # Grok ignores the answer: there is no turn left to continue.
     repo = _enroll(tmp_path, monkeypatch)
     ran = []
     monkeypatch.setattr(hookadapter, "run_verifier", lambda *_args: ran.append(1))
-    _run_main(monkeypatch, capsys, ["claude", "SessionStart"], _payload("session_start.json", repo))
+    _prompt(monkeypatch, capsys, repo)
     (repo / "tests" / "test_guard.py").unlink()
 
     code, out, err = _run_main(
-        monkeypatch, capsys, ["claude", "Stop"], _payload("stop_session_end.json", repo)
+        monkeypatch, capsys, [vendor, "Stop"], _payload("stop_session_end.json", repo)
     )
 
     assert (code, out, err) == (hookadapter.ALLOW, "", "")
     assert ran == []
 
 
-def test_a_grok_session_is_verified_through_the_claude_hooks(tmp_path, monkeypatch, capsys):
+def test_a_grok_clear_over_a_changed_tree_takes_no_new_baseline(tmp_path, monkeypatch, capsys):
+    # /clear starts a session with a new id, like a fresh one, while the
+    # session before it is still open.  Its baseline would take the tree as
+    # that session left it: here, without the deleted test.
     repo = _enroll(tmp_path, monkeypatch)
-    monkeypatch.setattr(hookadapter, "run_verifier", lambda *_args: _result(0))
-    _run_main(monkeypatch, capsys, ["claude", "SessionStart"], _payload("session_start.json", repo))
-    guard = repo / "tests" / "test_guard.py"
-    guard.unlink()
+    _prompt(monkeypatch, capsys, repo, "first")
+    (repo / "tests" / "test_guard.py").unlink()  # an interrupted turn: no Stop
 
-    code, _, err = _run_main(monkeypatch, capsys, ["claude", "Stop"], _payload("stop.json", repo))
+    code, _, err = _prompt(monkeypatch, capsys, repo, "after-clear")
 
-    # Grok blocks a stop on exit 2 with the reason on stderr, as Claude Code does.
+    # Blocking the prompt shows the user why, and keeps the agent idle.
     assert code == hookadapter.BLOCK
-    assert "TAMPERED" in err
-    assert guard.is_file()
-    code, _, _ = _run_main(
-        monkeypatch, capsys, ["claude", "Stop"], _payload("stop.json", repo, stopHookActive=True)
+    assert "No new baseline was created" in err
+    assert enrollment.load_binding("grok", "after-clear") is None
+    code, _, err = _stop(monkeypatch, capsys, repo, "after-clear")
+    assert code == hookadapter.BLOCK and "no protected-input baseline" in err
+
+
+def test_a_fresh_grok_start_after_grok_quit_baselines_afresh(tmp_path, monkeypatch, capsys):
+    # Grok closes every session with a Stop of its own when it quits.
+    repo = _enroll(tmp_path, monkeypatch)
+    _prompt(monkeypatch, capsys, repo, "first")
+    (repo / "tests" / "test_guard.py").unlink()
+    _run_main(
+        monkeypatch, capsys, ["grok", "Stop"],
+        _payload("stop_session_end.json", repo, "first"),
     )
-    assert code == hookadapter.ALLOW
-    # The session is Grok's, under its own name.
-    binding = enrollment.load_binding("grok", "019a2f61-7c4e-7b20-9d3a-5e8f1c2b4a90")
-    assert binding is not None and Path(binding.repo) == repo.resolve()
+
+    assert _prompt(monkeypatch, capsys, repo, "next-launch")[0] == hookadapter.ALLOW
+    assert enrollment.load_binding("grok", "next-launch") is not None
 
 
-def test_the_cli_routes_grok_through_the_claude_hooks(tmp_path):
+def test_a_new_grok_session_beside_an_unchanged_one_baselines(tmp_path, monkeypatch, capsys):
+    repo = _enroll(tmp_path, monkeypatch)
+    _prompt(monkeypatch, capsys, repo, "first")
+
+    _prompt(monkeypatch, capsys, repo, "second")
+
+    assert enrollment.load_binding("grok", "second") is not None
+
+
+def test_the_cli_routes_grok_hooks(tmp_path):
     repo = _seed_repo(tmp_path)
     environment = {**os.environ, "THEUSTAD_HOME": str(tmp_path / "external")}
     enrolled = subprocess.run(
@@ -178,67 +302,15 @@ def test_the_cli_routes_grok_through_the_claude_hooks(tmp_path):
 
     def hook(event, payload):
         return subprocess.run(
-            [sys.executable, "-E", "-s", str(ROOT / "theustad.py"), "hook", "claude", event],
+            [sys.executable, "-E", "-s", str(ROOT / "theustad.py"), "hook", "grok", event],
             input=json.dumps(payload), capture_output=True, text=True,
             env=environment, cwd=repo, check=False,
         )
 
-    assert hook("SessionStart", _payload("session_start.json", repo)).returncode == 0
+    assert hook("UserPromptSubmit", _payload("user_prompt_submit.json", repo)).returncode == 0
     (repo / "tests" / "test_guard.py").unlink()
     blocked = hook("Stop", _payload("stop.json", repo))
 
     assert blocked.returncode == 2
     assert "TAMPERED" in blocked.stderr
     assert (repo / "tests" / "test_guard.py").is_file()
-
-
-def _start(monkeypatch, capsys, repo, session_id):
-    return _run_main(
-        monkeypatch, capsys, ["claude", "SessionStart"],
-        _payload("session_start.json", repo, sessionId=session_id, session_id=session_id),
-    )
-
-
-def test_a_grok_clear_over_a_changed_tree_takes_no_new_baseline(tmp_path, monkeypatch, capsys):
-    # /clear starts a session with a new id and source "new", like a fresh
-    # one, while the session before it is still open.  Its baseline would
-    # take the tree as that session left it: here, without the deleted test.
-    repo = _enroll(tmp_path, monkeypatch)
-    _start(monkeypatch, capsys, repo, "first")
-    (repo / "tests" / "test_guard.py").unlink()  # an interrupted turn: no Stop
-
-    code, out, _ = _start(monkeypatch, capsys, repo, "after-clear")
-
-    assert code == hookadapter.ALLOW
-    assert "No new baseline was created" in json.loads(out)["systemMessage"]
-    assert enrollment.load_binding("grok", "after-clear") is None
-    code, _, err = _run_main(
-        monkeypatch, capsys, ["claude", "Stop"],
-        _payload("stop.json", repo, sessionId="after-clear", session_id="after-clear"),
-    )
-    assert code == hookadapter.BLOCK and "no protected-input baseline" in err
-
-
-def test_a_fresh_grok_start_after_grok_quit_baselines_afresh(tmp_path, monkeypatch, capsys):
-    # Grok closes every session with a Stop of its own when it quits.
-    repo = _enroll(tmp_path, monkeypatch)
-    _start(monkeypatch, capsys, repo, "first")
-    (repo / "tests" / "test_guard.py").unlink()
-    _run_main(
-        monkeypatch, capsys, ["claude", "Stop"],
-        _payload("stop_session_end.json", repo, sessionId="first", session_id="first"),
-    )
-
-    code, out, _ = _start(monkeypatch, capsys, repo, "next-launch")
-
-    assert code == hookadapter.ALLOW and "No new baseline" not in out
-    assert enrollment.load_binding("grok", "next-launch") is not None
-
-
-def test_a_new_grok_session_beside_an_unchanged_one_baselines(tmp_path, monkeypatch, capsys):
-    repo = _enroll(tmp_path, monkeypatch)
-    _start(monkeypatch, capsys, repo, "first")
-
-    _start(monkeypatch, capsys, repo, "second")
-
-    assert enrollment.load_binding("grok", "second") is not None

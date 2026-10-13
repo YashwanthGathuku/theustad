@@ -22,6 +22,7 @@ from theustadlib import (
     codexsettings,
     copilotsettings,
     geminisettings,
+    groksettings,
     enrollment,
     hookadapter,
 )
@@ -771,6 +772,7 @@ HOOK_AGENTS = {
     "codex": "Codex",
     "copilot": "Copilot CLI",
     "gemini": "Gemini CLI",
+    "grok": "Grok Build",
 }
 
 
@@ -781,6 +783,8 @@ def _agent_hooks_path(agent: str) -> Path:
         return copilotsettings.hooks_path()
     if agent == geminisettings.VENDOR:
         return geminisettings.settings_path()
+    if agent == groksettings.VENDOR:
+        return groksettings.hooks_path()
     return claudesettings.user_settings_path()
 
 
@@ -821,6 +825,14 @@ def _install_hooks(args: argparse.Namespace) -> int:
         _console_output(
             "Next: enroll a repository with `enroll --repo PATH`, then start a "
             "new Codex session in it."
+        )
+        return 0
+    if args.agent == groksettings.VENDOR:
+        _console_output(
+            "TheUstad takes its baseline at UserPromptSubmit, which Grok Build "
+            "waits for, and not at SessionStart, which it does not. Next: "
+            "enroll a repository with `enroll --repo PATH`, then start a new "
+            "Grok session in it and confirm both hooks with /hooks-list."
         )
         return 0
     if args.agent == geminisettings.VENDOR:
@@ -867,8 +879,12 @@ def _uninstall_hooks(args: argparse.Namespace) -> int:
         _console_output(f"NOT_INSTALLED {path}")
         return 1
     remaining = claudesettings.without_hooks(current, args.agent)
-    if args.agent == copilotsettings.VENDOR and not args.settings and not remaining:
-        # TheUstad's own file in Copilot's hooks directory: nothing else in it.
+    if (
+        args.agent in (copilotsettings.VENDOR, groksettings.VENDOR)
+        and not args.settings
+        and not remaining
+    ):
+        # TheUstad's own file in the agent's hooks directory: nothing else in it.
         path.unlink()
         _console_output(f"UNINSTALLED {HOOK_AGENTS[args.agent]} hooks; removed {path}")
         return 0
@@ -990,6 +1006,35 @@ def _copilot_hook_status(
     return f"COPILOT_HOOKS {state} {path}", installed
 
 
+def _grok_hook_status(
+    repo: str | Path, hook_timeout: float | None = None
+) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+    """The GROK_HOOKS status line for ``repo``, and the handlers it read."""
+    try:
+        path = groksettings.hooks_path()
+    except ValueError:
+        return "GROK_HOOKS unknown (no home directory; set GROK_HOME)", {}
+    try:
+        settings = claudesettings.read_settings(path)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return f"GROK_HOOKS unreadable {path}", {}
+    installed = claudesettings.installed_handlers(settings, groksettings.VENDOR)
+    state = _hook_state(
+        installed, repo, vendor=groksettings.VENDOR, hook_timeout=hook_timeout
+    )
+    if state == "unsafe":
+        return (
+            f"GROK_HOOKS unsafe {path} (they run TheUstad from inside {repo}; "
+            "install them from a clone outside it)"
+        ), installed
+    if state == "short":
+        detail = _short_detail(
+            installed, groksettings.VENDOR, hook_timeout, "install-hooks --agent grok"
+        )
+        return f"GROK_HOOKS short {path} {detail}", installed
+    return f"GROK_HOOKS {state} {path}", installed
+
+
 def _gemini_hook_names(installed: Mapping[str, list[dict[str, Any]]] | None) -> set[str]:
     """What Gemini CLI calls TheUstad's handlers: a handler's name, else its command."""
     return {
@@ -1104,6 +1149,7 @@ def _enroll(args: argparse.Namespace) -> int:
     codex_line, codex_installed = _codex_hook_status(repo)
     copilot_line, copilot_installed = _copilot_hook_status(repo)
     gemini_line, gemini_installed = _gemini_hook_status(repo)
+    grok_line, grok_installed = _grok_hook_status(repo)
     for where, found, effective_timeout in (
         (settings_path, installed, claudesettings.effective_timeout),
         (
@@ -1121,11 +1167,17 @@ def _enroll(args: argparse.Namespace) -> int:
             gemini_installed,
             geminisettings.effective_timeout,
         ),
+        (
+            groksettings.hooks_path() if grok_installed else None,
+            grok_installed,
+            groksettings.effective_timeout,
+        ),
     ):
         for handlers in (found or {}).values():
             for installed_handler in handlers:
                 # Claude Code and Codex default a command hook to 600s,
-                # Copilot CLI to 30s, Gemini CLI to 60s.
+                # Copilot CLI to 30s, Gemini CLI to 60s, and Grok Build a
+                # UserPromptSubmit hook to 30s.
                 limit = effective_timeout(installed_handler)
                 if limit < hook_timeout:
                     raise ValueError(
@@ -1213,6 +1265,8 @@ def _enroll(args: argparse.Namespace) -> int:
         _console_output(copilot_line)
     if gemini_installed:
         _console_output(gemini_line)
+    if grok_installed:
+        _console_output(grok_line)
     _console_output(
         "Or merge this block into ~/.claude/settings.json yourself, then inspect it with /hooks:"
     )
@@ -1265,6 +1319,7 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(_codex_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_copilot_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_gemini_hook_status(policy.repo, policy.hook_timeout)[0])
+    _console_output(_grok_hook_status(policy.repo, policy.hook_timeout)[0])
     return 0
 
 
@@ -1306,6 +1361,7 @@ def _shortest_timeout(installed, vendor: str) -> float:
     limit = {
         copilotsettings.VENDOR: copilotsettings.effective_timeout,
         geminisettings.VENDOR: geminisettings.effective_timeout,
+        groksettings.VENDOR: groksettings.effective_timeout,
     }.get(vendor, claudesettings.effective_timeout)
     return min(limit(item) for group in installed.values() for item in group)
 

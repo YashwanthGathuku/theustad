@@ -136,30 +136,12 @@ Every event is appended to one SHA-256 audit chain per session. `verify-chain
 
 ## Grok Build runs these hooks too
 
-Grok Build runs the hooks in `~/.claude/settings.json` as well as its own,
-unless `[compat.claude] hooks = false` is set in `~/.grok/config.toml`. A
-repository's own `.grok/config.toml` cannot turn that off. TheUstad tells
-Grok's payload from Claude Code's and verifies a Grok session under its own
-name: `verify-chain --repo PATH --vendor grok`. Recorded with grok 1.0.52
-(`tests/test_grok_live.py`):
-
-- Grok blocks a stop on exit 2 with the reason on stderr, as Claude Code
-  does, and ends a turn itself after eight blocks.
-- When the session closes, Grok fires one more Stop, which it ignores.
-  TheUstad lets it through without running the tests again, and records that
-  the session ended.
-- **`/clear` and `/new` look like a fresh start.** Grok gives the new session
-  a new id and the source `new`, as it does a fresh one, and keeps the
-  earlier session open until it quits. So while a Grok session in the
-  repository is still open and its protected files have changed since its
-  baseline, TheUstad takes no new baseline and blocks the new session's
-  stops. Quit Grok and start it again.
-- **Grok does not wait for `SessionStart` hooks.** The first turn starts
-  while TheUstad is still taking its baseline, so a change the agent makes
-  before the baseline lands becomes part of it. A real model takes seconds to
-  answer, which the snapshot of protected files usually beats, but the test
-  census runs the whole suite and can lose. The CI check does not depend on
-  this.
+Grok Build runs the hooks in `~/.claude/settings.json` as well as its own.
+It does not wait for `SessionStart`, though, so these hooks cannot take a
+baseline for a Grok session before the agent acts, and they never try.
+Where nothing is enrolled they let Grok through. In an enrolled repository
+they stand down for TheUstad's own Grok hooks, or, without them, hold Grok's
+stop and say to install them. See [the Grok Build guide](GROK.md).
 
 ## Limits
 

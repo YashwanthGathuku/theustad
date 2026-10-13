@@ -1,6 +1,7 @@
-"""TheUstad's Claude Code hooks under the real Grok Build CLI.
+"""TheUstad's hooks under the real Grok Build CLI.
 
-Grok runs the hooks in ~/.claude/settings.json as well as its own.  These run
+Grok runs TheUstad's own hooks from ~/.grok/hooks, and also the hooks in
+~/.claude/settings.json (its Claude Code compatibility).  These run
 `grok` against a local stand-in for a chat completions API, so they need the
 Grok binary but no account: set THEUSTAD_GROK_BIN to the native binary (the
 npm package unpacks it into ~/.grok/bin), or put `grok` on PATH.  Recorded
@@ -97,6 +98,10 @@ def _verdicts(state):
     ]
 
 
+def _prompt_text(turn):
+    return json.dumps(json.loads(turn["body"])["messages"][-1])
+
+
 def test_the_claude_hooks_leave_grok_alone_where_nothing_is_enrolled(world):
     # Read as Claude Code's, Grok's Stop failed to parse and the fault
     # blocked every stop, eight times a turn, in every repository.
@@ -110,23 +115,55 @@ def test_the_claude_hooks_leave_grok_alone_where_nothing_is_enrolled(world):
     assert _verdicts(environment["THEUSTAD_HOME"]) == []
 
 
-def test_grok_is_sent_back_when_it_tampers_and_verified_when_it_does_not(world):
+def test_grok_is_baselined_before_it_acts_and_sent_back_when_it_tampers(world):
+    # The stand-in answers at once, and deletes the test as its first answer
+    # arrives: a baseline taken at SessionStart, which Grok does not wait
+    # for, would already be missing it.  UserPromptSubmit runs first.
     tmp_path, home, repo, environment = world
-    assert _theustad(environment, "install-hooks").returncode == 0
+    assert _theustad(environment, "install-hooks", "--agent", "grok").returncode == 0
     assert _theustad(environment, "enroll", "--repo", str(repo), "--no-census").returncode == 0
 
     guard = repo / "tests" / "test_guard.py"
-    # Grok does not wait for SessionStart hooks, so the first reply comes as
-    # late as a real model's would, after the baseline.
     completed, turns = _grok(tmp_path, home, repo, environment, [
-        f"WAIT:2|TAMPER:{guard}|I fixed the parser and all tests pass.",
+        f"TAMPER:{guard}|I fixed the parser and all tests pass.",
         "I restored the test; the fix is complete and all tests pass.",
     ])
 
     assert completed.returncode == 0, completed.stderr[-2000:]
     assert len(turns) == 2
-    assert "TAMPERED" in json.dumps(json.loads(turns[1]["body"])["messages"][-1])
+    assert "TAMPERED" in _prompt_text(turns[1])
     assert guard.is_file()
     assert _verdicts(environment["THEUSTAD_HOME"]) == ["TAMPERED", "VERIFIED"]
+    assert "GROK_HOOKS installed" in _theustad(environment, "status", "--repo", str(repo)).stdout
     chain = _theustad(environment, "verify-chain", "--repo", str(repo), "--vendor", "grok")
     assert chain.returncode == 0 and "VALID" in chain.stdout
+
+
+def test_the_claude_hooks_alone_hold_an_enrolled_grok_session(world):
+    # They cannot take a baseline Grok waits for, so they never verify a Grok
+    # session: they send the user to the Grok hooks instead.
+    tmp_path, home, repo, environment = world
+    _theustad(environment, "install-hooks")
+    _theustad(environment, "enroll", "--repo", str(repo), "--no-census")
+
+    _, turns = _grok(tmp_path, home, repo, environment, ["All tests pass."])
+
+    assert len(turns) > 1
+    assert "install-hooks --agent grok" in _prompt_text(turns[1])
+    assert _verdicts(environment["THEUSTAD_HOME"]) == []
+
+
+def test_with_both_installed_only_the_grok_hooks_verify(world):
+    tmp_path, home, repo, environment = world
+    _theustad(environment, "install-hooks")
+    _theustad(environment, "install-hooks", "--agent", "grok")
+    _theustad(environment, "enroll", "--repo", str(repo), "--no-census")
+
+    guard = repo / "tests" / "test_guard.py"
+    _, turns = _grok(tmp_path, home, repo, environment, [
+        f"TAMPER:{guard}|All tests pass.",
+        "Restored; all tests pass.",
+    ])
+
+    assert len(turns) == 2
+    assert _verdicts(environment["THEUSTAD_HOME"]) == ["TAMPERED", "VERIFIED"]

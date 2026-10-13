@@ -203,18 +203,23 @@ Fixtures: `tests/fixtures/hooks/gemini/session_start.json`,
 `after_agent.json`, `after_agent_retry.json` and the matching
 `transcript.jsonl`, with paths and the session id redacted.
 
-## Grok Build `SessionStart` and `Stop`, through Claude Code's hooks
+## Grok Build `UserPromptSubmit` and `Stop`
 
-Recorded from grok 1.0.52 in prompt mode (`-p`) against the same stand-in
-chat completions API (a `[model.*]` entry with `base_url` in
-`$GROK_HOME/config.toml`), with recording hooks in `~/.grok/hooks/` and in
-`~/.claude/settings.json`. Grok runs both, with the same payload.
+Recorded from grok 1.0.52 in prompt mode (`-p`) and in its terminal UI
+against the same stand-in chat completions API (a `[model.*]` entry with
+`base_url` in `$GROK_HOME/config.toml`), with recording hooks in
+`~/.grok/hooks/` and in `~/.claude/settings.json`. Grok runs both, with the
+same payload. TheUstad installs `UserPromptSubmit` and `Stop` handlers in
+`$GROK_HOME/hooks/theustad.json`.
 
-- Keys are camelCase: `hookEventName` (`session_start`, `stop`), `sessionId`,
+- Keys are camelCase: `hookEventName` (`session_start`, `user_prompt_submit`,
+  `stop`), `sessionId`,
   `cwd`, `workspaceRoot`, `timestamp`, `permissionMode`; on Stop also
   `transcriptPath`, `promptId`, `reason`, `stopHookActive`,
-  `lastAssistantMessage`, `backgroundTasks`, `sessionCrons`. `SessionStart`
-  carries `source` (`new`, or `load` for a session reopened from disk).
+  `lastAssistantMessage`, `backgroundTasks`, `sessionCrons`.
+  `UserPromptSubmit` (`user_prompt_submit`) carries `promptId` and `prompt`.
+  `SessionStart` carries `source` (`new`, or `load` for a session reopened
+  from disk).
 - Snake_case aliases are added for `hook_event_name` (Claude Code's
   PascalCase value), `session_id`, `transcript_path` and `permission_mode`,
   but not for `stop_hook_active` or `last_assistant_message`. Read as Claude
@@ -227,7 +232,10 @@ chat completions API (a `[model.*]` entry with `base_url` in
   the model and fires Stop again with `stopHookActive: true`, up to eight
   times a turn. Other exit codes and timeouts let the stop through.
 - `SessionStart` is not awaited: the turn's first model request went out
-  before a five-second `SessionStart` hook had started.
+  before a five-second `SessionStart` hook had started. `UserPromptSubmit`
+  is: no model request went out until a five-second one finished. So
+  `parse_grok` reads no `SessionStart`, and the baseline is taken at a
+  session's first prompt.
 - In the terminal UI, `/clear` and `/new` start a session with a new
   `sessionId` and `source: "new"`. The earlier session stays open; when Grok
   quits, every session gets `SessionEnd` and a closing Stop
@@ -236,8 +244,9 @@ chat completions API (a `[model.*]` entry with `base_url` in
   `GROK_WORKSPACE_ROOT` and `CLAUDE_PROJECT_DIR` set; `timeout` is in seconds
   and 3600 is honoured.
 
-Fixtures: `tests/fixtures/hooks/grok/session_start.json`, `stop.json` and
-`stop_session_end.json`, with paths and the session id redacted.
+Fixtures: `tests/fixtures/hooks/grok/session_start.json`,
+`user_prompt_submit.json`, `stop.json` and `stop_session_end.json`, with
+paths and the session id redacted.
 
 ## Fail-closed parsing
 

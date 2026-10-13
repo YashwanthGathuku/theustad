@@ -16,7 +16,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import census, claudesettings, enrollment, geminisettings
+from . import census, claudesettings, enrollment, geminisettings, groksettings
 from .census import CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
@@ -439,11 +439,7 @@ def parse_gemini(payload: dict[str, Any]) -> HookEvent:
     )
 
 
-GROK_VENDOR = "grok"
-# Grok Build names a session reopened from disk "load", which the
-# continuation rules read as a resume.  Its "new" stays as it is: a fresh
-# session, or one from /clear or /new, which Grok does not tell apart.
-_GROK_SOURCES = {"load": "resume"}
+GROK_VENDOR = groksettings.VENDOR
 
 
 def is_grok_payload(payload: Any) -> bool:
@@ -465,17 +461,23 @@ def _grok_list(payload: dict[str, Any], key: str) -> tuple[dict[str, Any], ...]:
 
 
 def parse_grok(payload: dict[str, Any]) -> HookEvent:
-    """Parse Grok Build's SessionStart or Stop command-hook input.
+    """Parse Grok Build's UserPromptSubmit or Stop command-hook input.
 
     Recorded from grok 1.0.52; see docs/HOOK_SCHEMAS.md.  Its keys are
     camelCase, with a few snake_case aliases for Claude Code's hooks
     (``session_id``, ``hook_event_name``) but not ``stop_hook_active`` or
     ``last_assistant_message``, so only its own names are read here.
+
+    The baseline is taken at ``UserPromptSubmit``, which Grok waits for
+    before the agent acts, not at ``SessionStart``, which it does not.  A
+    prompt carries no source, and Grok gives a fresh session, a /clear and a
+    /new the same one, "new"; so every prompt is read as "new", and a bound
+    session's later prompts change nothing.
     """
     if not isinstance(payload, dict):
         raise ValueError("hook payload must be a JSON object")
     hook_name = _required_text(payload, "hookEventName")
-    event_names = {"session_start": "session_start", "stop": "stop"}
+    event_names = {"user_prompt_submit": "session_start", "stop": "stop"}
     try:
         event = event_names[hook_name]
     except KeyError as error:
@@ -487,13 +489,8 @@ def parse_grok(payload: dict[str, Any]) -> HookEvent:
         raise ValueError(f"hook cwd is not a directory: {cwd}")
 
     if event == "session_start":
-        source = _required_text(payload, "source")
         return HookEvent(
-            session_id=session_id,
-            cwd=cwd,
-            event=event,
-            source=_GROK_SOURCES.get(source, source),
-            raw=payload,
+            session_id=session_id, cwd=cwd, event=event, source="new", raw=payload
         )
     stop_value = payload.get("stopHookActive")
     if not isinstance(stop_value, bool):
@@ -527,6 +524,60 @@ def _grok_ended(payload: dict[str, Any]) -> None:
             enrollment.mark_ended(Path(binding.state_dir))
     except (OSError, ValueError):
         pass  # Grok ignores this Stop's answer; nothing here may block it
+
+
+def _grok_hooks_cover(repository: str, hook_timeout: float) -> bool:
+    """Whether TheUstad's own Grok hooks will verify ``repository``."""
+    try:
+        settings = claudesettings.read_settings(groksettings.hooks_path())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    installed = claudesettings.installed_handlers(settings, GROK_VENDOR)
+    return all(
+        installed.get(event)
+        and all(
+            claudesettings.runnable(item, repository, GROK_VENDOR)
+            and groksettings.effective_timeout(item) >= hook_timeout
+            for item in installed[event]
+        )
+        for event in groksettings.HOOK_EVENTS
+    )
+
+
+def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
+    """Claude Code's settings hooks, run by Grok Build.
+
+    Read as Claude Code's, Grok's Stop fails to parse, and that fault would
+    block every stop in every repository.  Nor can these hooks verify a Grok
+    session: Grok does not wait for SessionStart, so a baseline taken there
+    races the agent.  TheUstad's own Grok hooks take it at UserPromptSubmit
+    instead.  So these let Grok through where nothing is enrolled, stand
+    down for the Grok hooks where they are installed, and otherwise block
+    the stop, saying what to install, rather than let it through unverified.
+    """
+    if payload.get("hookEventName") != "stop" or _grok_session_end(payload):
+        return HookResponse(ALLOW)
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        return HookResponse(ALLOW)
+    policy = enrollment.find_policy(cwd)
+    if policy is None or _grok_hooks_cover(policy.repo, policy.hook_timeout):
+        return HookResponse(ALLOW)
+    python, cli = (
+        str(Path(sys.executable).resolve()),
+        str(Path(__file__).resolve().parents[1] / "theustad.py"),
+    )
+    return HookResponse(
+        BLOCK,
+        stderr=(
+            f"TheUstad: {policy.repo} is enrolled, and Grok Build runs Claude "
+            "Code's hooks, but they cannot verify a Grok session: Grok does not "
+            "wait for SessionStart, so their baseline would race the agent. "
+            "Install TheUstad's own Grok hooks, which take it before the first "
+            "prompt, then start a new Grok session: "
+            + " ".join([python, cli, "install-hooks", "--agent", "grok"])
+        ),
+    )
 
 
 def _grok_session_end(payload: dict[str, Any]) -> bool:
@@ -646,6 +697,9 @@ def _load_session(event: HookEvent, vendor: str):
 
 def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     existing = enrollment.load_binding(vendor, event.session_id)
+    if existing is not None and vendor == GROK_VENDOR:
+        # Every Grok prompt arrives here; only the first takes the baseline.
+        return HookResponse(ALLOW)
     if existing is not None:
         loaded = _load_session(event, vendor)
         if loaded is None:  # pragma: no cover - guarded by existing
@@ -851,13 +905,18 @@ def _grok_new_session(repo: Path) -> HookResponse | None:
         state_dir = Path(binding.state_dir)
         manifest = enrollment.load_manifest(state_dir, repo)
         if manifest is None or not check(repo, manifest).clean:
-            return _system_message(
-                "TheUstad: this Grok Build session may be a /clear or /new in "
-                "a session that is still open, and that session's protected "
-                "inputs have changed since its baseline. Re-freezing now would "
-                "take them as they stand after editing. No new baseline was "
-                "created; quit Grok Build and start it again to begin a "
-                "session TheUstad can verify."
+            # Blocking the prompt is how Grok shows this to the user, and it
+            # keeps the agent from working on a tree with no baseline.
+            return HookResponse(
+                BLOCK,
+                stderr=(
+                    "TheUstad: this Grok Build session may be a /clear or /new "
+                    "in a session that is still open, and that session's "
+                    "protected inputs have changed since its baseline. "
+                    "Re-freezing now would take them as they stand after "
+                    "editing. No new baseline was created; quit Grok Build and "
+                    "start it again to begin a session TheUstad can verify."
+                ),
             )
     return None
 
@@ -1249,10 +1308,13 @@ def main(argv: Sequence[str]) -> int:
                 return ALLOW
             vendor = "claude"
         if vendor == "claude" and is_grok_payload(payload):
-            # Grok Build runs Claude Code's settings hooks too. Read as Claude
-            # Code's, its Stop fails to parse, and the fault blocks every stop
-            # in every repository.
-            vendor = GROK_VENDOR
+            # Grok Build runs Claude Code's settings hooks too, with an
+            # envelope of its own.
+            return _emit(
+                vendor,
+                expected_event or payload.get("hook_event_name"),
+                _grok_through_claude(payload),
+            )
         if vendor == GROK_VENDOR and _grok_session_end(payload):
             _grok_ended(payload)
             return ALLOW
