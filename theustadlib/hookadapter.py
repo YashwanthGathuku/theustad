@@ -908,7 +908,7 @@ def _unbound_continuation(
 
 
 def _grok_new_session(repo: Path) -> HookResponse | None:
-    """Refuse a Grok session that may be a /clear or /new in an open one.
+    """Refuse a Grok session while an earlier one in the repository is unclosed.
 
     Grok Build starts the session of a /clear or /new exactly as it starts a
     fresh one -- source "new", a new id -- and the session before it stays
@@ -916,39 +916,31 @@ def _grok_new_session(repo: Path) -> HookResponse | None:
     session left it, which SPEC 4.8a forbids for a clear.  A changed
     protected file is the plain case; but application code it changed can
     already keep a protected test from running, and the census would record
-    the shrunken suite as the baseline.  So no new baseline is taken while an
-    earlier Grok session in this repository is open.
+    the shrunken suite as the baseline.
 
-    Grok closes every session with a Stop of its own when it quits, which
-    marks it ended.  One that was killed first is closed once Grok's own list
-    of open sessions no longer shows it with its process running.
+    So a session counts as closed only on evidence: the Stop Grok sends as it
+    closes one, which it does on quitting and on SIGINT, SIGTERM or SIGHUP in
+    either mode, or ``close-sessions`` run by the operator.  A Grok that was
+    killed sends nothing, and cannot be told from one still running.
     """
-    live = enrollment.live_sessions(GROK_VENDOR, repo)
-    if not live:
+    unclosed = enrollment.live_sessions(GROK_VENDOR, repo)
+    if not unclosed:
         return None
-    listed = groksettings.open_sessions()
-    if listed is not None and not any(item.session_id in listed for item in live):
-        return None
-    if listed is None:
-        cause = (
-            "TheUstad cannot read Grok Build's list of open sessions "
-            f"({groksettings.open_sessions_path()}), so an earlier Grok Build "
-            "session in this repository may still be open"
-        )
-        remedy = "quit Grok Build, delete that file if it is damaged, and start it again"
-    else:
-        cause = "an earlier Grok Build session in this repository is still open"
-        remedy = "quit Grok Build and start it again"
+    sessions = ", ".join(item.session_id for item in unclosed)
     # Blocking the prompt is how Grok shows this to the user, and it keeps
     # the agent from working on a tree with no baseline.
     return HookResponse(
         BLOCK,
         stderr=(
-            f"TheUstad: {cause}, and this session may be a /clear or /new in "
-            "it. A baseline taken now would take the repository as that "
-            "session left it, where changed code can already keep protected "
-            "tests from running. No new baseline was created; "
-            f"{remedy} to begin a session TheUstad can verify."
+            f"TheUstad: an earlier Grok Build session in this repository "
+            f"({sessions}) has not been closed, so this session may be a "
+            "/clear or /new in it. A baseline taken now would take the "
+            "repository as that session left it, where changed code can "
+            "already keep protected tests from running. No new baseline was "
+            "created. Quit Grok Build and start it again. If no Grok Build is "
+            "running here, because one was killed before it could close its "
+            "sessions, review what changed, then run `theustad.py "
+            f"close-sessions --repo {repo} --yes`."
         ),
     )
 

@@ -272,3 +272,46 @@ def test_a_clear_in_the_terminal_ui_takes_no_new_baseline(world):
     assert len(turns) == 1
     assert len(_bindings(state)) == 2
     assert _verdicts(state) == ["VERIFIED", "VERIFIED"]
+
+
+@pytest.mark.parametrize("signal_name", ["SIGINT", "SIGKILL"])
+def test_an_interrupted_grok_closes_its_session_and_a_killed_one_is_closed_by_hand(
+    world, signal_name
+):
+    # Grok sends its closing Stop on SIGINT, as on SIGTERM and SIGHUP, and
+    # the next session baselines.  SIGKILL leaves the session unclosed, and
+    # nothing tells it from one still running, so the next session is held
+    # back until the operator runs close-sessions.
+    tmp_path, home, repo, environment = world
+    _theustad(environment, "install-hooks", "--agent", "grok")
+    _theustad(environment, "enroll", "--repo", str(repo), "--no-census")
+    state = environment["THEUSTAD_HOME"]
+
+    with _standin(tmp_path, home, ["WAIT:60|All tests pass."]):
+        process = subprocess.Popen(
+            [GROK, "-p", "Fix the parser.", "--always-approve"],
+            cwd=repo, env=environment, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            assert _until(lambda: len(_bindings(state)) == 1)
+            os.killpg(process.pid, getattr(signal, signal_name))
+            process.wait(timeout=60)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    completed, turns = _grok(tmp_path, home, repo, environment, ["All tests pass."])
+    if signal_name == "SIGINT":
+        assert completed.returncode == 0, completed.stderr[-2000:]
+        assert len(turns) == 1 and _verdicts(state) == ["VERIFIED"]
+        return
+    # Grok holds the prompt back without a word in prompt mode; status says why.
+    assert turns == [] and _verdicts(state) == []
+    assert "GROK_SESSIONS open" in _theustad(environment, "status", "--repo", str(repo)).stdout
+    closed = _theustad(environment, "close-sessions", "--repo", str(repo), "--yes")
+    assert closed.returncode == 0, closed.stderr
+    completed, turns = _grok(tmp_path, home, repo, environment, ["All tests pass."])
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    assert len(turns) == 1 and _verdicts(state) == ["VERIFIED"]

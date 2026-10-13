@@ -246,7 +246,13 @@ same payload. TheUstad installs `UserPromptSubmit` and `Stop` handlers in
   A session stays listed from the moment it opens, through a `/clear` or
   `/new` after it, until its tab is closed or Grok quits, and Grok empties
   the list before the closing Stops. A Grok killed with `SIGKILL` leaves
-  its entries behind. Prompt-mode sessions are never listed.
+  its entries behind. Prompt-mode sessions are never listed. TheUstad does
+  not rely on the list.
+- `SIGINT`, `SIGTERM` and `SIGHUP` make Grok close its sessions with
+  `SessionEnd` and the closing Stop, in prompt mode as in the terminal UI;
+  `SIGKILL` sends neither.
+- When a `UserPromptSubmit` hook blocks in prompt mode, Grok prints nothing,
+  sends no model request and exits 0.
 - Hooks run through `sh -c` with `GROK_HOOK_EVENT`, `GROK_SESSION_ID`,
   `GROK_WORKSPACE_ROOT` and `CLAUDE_PROJECT_DIR` set; `timeout` is in seconds
   and 3600 is honoured.

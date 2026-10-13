@@ -642,7 +642,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 HOOK_COMMANDS = frozenset(
-    {"enroll", "status", "unenroll", "hook", "verify-chain", "install-hooks", "uninstall-hooks"}
+    {
+        "enroll",
+        "status",
+        "unenroll",
+        "close-sessions",
+        "hook",
+        "verify-chain",
+        "install-hooks",
+        "uninstall-hooks",
+    }
 )
 
 
@@ -703,6 +712,15 @@ def build_hook_parser() -> argparse.ArgumentParser:
     unenroll_parser.add_argument("--repo", required=True, type=Path)
     unenroll_parser.add_argument(
         "--yes", action="store_true", help="confirm removal of external policy"
+    )
+
+    close_parser = commands.add_parser(
+        "close-sessions",
+        help="close the Grok Build sessions a killed Grok left open",
+    )
+    close_parser.add_argument("--repo", required=True, type=Path)
+    close_parser.add_argument(
+        "--yes", action="store_true", help="confirm no Grok Build is running there"
     )
 
     hook_parser = commands.add_parser("hook", add_help=False)
@@ -1337,6 +1355,15 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(_copilot_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_gemini_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_grok_hook_status(policy.repo, policy.hook_timeout)[0])
+    # Grok holds a prompt back without a word in prompt mode, so the reason
+    # has to be findable here.
+    unclosed = enrollment.live_sessions(groksettings.VENDOR, policy.repo)
+    if unclosed:
+        _console_output(
+            f"GROK_SESSIONS open {' '.join(item.session_id for item in unclosed)} "
+            "(a new Grok session here takes no baseline until these close; "
+            "quit Grok Build, or if it was killed, run close-sessions)"
+        )
     return 0
 
 
@@ -1405,6 +1432,40 @@ def _unenroll(args: argparse.Namespace) -> int:
     return 0 if removed else 1
 
 
+def _close_sessions(args: argparse.Namespace) -> int:
+    """Close the Grok Build sessions Grok itself never closed.
+
+    Grok closes a session with a Stop of its own, which TheUstad records; a
+    Grok that was killed sends none, and while that session looks open, no
+    new one in the repository takes a baseline.  Only the operator can say
+    the Grok holding it is gone, after looking at what it left.
+    """
+    repo = args.repo.resolve(strict=False)
+    unclosed = enrollment.live_sessions(groksettings.VENDOR, repo)
+    if not unclosed:
+        _console_output(f"NO_OPEN_SESSIONS {repo}")
+        return 1
+    for binding in unclosed:
+        manifest = enrollment.load_manifest(Path(binding.state_dir), repo)
+        changed = check(repo, manifest).paths if manifest is not None else []
+        _console_output(
+            f"OPEN grok {binding.session_id}; protected files changed since "
+            f"its baseline: {', '.join(changed) or 'none'}"
+        )
+    if not args.yes:
+        _console_output(
+            "REFUSED confirmation required: make sure no Grok Build is running "
+            "in this repository and review what changed (git status), then "
+            f"rerun with: {shlex.join([sys.executable, str(Path(__file__).resolve()), 'close-sessions', '--repo', str(repo), '--yes'])}",
+            stream=sys.stderr,
+        )
+        return 2
+    for binding in unclosed:
+        enrollment.mark_ended(Path(binding.state_dir))
+        _console_output(f"CLOSED grok {binding.session_id}")
+    return 0
+
+
 def _verify_hook_chains(args: argparse.Namespace) -> int:
     repo = args.repo.resolve(strict=False)
     if args.session_id:
@@ -1441,6 +1502,8 @@ def _hook_command(argv: Sequence[str]) -> int:
             return _status(args)
         if args.hook_command == "unenroll":
             return _unenroll(args)
+        if args.hook_command == "close-sessions":
+            return _close_sessions(args)
         if args.hook_command == "hook":
             return hookadapter.main(args.hook_argv)
         if args.hook_command == "verify-chain":

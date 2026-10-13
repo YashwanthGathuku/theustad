@@ -250,32 +250,6 @@ def test_the_stop_grok_sends_as_the_session_closes_is_let_through(
     assert ran == []
 
 
-def _start_time(pid):
-    """The start time Grok records for a process, where Linux gives one."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return 0
-    return int(stat[stat.rfind(")") + 2 :].split()[19])
-
-
-def _grok_lists(*sessions, pid=None):
-    """Write Grok's list of open sessions, as grok 1.0.52 keeps it."""
-    pid = os.getpid() if pid is None else pid
-    entries = [
-        {"session_id": session_id, "pid": pid, "pid_start": _start_time(pid),
-         "cwd": "/somewhere", "opened_at": "2026-10-13T13:46:55.752497808Z"}
-        for session_id in sessions
-    ]
-    groksettings.open_sessions_path().write_text(json.dumps(entries, indent=2))
-
-
-def _dead_pid():
-    process = subprocess.Popen([sys.executable, "-c", ""])
-    process.wait()
-    return process.pid
-
-
 @pytest.mark.parametrize("change", ["nothing", "application code", "a protected test"])
 def test_a_grok_clear_takes_no_new_baseline_while_the_session_before_it_is_open(
     tmp_path, monkeypatch, capsys, change
@@ -290,21 +264,23 @@ def test_a_grok_clear_takes_no_new_baseline_while_the_session_before_it_is_open(
         (repo / "parser.py").write_text("SKIP_GUARD = True\n")
     elif change == "a protected test":
         (repo / "tests" / "test_guard.py").unlink()  # an interrupted turn: no Stop
-    _grok_lists("first", "after-clear")
 
     code, _, err = _prompt(monkeypatch, capsys, repo, "after-clear")
 
     # Blocking the prompt shows the user why, and keeps the agent idle.
     assert code == hookadapter.BLOCK
-    assert "is still open" in err and "No new baseline was created" in err
+    assert "first" in err and "has not been closed" in err
+    assert "No new baseline was created" in err
     assert enrollment.load_binding("grok", "after-clear") is None
     code, _, err = _stop(monkeypatch, capsys, repo, "after-clear")
     assert code == hookadapter.BLOCK and "no protected-input baseline" in err
 
 
-def test_a_fresh_grok_start_after_grok_quit_baselines_afresh(tmp_path, monkeypatch, capsys):
-    # Grok closes every session with a Stop of its own when it quits, and
-    # empties its list; the Stop alone is enough.
+def test_a_fresh_grok_start_after_grok_closed_the_session_baselines_afresh(
+    tmp_path, monkeypatch, capsys
+):
+    # Grok closes every session with a Stop of its own: when it quits, and
+    # when it is interrupted with SIGINT, SIGTERM or SIGHUP.
     repo = _enroll(tmp_path, monkeypatch)
     _prompt(monkeypatch, capsys, repo, "first")
     (repo / "tests" / "test_guard.py").unlink()
@@ -312,71 +288,69 @@ def test_a_fresh_grok_start_after_grok_quit_baselines_afresh(tmp_path, monkeypat
         monkeypatch, capsys, ["grok", "Stop"],
         _payload("stop_session_end.json", repo, "first"),
     )
-    _grok_lists("first")
 
     assert _prompt(monkeypatch, capsys, repo, "next-launch")[0] == hookadapter.ALLOW
     assert enrollment.load_binding("grok", "next-launch") is not None
 
 
-POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="hook mode is POSIX-only")
+def _close_sessions(environment, repo, *flags):
+    return subprocess.run(
+        [sys.executable, str(ROOT / "theustad.py"), "close-sessions", "--repo", str(repo), *flags],
+        capture_output=True, text=True, env=environment, check=False,
+    )
 
 
-@pytest.mark.parametrize(
-    "listed", [pytest.param("killed", marks=POSIX_ONLY), "closed", "never listed", "no list"]
-)
-def test_a_session_grok_does_not_hold_open_lets_a_new_one_baseline(
-    tmp_path, monkeypatch, capsys, listed
+def test_a_grok_session_grok_never_closed_holds_the_next_one_back_until_the_operator_closes_it(
+    tmp_path, monkeypatch, capsys
 ):
-    # A Grok that was killed sent no closing Stop, but its process is gone;
-    # a closed tab leaves the list; a prompt-mode session is never on it.
+    # A Grok killed with SIGKILL sends no closing Stop, and cannot be told
+    # from one still running: a prompt-mode session is never on Grok's list
+    # of open sessions, and a killed one stays on it.  Only the operator can
+    # say it is gone.
     repo = _enroll(tmp_path, monkeypatch)
-    _prompt(monkeypatch, capsys, repo, "first")
-    if listed == "killed":
-        _grok_lists("first", pid=_dead_pid())
-    elif listed == "closed":
-        _grok_lists("next")
-    elif listed == "never listed":
-        _grok_lists()
-
-    assert _prompt(monkeypatch, capsys, repo, "next")[0] == hookadapter.ALLOW
-    assert enrollment.load_binding("grok", "next") is not None
-
-
-@pytest.mark.parametrize("content", ["{not json", "{}", '[{"session_id": 7, "pid": 1}]'])
-def test_a_grok_session_list_that_cannot_be_read_holds_a_new_session_back(
-    tmp_path, monkeypatch, capsys, content
-):
-    repo = _enroll(tmp_path, monkeypatch)
-    _prompt(monkeypatch, capsys, repo, "first")
-    groksettings.open_sessions_path().write_text(content)
+    _prompt(monkeypatch, capsys, repo, "killed")
+    (repo / "tests" / "test_guard.py").write_text("def test_guard():\n    pass\n")
 
     code, _, err = _prompt(monkeypatch, capsys, repo, "next")
-
     assert code == hookadapter.BLOCK
-    assert "cannot read Grok Build's list of open sessions" in err
-    assert enrollment.load_binding("grok", "next") is None
+    assert "close-sessions --repo" in err
+
+    environment = {**os.environ}
+    status = subprocess.run(
+        [sys.executable, str(ROOT / "theustad.py"), "status", "--repo", str(repo)],
+        capture_output=True, text=True, env=environment, check=False,
+    )
+    assert "GROK_SESSIONS open killed" in status.stdout
+    asked = _close_sessions(environment, repo)
+    assert asked.returncode == 2
+    assert "OPEN grok killed" in asked.stdout and "tests/test_guard.py" in asked.stdout
+    assert "--yes" in asked.stderr
+    assert _prompt(monkeypatch, capsys, repo, "next")[0] == hookadapter.BLOCK
+
+    closed = _close_sessions(environment, repo, "--yes")
+    assert closed.returncode == 0 and "CLOSED grok killed" in closed.stdout
+    assert _prompt(monkeypatch, capsys, repo, "next")[0] == hookadapter.ALLOW
 
 
-def test_a_first_grok_session_is_not_held_back_by_an_unreadable_list(
+def test_close_sessions_closes_only_grok_sessions_of_that_repository(
     tmp_path, monkeypatch, capsys
 ):
     repo = _enroll(tmp_path, monkeypatch)
-    groksettings.open_sessions_path().write_text("{not json")
+    other = tmp_path / "other"
+    (other / "tests").mkdir(parents=True)
+    (other / "tests" / "test_x.py").write_text("def test_x():\n    assert True\n")
+    enrollment.save_policy(
+        enrollment.Policy(repo=str(other), verifier_argv=tuple(default_argv()), census=False)
+    )
+    _prompt(monkeypatch, capsys, repo, "here")
+    _prompt(monkeypatch, capsys, other, "there")
 
-    assert _prompt(monkeypatch, capsys, repo, "first")[0] == hookadapter.ALLOW
+    assert _close_sessions({**os.environ}, repo, "--yes").returncode == 0
 
-
-@POSIX_ONLY
-def test_a_listed_session_counts_only_while_its_own_process_runs():
-    _grok_lists("mine")
-    assert groksettings.open_sessions() == {"mine"}
-    _grok_lists("gone", pid=_dead_pid())
-    assert groksettings.open_sessions() == frozenset()
-    if Path("/proc/self/stat").exists():
-        # The same pid, started at another time: a reused pid.
-        entries = [{"session_id": "reused", "pid": os.getpid(), "pid_start": _start_time(os.getpid()) + 1}]
-        groksettings.open_sessions_path().write_text(json.dumps(entries))
-        assert groksettings.open_sessions() == frozenset()
+    assert [b.session_id for b in enrollment.live_sessions("grok", repo)] == []
+    assert [b.session_id for b in enrollment.live_sessions("grok", other)] == ["there"]
+    nothing = _close_sessions({**os.environ}, repo, "--yes")
+    assert nothing.returncode == 1 and "NO_OPEN_SESSIONS" in nothing.stdout
 
 
 def test_the_cli_routes_grok_hooks(tmp_path):

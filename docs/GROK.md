@@ -91,13 +91,26 @@ against a local stand-in for a chat completions API.
   a new id, as it does a fresh one, and keeps the earlier session open until
   it quits. A baseline taken then would take the repository as the earlier
   session left it, and code that session changed can already keep protected
-  tests from running. So while an earlier Grok session in the repository is
-  open, TheUstad takes no new baseline and blocks the new session's
-  prompts, saying why. Quit Grok and start it again. To tell, TheUstad reads
-  Grok's own list of open sessions, `~/.grok/active_sessions.json`: a
-  session counts as open while it is listed and the Grok holding it still
-  runs, so a Grok that was killed does not hold the next one back. If the
-  list cannot be read, TheUstad assumes the earlier session is open.
+  tests from running. So while an earlier Grok session in the repository has
+  not been closed, TheUstad takes no new baseline and holds the new
+  session's prompts back. Quit Grok and start it again.
+- **Grok closes its sessions when it is interrupted.** In prompt mode and in
+  the terminal UI, quitting, `SIGINT` (Ctrl-C), `SIGTERM` and `SIGHUP` all
+  make Grok send its closing Stop, which TheUstad records. `SIGKILL` sends
+  nothing, and a killed Grok cannot be told from one still running, so its
+  session stays open. When no Grok is running in the repository, look at
+  what the session left (`git status`), then close it from your own
+  terminal:
+
+  ```bash
+  python3 ~/theustad/theustad.py close-sessions --repo /path/to/project --yes
+  ```
+
+  Without `--yes` it lists the open sessions and the protected files each
+  has changed since its baseline.
+- **In prompt mode a held prompt is silent.** `grok -p` prints nothing and
+  exits 0 when a hook holds its prompt back. `status --repo PATH` names the
+  sessions holding it, on a `GROK_SESSIONS open` line.
 - **Grok also runs `~/.claude/settings.json` hooks**, so TheUstad's Claude
   Code hooks see Grok sessions too. They never take a baseline for one.
   Where nothing is enrolled they let Grok through. In an enrolled repository
@@ -113,7 +126,7 @@ against a local stand-in for a chat completions API.
   them in `~/.grok/disabled-hooks`; `status` sees neither. Use
   [the CI check](CI.md) as the backstop that does not depend on the session.
 - **One open Grok per repository.** A second Grok Build started in an
-  enrolled repository while another has a session open there is held back
-  the same way as a `/clear`, which it cannot be told apart from. Sessions
-  of `grok -p` are never on Grok's list, so they hold nothing back.
+  enrolled repository while another has a session open there, in either
+  mode, is held back the same way as a `/clear`, which it cannot be told
+  apart from.
 - **POSIX.** Hook mode is supported on Linux, macOS and WSL 2.
