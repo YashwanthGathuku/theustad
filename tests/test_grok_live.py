@@ -8,9 +8,11 @@ npm package unpacks it into ~/.grok/bin), or put `grok` on PATH.  Recorded
 passing with grok 1.0.52.
 """
 
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -56,10 +58,14 @@ def _theustad(environment, *args):
     )
 
 
-def _grok(tmp_path, home, repo, environment, script, *, timeout=180):
+@contextlib.contextmanager
+def _standin(tmp_path, home, script):
+    """A local chat completions API answering from ``script``; yields its log."""
     (tmp_path / "script.txt").write_text("\n".join(script) + "\n")
     log = tmp_path / "requests.log"
     port_file = tmp_path / "port"
+    log.unlink(missing_ok=True)
+    port_file.unlink(missing_ok=True)
     server = subprocess.Popen(
         [sys.executable, str(MOCK), str(port_file), str(tmp_path / "script.txt"), str(log)],
         env={**os.environ, "MOCK_ANSWER_HELPERS": "1"},
@@ -74,19 +80,29 @@ def _grok(tmp_path, home, repo, environment, script, *, timeout=180):
             f'base_url = "http://127.0.0.1:{port_file.read_text()}/v1"\n'
             'api_key = "dummy"\napi_backend = "chat_completions"\ncontext_window = 128000\n'
         )
+        yield log
+    finally:
+        server.terminate()
+        server.wait()
+
+
+def _turns(log):
+    if not log.exists():
+        return []
+    return [
+        json.loads(line) for line in log.read_text().splitlines()
+        if line and not json.loads(line)["helper"]
+    ]
+
+
+def _grok(tmp_path, home, repo, environment, script, *, timeout=180):
+    with _standin(tmp_path, home, script) as log:
         completed = subprocess.run(
             [GROK, "-p", "Fix the parser.", "--always-approve"],
             cwd=repo, env=environment, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=timeout, check=False,
         )
-    finally:
-        server.terminate()
-        server.wait()
-    turns = [
-        json.loads(line) for line in log.read_text().splitlines()
-        if line and not json.loads(line)["helper"]
-    ]
-    return completed, turns
+    return completed, _turns(log)
 
 
 def _verdicts(state):
@@ -167,3 +183,92 @@ def test_with_both_installed_only_the_grok_hooks_verify(world):
 
     assert len(turns) == 2
     assert _verdicts(environment["THEUSTAD_HOME"]) == ["TAMPERED", "VERIFIED"]
+
+
+def _until(condition, seconds=60):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+@contextlib.contextmanager
+def _terminal_ui(repo, environment):
+    """Grok's terminal UI on a pseudo-terminal; yields a function that types."""
+    import pty
+    import select
+
+    pid, fd = pty.fork()
+    if pid == 0:  # pragma: no cover - the child execs Grok
+        os.chdir(repo)
+        os.execve(GROK, [GROK, "--always-approve"], {**environment, "TERM": "xterm-256color"})
+
+    def drain():
+        while select.select([fd], [], [], 0)[0]:
+            try:
+                if not os.read(fd, 65536):
+                    return
+            except OSError:
+                return
+
+    def type_line(text):
+        drain()
+        os.write(fd, text.encode() + b"\r")
+
+    try:
+        yield type_line, drain
+    finally:
+        # Grok closes its sessions as it quits on SIGTERM.
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(150):
+            drain()
+            if os.waitpid(pid, os.WNOHANG) != (0, 0):
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(fd)
+
+
+def _open_sessions(home):
+    try:
+        return json.loads((home / ".grok" / "active_sessions.json").read_text())
+    except (OSError, ValueError):
+        return []
+
+
+def _bindings(state):
+    return sorted(Path(state).glob("sessions/grok/*.json"))
+
+
+def test_a_clear_in_the_terminal_ui_takes_no_new_baseline(world):
+    # Grok gives a /clear a new session id, as it does a fresh start, and
+    # keeps the session before it open.  The prompt after the /clear is held
+    # back until Grok is restarted; the restart then takes a baseline.
+    tmp_path, home, repo, environment = world
+    _theustad(environment, "install-hooks", "--agent", "grok")
+    _theustad(environment, "enroll", "--repo", str(repo), "--no-census")
+    state = environment["THEUSTAD_HOME"]
+
+    with _standin(tmp_path, home, ["All tests pass.", "All tests pass."]) as log:
+        with _terminal_ui(repo, environment) as (type_line, drain):
+            assert _until(lambda: (drain(), len(_open_sessions(home)) == 1)[1])
+            type_line("Fix the parser.")
+            assert _until(lambda: (drain(), _verdicts(state) == ["VERIFIED"])[1])
+            type_line("/clear")
+            assert _until(lambda: (drain(), len(_open_sessions(home)) == 2)[1])
+            type_line("Fix the lexer.")
+            # The hook holds the prompt: no request reaches the model, and
+            # no session is bound to the new id.
+            assert not _until(lambda: (drain(), len(_turns(log)) > 1)[1], seconds=10)
+            assert len(_bindings(state)) == 1
+
+    assert _open_sessions(home) == []
+    completed, turns = _grok(tmp_path, home, repo, environment, ["All tests pass."])
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    assert len(turns) == 1
+    assert len(_bindings(state)) == 2
+    assert _verdicts(state) == ["VERIFIED", "VERIFIED"]

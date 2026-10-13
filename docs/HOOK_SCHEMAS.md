@@ -240,6 +240,13 @@ same payload. TheUstad installs `UserPromptSubmit` and `Stop` handlers in
   `sessionId` and `source: "new"`. The earlier session stays open; when Grok
   quits, every session gets `SessionEnd` and a closing Stop
   (`reason: "shutdown"`).
+- Grok lists the terminal UI's open sessions in
+  `$GROK_HOME/active_sessions.json`, as `session_id`, `pid`, `pid_start`
+  (the process start time `/proc` gives, on Linux), `cwd` and `opened_at`.
+  A session stays listed from the moment it opens, through a `/clear` or
+  `/new` after it, until its tab is closed or Grok quits, and Grok empties
+  the list before the closing Stops. A Grok killed with `SIGKILL` leaves
+  its entries behind. Prompt-mode sessions are never listed.
 - Hooks run through `sh -c` with `GROK_HOOK_EVENT`, `GROK_SESSION_ID`,
   `GROK_WORKSPACE_ROOT` and `CLAUDE_PROJECT_DIR` set; `timeout` is in seconds
   and 3600 is honoured.

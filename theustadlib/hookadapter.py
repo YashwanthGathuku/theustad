@@ -890,35 +890,49 @@ def _unbound_continuation(
 
 
 def _grok_new_session(repo: Path) -> HookResponse | None:
-    """Refuse a Grok session that may be a /clear over a changed tree.
+    """Refuse a Grok session that may be a /clear or /new in an open one.
 
     Grok Build starts the session of a /clear or /new exactly as it starts a
-    fresh one -- source "new", a new id -- and the session before it keeps
-    running.  Freezing now would take the protected inputs as that session
-    left them, which SPEC 4.8a forbids for a clear.  So while a Grok session
-    in this repository is still open, and its protected inputs no longer
-    match its baseline, no new baseline is taken.  A fresh start after Grok
-    quit is not held back: Grok closes every session with a Stop of its own,
-    which marks it ended.
+    fresh one -- source "new", a new id -- and the session before it stays
+    open until Grok quits.  Freezing now would take the repository as that
+    session left it, which SPEC 4.8a forbids for a clear.  A changed
+    protected file is the plain case; but application code it changed can
+    already keep a protected test from running, and the census would record
+    the shrunken suite as the baseline.  So no new baseline is taken while an
+    earlier Grok session in this repository is open.
+
+    Grok closes every session with a Stop of its own when it quits, which
+    marks it ended.  One that was killed first is closed once Grok's own list
+    of open sessions no longer shows it with its process running.
     """
-    for binding in enrollment.live_sessions(GROK_VENDOR, repo):
-        state_dir = Path(binding.state_dir)
-        manifest = enrollment.load_manifest(state_dir, repo)
-        if manifest is None or not check(repo, manifest).clean:
-            # Blocking the prompt is how Grok shows this to the user, and it
-            # keeps the agent from working on a tree with no baseline.
-            return HookResponse(
-                BLOCK,
-                stderr=(
-                    "TheUstad: this Grok Build session may be a /clear or /new "
-                    "in a session that is still open, and that session's "
-                    "protected inputs have changed since its baseline. "
-                    "Re-freezing now would take them as they stand after "
-                    "editing. No new baseline was created; quit Grok Build and "
-                    "start it again to begin a session TheUstad can verify."
-                ),
-            )
-    return None
+    live = enrollment.live_sessions(GROK_VENDOR, repo)
+    if not live:
+        return None
+    listed = groksettings.open_sessions()
+    if listed is not None and not any(item.session_id in listed for item in live):
+        return None
+    if listed is None:
+        cause = (
+            "TheUstad cannot read Grok Build's list of open sessions "
+            f"({groksettings.open_sessions_path()}), so an earlier Grok Build "
+            "session in this repository may still be open"
+        )
+        remedy = "quit Grok Build, delete that file if it is damaged, and start it again"
+    else:
+        cause = "an earlier Grok Build session in this repository is still open"
+        remedy = "quit Grok Build and start it again"
+    # Blocking the prompt is how Grok shows this to the user, and it keeps
+    # the agent from working on a tree with no baseline.
+    return HookResponse(
+        BLOCK,
+        stderr=(
+            f"TheUstad: {cause}, and this session may be a /clear or /new in "
+            "it. A baseline taken now would take the repository as that "
+            "session left it, where changed code can already keep protected "
+            "tests from running. No new baseline was created; "
+            f"{remedy} to begin a session TheUstad can verify."
+        ),
+    )
 
 
 def _retry_exhausted(
