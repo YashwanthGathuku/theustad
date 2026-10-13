@@ -66,7 +66,10 @@ down and the settings hooks do the work, so one session is never verified
 twice. It stands down only for the settings hooks `install-hooks` writes,
 when they can start and run TheUstad from absolute paths outside the enrolled
 repository. A relative path resolves inside the repository Claude is editing,
-so the plugin does not trust one.
+so the plugin does not trust one. Nor does it stand down for a handler marked
+`async`, which Claude Code does not wait for, or one whose timeout is shorter
+than the repository's hook timeout, which Claude Code would cancel before the
+verifier finishes. `status` reports an `async` handler as `stale`.
 
 ## 2. Enroll a repository
 

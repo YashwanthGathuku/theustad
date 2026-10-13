@@ -143,6 +143,10 @@ def runnable(
     ``repository`` given, a handler running from inside it does not count
     either: the agent being verified can edit that file.
     """
+    # An async hook runs in the background and cannot block: Claude Code lets
+    # the stop through while it is still verifying.
+    if handler.get("async") not in (None, False):
+        return False
     try:
         argv = shlex.split(handler["command"])
     except (KeyError, TypeError, ValueError):
@@ -335,6 +339,7 @@ def covers(
     event: str | None,
     environ: Mapping[str, str] | None = None,
     repository: str | os.PathLike[str] | None = None,
+    hook_timeout: float | None = None,
 ) -> bool:
     """Whether user settings already run TheUstad for ``event``.
 
@@ -343,7 +348,9 @@ def covers(
     that cannot be read, or a handler that is not ``runnable`` for
     ``repository``, covers nothing: Claude Code cannot run hooks from the
     first, the second may not run TheUstad at all, and the plugin then has
-    to.
+    to. Nor does one whose timeout falls short of ``hook_timeout``, the
+    repository's enrolled budget: Claude Code would cancel it mid-verification
+    and let the stop through, and the handler can be edited after enrolment.
     """
     if event not in HOOK_EVENTS:
         return False
@@ -355,5 +362,6 @@ def covers(
     # replace; anything less leaves the session with no enforcement at all.
     return any(
         runnable(item, repository)
+        and (hook_timeout is None or effective_timeout(item) >= hook_timeout)
         for item in installed_handlers(settings).get(event, [])
     )

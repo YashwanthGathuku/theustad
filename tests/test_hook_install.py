@@ -446,6 +446,60 @@ def test_plugin_still_defers_to_a_handler_outside_the_repository(
     assert _plugin_hook("Stop", _stop_payload(repo), monkeypatch) == hookadapter.ALLOW
 
 
+@pytest.mark.parametrize("value", [True, "true"])
+def test_plugin_does_not_defer_to_an_async_handler(tmp_path, monkeypatch, capsys, value):
+    # An async hook runs in the background: Claude Code ends the turn without
+    # waiting for it, so it never blocks a stop, whatever it decides.
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    repo = _repo(tmp_path)
+    theustad.main(["enroll", "--repo", str(repo), "--no-census"])
+    theustad.main(["install-hooks"])
+    settings = claudesettings.read_settings(settings_file())
+    for handlers in claudesettings.installed_handlers(settings).values():
+        handlers[0]["async"] = value
+    claudesettings.write_settings(settings_file(), settings)
+    capsys.readouterr()
+
+    assert claudesettings.covers("Stop", repository=repo) is False
+    assert _plugin_hook("Stop", _stop_payload(repo), monkeypatch) == hookadapter.BLOCK
+    assert "no protected-input baseline" in capsys.readouterr().err
+
+    theustad.main(["status", "--repo", str(repo)])
+    assert "CLAUDE_HOOKS stale" in capsys.readouterr().out
+    # Installing again writes the handler that waits.
+    theustad.main(["install-hooks"])
+    capsys.readouterr()
+    theustad.main(["status", "--repo", str(repo)])
+    assert "CLAUDE_HOOKS installed" in capsys.readouterr().out
+
+
+def test_plugin_does_not_defer_to_a_handler_that_times_out_first(
+    tmp_path, monkeypatch, capsys
+):
+    # Enrollment checks the installed timeout, but the settings can change
+    # after it; Claude Code would cancel the handler part way through
+    # verifying and let the stop through.
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    repo = _repo(tmp_path)
+    theustad.main(["enroll", "--repo", str(repo), "--no-census", "--timeout", "900"])
+    policy = enrollment.load_policy(repo)
+    command = [sys.executable, *claudesettings.INTERPRETER_FLAGS, theustad.__file__]
+    _write_handler([*command, "hook", "claude", "Stop"], timeout=policy.hook_timeout - 1)
+    capsys.readouterr()
+
+    assert claudesettings.covers("Stop", repository=repo) is True
+    assert (
+        claudesettings.covers("Stop", repository=repo, hook_timeout=policy.hook_timeout)
+        is False
+    )
+    assert _plugin_hook("Stop", _stop_payload(repo), monkeypatch) == hookadapter.BLOCK
+    assert "no protected-input baseline" in capsys.readouterr().err
+
+    # With the time it needs, the plugin leaves the stop to it again.
+    _write_handler([*command, "hook", "claude", "Stop"], timeout=policy.hook_timeout)
+    assert _plugin_hook("Stop", _stop_payload(repo), monkeypatch) == hookadapter.ALLOW
+
+
 @pytest.mark.parametrize(
     "prefix",
     [

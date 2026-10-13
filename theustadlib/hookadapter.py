@@ -880,19 +880,26 @@ def _forbidden_argument(argv: Sequence[str]) -> str | None:
 def _plugin_defers(payload: dict[str, Any]) -> bool:
     """Whether the plugin's copy should leave this event to settings hooks.
 
-    Only to a handler outside the enrolled repository: one inside it runs
-    whatever the agent under verification left there. When the repository
-    cannot be told, the plugin acts rather than defers.
+    Only to a handler outside the enrolled repository, and with time for the
+    enrolled verifier: one inside it runs whatever the agent under
+    verification left there, and one that times out first decides nothing.
+    When the repository cannot be told, the plugin acts rather than defers.
     """
     cwd = payload.get("cwd")
     repository = None
+    hook_timeout = None
     if isinstance(cwd, str) and cwd:
         try:
             policy = enrollment.find_policy(cwd)
         except Exception:
             return False
-        repository = policy.repo if policy is not None else None
-    return claudesettings.covers(payload.get("hook_event_name"), repository=repository)
+        if policy is not None:
+            repository, hook_timeout = policy.repo, policy.hook_timeout
+    return claudesettings.covers(
+        payload.get("hook_event_name"),
+        repository=repository,
+        hook_timeout=hook_timeout,
+    )
 
 
 # Codex sets no limit on how often a Stop hook may send the agent back, so a
