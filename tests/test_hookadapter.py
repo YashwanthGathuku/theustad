@@ -133,7 +133,11 @@ def test_real_claim_green_verifier_is_visible_verified(tmp_path, monkeypatch):
     assert "VERIFIED" in response.stdout["systemMessage"]
     records = _audit_records(repo)
     assert records[-1]["data"]["verdict"] == "VERIFIED"
-    assert records[-1]["seq"] == 2
+    # The invariant is that the chain is contiguous and the verdict is its
+    # last record, not that it sits at a particular index: SessionStart adds
+    # a record whenever it has something to warn about, and this fixture's
+    # stub verifier writes no report, so the census correctly says so.
+    assert [record["seq"] for record in records] == list(range(len(records)))
 
 
 def test_deleted_test_is_tampered_and_restored(tmp_path, monkeypatch):
@@ -360,7 +364,13 @@ def test_reenrollment_cannot_change_policy_mid_session(tmp_path, monkeypatch):
     response = _stop(repo)
 
     assert response.exit_code == hookadapter.BLOCK
-    assert observed["argv"] == tuple(default_argv())
+    # The census adds a reporting flag and nothing else: the session policy
+    # still decides which tests run, whatever a later enrollment says.
+    baseline = tuple(default_argv())
+    assert observed["argv"][: len(baseline)] == baseline
+    extra = observed["argv"][len(baseline) :]
+    assert all(item.startswith("--junit-xml=") for item in extra), extra
+    assert all(not item.endswith(str(repo)) for item in extra)
 
 
 def test_stop_refuses_a_rewritten_session_audit(tmp_path, monkeypatch):
@@ -413,3 +423,31 @@ def test_event_argument_must_match_payload(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="does not match"):
         hookadapter.dispatch("claude", payload, expected_event="Stop")
+
+
+@pytest.mark.parametrize("matched", ["agent settings", "an empty directory", "a test file"])
+def test_a_session_whose_protection_holds_no_file_is_told(tmp_path, monkeypatch, matched):
+    # The agent settings TheUstad always protects hold no test, and neither
+    # does a bare directory: a session protected by nothing more can have
+    # its tests rewritten, so it is said at the start, not left for Stop.
+    repo = _seed_repo(tmp_path)
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.json").write_text("{}")
+    (repo / "fixtures").mkdir()
+    patterns = {
+        "agent settings": ("src/**",),
+        "an empty directory": ("fixtures/**",),
+        "a test file": ("tests/**",),
+    }[matched]
+    enrollment.save_policy(
+        enrollment.Policy(
+            repo=str(repo), verifier_argv=tuple(default_argv()), patterns=patterns,
+            census=False,
+        )
+    )
+
+    response = _start(repo)
+
+    message = (response.stdout or {}).get("systemMessage", "")
+    assert (hookadapter.NO_PROTECTED_INPUTS in message) is (matched != "a test file")

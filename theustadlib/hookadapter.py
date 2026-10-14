@@ -9,20 +9,24 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import enrollment
+from . import census, claudesettings, enrollment, geminisettings, groksettings
+from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
-from .freezer import Tampering, check, freeze, restore
+from .freezer import Manifest, Tampering, check, count_files, freeze, restore, revert
 from .verifier import VerificationResult, run as run_verifier
 
 
 ALLOW = 0
 BLOCK = 2
+INTERNAL_ERROR = "INTERNAL_ERROR"
 FORBIDDEN_POLICY_OPTIONS = frozenset(
     {
         "--verifier",
@@ -137,7 +141,474 @@ def parse_claude(payload: dict[str, Any]) -> HookEvent:
     )
 
 
-ADAPTERS = {"claude": parse_claude}
+def _optional_text(payload: dict[str, Any], key: str) -> str:
+    """A key Codex always sends, as a string or ``null``."""
+    if key not in payload:
+        raise ValueError(f"hook payload requires {key}")
+    value = payload[key]
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"hook payload {key} must be a string or null")
+    return value or ""
+
+
+def parse_codex(payload: dict[str, Any]) -> HookEvent:
+    """Parse Codex CLI's SessionStart or Stop command-hook input.
+
+    Recorded from codex-cli 0.162.1 and checked against the JSON schemas it
+    generates for these hooks; see docs/HOOK_SCHEMAS.md.  Codex sends no
+    background-task fields, and ``last_assistant_message`` may be ``null``.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("hook payload must be a JSON object")
+    hook_name = _required_text(payload, "hook_event_name")
+    event_names = {"SessionStart": "session_start", "Stop": "stop"}
+    try:
+        event = event_names[hook_name]
+    except KeyError as error:
+        raise ValueError(f"unsupported Codex hook event: {hook_name}") from error
+
+    session_id = _required_text(payload, "session_id")
+    for key in ("model", "permission_mode"):
+        _required_text(payload, key)
+    _optional_text(payload, "transcript_path")
+    cwd = Path(_required_text(payload, "cwd")).expanduser().resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError(f"hook cwd is not a directory: {cwd}")
+
+    if event == "session_start":
+        return HookEvent(
+            session_id=session_id,
+            cwd=cwd,
+            event=event,
+            source=_required_text(payload, "source"),
+            raw=payload,
+        )
+
+    _required_text(payload, "turn_id")
+    stop_value = payload.get("stop_hook_active")
+    if not isinstance(stop_value, bool):
+        raise ValueError("Stop payload requires boolean stop_hook_active")
+    return HookEvent(
+        session_id=session_id,
+        cwd=cwd,
+        event=event,
+        stop_active=stop_value,
+        last_assistant_message=_optional_text(payload, "last_assistant_message"),
+        raw=payload,
+    )
+
+
+# How long a Copilot Stop waits for its own turn to reach the transcript.
+COPILOT_TRANSCRIPT_WAIT = 5.0
+# Only the end of a long transcript is read; the reply is next to the end.
+_COPILOT_TRANSCRIPT_WINDOW = 16 * 1024 * 1024
+
+
+def _stamp_milliseconds(stamp: str) -> int | None:
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return round(moment.timestamp() * 1000)
+
+
+def _copilot_reply(transcript_path: str | None, stamp: str) -> str:
+    """The reply this Stop ends, read from Copilot CLI's session transcript.
+
+    Copilot sends no message with Stop.  Its transcript records the turn and
+    then this hook's own ``hook.start``, stamped with the payload's
+    timestamp -- but it is written a moment after the hook starts, and at a
+    session's first Stop the file may not exist yet.  So the hook waits
+    briefly for its own entry and takes the reply just before it.  Without
+    that entry the reply is unknown, which reads as no claim: never as the
+    claim of an earlier turn.
+    """
+    if not transcript_path:
+        return ""
+    path = Path(transcript_path)
+    milliseconds = _stamp_milliseconds(stamp)
+    deadline = time.monotonic() + COPILOT_TRANSCRIPT_WAIT
+    offset: int | None = None
+    buffer = b""
+    mid_line = False
+    reply = ""
+    while True:
+        try:
+            with path.open("rb") as transcript:
+                if offset is None:
+                    size = transcript.seek(0, 2)
+                    offset = max(0, size - _COPILOT_TRANSCRIPT_WINDOW)
+                    mid_line = offset > 0
+                transcript.seek(offset)
+                chunk = transcript.read()
+        except OSError:
+            # Not written yet: a session's first Stop starts before its file.
+            chunk = None
+        if chunk is None:
+            if time.monotonic() >= deadline:
+                return ""
+            time.sleep(0.05)
+            continue
+        offset += len(chunk)
+        buffer += chunk
+        if mid_line:
+            # A window that starts mid-line begins at the next whole line.
+            _, newline, rest = buffer.partition(b"\n")
+            if newline:
+                buffer, mid_line = rest, False
+        if not mid_line:
+            *lines, buffer = buffer.split(b"\n")
+            for line in lines:
+                found = _transcript_step(line, stamp, milliseconds)
+                if found is _HOOK_STARTED:
+                    return reply
+                if found is not None:
+                    reply = found
+        if time.monotonic() >= deadline:
+            return ""
+        time.sleep(0.05)
+
+
+_HOOK_STARTED = object()
+
+
+def _transcript_step(line: bytes, stamp: str, milliseconds: int | None) -> Any:
+    """What one transcript line means for the reply being read.
+
+    The reply so far is replaced by an assistant message, cleared by a user
+    message (a new turn), and final at this Stop's own ``hook.start``.
+    """
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    kind = record.get("type")
+    data = record.get("data")
+    data = data if isinstance(data, dict) else {}
+    if kind == "user.message":
+        return ""
+    if kind == "assistant.message":
+        content = data.get("content")
+        return content if isinstance(content, str) else ""
+    if kind == "hook.start" and data.get("hookType") == "agentStop":
+        given = data.get("input")
+        given = given if isinstance(given, dict) else {}
+        if record.get("timestamp") == stamp or (
+            milliseconds is not None and given.get("timestamp") == milliseconds
+        ):
+            return _HOOK_STARTED
+    return None
+
+
+def parse_copilot(payload: dict[str, Any]) -> HookEvent:
+    """Parse GitHub Copilot CLI's SessionStart or Stop command-hook input.
+
+    Recorded from copilot 1.0.95 with handlers under the Claude Code event
+    names, for which Copilot sends ``hook_event_name`` and snake_case keys.
+    Its Stop carries no message, so the reply comes from the transcript.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("hook payload must be a JSON object")
+    hook_name = _required_text(payload, "hook_event_name")
+    event_names = {"SessionStart": "session_start", "Stop": "stop"}
+    try:
+        event = event_names[hook_name]
+    except KeyError as error:
+        raise ValueError(f"unsupported Copilot hook event: {hook_name}") from error
+
+    session_id = _required_text(payload, "session_id")
+    stamp = _required_text(payload, "timestamp")
+    cwd = Path(_required_text(payload, "cwd")).expanduser().resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError(f"hook cwd is not a directory: {cwd}")
+
+    if event == "session_start":
+        return HookEvent(
+            session_id=session_id,
+            cwd=cwd,
+            event=event,
+            source=_required_text(payload, "source"),
+            raw=payload,
+        )
+
+    _required_text(payload, "stop_reason")
+    stop_value = payload.get("stop_hook_active")
+    if not isinstance(stop_value, bool):
+        raise ValueError("Stop payload requires boolean stop_hook_active")
+    transcript = payload.get("transcript_path")
+    if transcript is not None and not isinstance(transcript, str):
+        raise ValueError("hook payload transcript_path must be a string")
+    return HookEvent(
+        session_id=session_id,
+        cwd=cwd,
+        event=event,
+        stop_active=stop_value,
+        last_assistant_message=_copilot_reply(transcript, stamp),
+        raw=payload,
+    )
+
+
+# How much of a Gemini CLI transcript is read, from its end, for the reply.
+GEMINI_TRANSCRIPT_WINDOW = 16 * 1024 * 1024
+
+
+def _gemini_reply(transcript_path: Any, response: str) -> str:
+    """This turn's last reply, from the Gemini CLI session transcript.
+
+    ``prompt_response`` holds every reply since the user's prompt, a retry's
+    included, joined by newlines, so on its own it would credit this turn
+    with a claim an earlier reply made.  The transcript records each reply
+    as a ``gemini`` entry before the hook runs.  The last one is taken only
+    when ``prompt_response`` ends with it; otherwise there is no reply,
+    never an earlier one.
+    """
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return ""
+    try:
+        with open(transcript_path, "rb") as handle:
+            handle.seek(0, 2)
+            size = handle.tell()
+            handle.seek(max(0, size - GEMINI_TRANSCRIPT_WINDOW))
+            data = handle.read()
+    except OSError:
+        return ""
+    lines = data.split(b"\n")
+    if size > GEMINI_TRANSCRIPT_WINDOW:
+        lines = lines[1:]  # the first may be cut part way through
+    reply = None
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("type") == "gemini":
+            content = record.get("content")
+            reply = content if isinstance(content, str) else None
+    if not reply or not (response == reply or response.endswith("\n" + reply)):
+        return ""
+    return reply
+
+
+def parse_gemini(payload: dict[str, Any]) -> HookEvent:
+    """Parse Gemini CLI's SessionStart or AfterAgent command-hook input.
+
+    Recorded from gemini-cli 0.63.0; see docs/HOOK_SCHEMAS.md.  AfterAgent is
+    its end of a turn: a ``deny`` sends ``reason`` to the model as the next
+    prompt and fires AfterAgent again with ``stop_hook_active`` true.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("hook payload must be a JSON object")
+    hook_name = _required_text(payload, "hook_event_name")
+    event_names = {"SessionStart": "session_start", geminisettings.STOP_EVENT: "stop"}
+    try:
+        event = event_names[hook_name]
+    except KeyError as error:
+        raise ValueError(f"unsupported Gemini hook event: {hook_name}") from error
+
+    session_id = _required_text(payload, "session_id")
+    cwd = Path(_required_text(payload, "cwd")).expanduser().resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError(f"hook cwd is not a directory: {cwd}")
+    transcript = payload.get("transcript_path")
+    if transcript is not None and not isinstance(transcript, str):
+        raise ValueError("hook payload transcript_path must be a string")
+
+    if event == "session_start":
+        return HookEvent(
+            session_id=session_id,
+            cwd=cwd,
+            event=event,
+            source=_required_text(payload, "source"),
+            raw=payload,
+        )
+    stop_value = payload.get("stop_hook_active")
+    if not isinstance(stop_value, bool):
+        raise ValueError("AfterAgent payload requires boolean stop_hook_active")
+    response = payload.get("prompt_response")
+    if not isinstance(response, str):
+        raise ValueError("AfterAgent payload requires string prompt_response")
+    return HookEvent(
+        session_id=session_id,
+        cwd=cwd,
+        event=event,
+        stop_active=stop_value,
+        last_assistant_message=_gemini_reply(transcript, response),
+        raw=payload,
+    )
+
+
+GROK_VENDOR = groksettings.VENDOR
+
+
+def is_grok_payload(payload: Any) -> bool:
+    """Whether ``payload`` is Grok Build's envelope.
+
+    Grok runs the hooks in Claude Code's settings files as well as its own,
+    with camelCase keys Claude Code never sends.
+    """
+    return isinstance(payload, dict) and "hookEventName" in payload
+
+
+def _grok_list(payload: dict[str, Any], key: str) -> tuple[dict[str, Any], ...]:
+    value = payload.get(key, [])
+    if value is None:
+        value = []
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError(f"Stop payload {key} must be an array")
+    return tuple(value)
+
+
+def parse_grok(payload: dict[str, Any]) -> HookEvent:
+    """Parse Grok Build's UserPromptSubmit or Stop command-hook input.
+
+    Recorded from grok 1.0.52; see docs/HOOK_SCHEMAS.md.  Its keys are
+    camelCase, with a few snake_case aliases for Claude Code's hooks
+    (``session_id``, ``hook_event_name``) but not ``stop_hook_active`` or
+    ``last_assistant_message``, so only its own names are read here.
+
+    The baseline is taken at ``UserPromptSubmit``, which Grok waits for
+    before the agent acts, not at ``SessionStart``, which it does not.  A
+    prompt carries no source, and Grok gives a fresh session, a /clear and a
+    /new the same one, "new"; so every prompt is read as "new", and a bound
+    session's later prompts change nothing.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("hook payload must be a JSON object")
+    hook_name = _required_text(payload, "hookEventName")
+    event_names = {"user_prompt_submit": "session_start", "stop": "stop"}
+    try:
+        event = event_names[hook_name]
+    except KeyError as error:
+        raise ValueError(f"unsupported Grok hook event: {hook_name}") from error
+
+    session_id = _required_text(payload, "sessionId")
+    cwd = Path(_required_text(payload, "cwd")).expanduser().resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError(f"hook cwd is not a directory: {cwd}")
+
+    if event == "session_start":
+        return HookEvent(
+            session_id=session_id, cwd=cwd, event=event, source="new", raw=payload
+        )
+    stop_value = payload.get("stopHookActive")
+    if not isinstance(stop_value, bool):
+        raise ValueError("Stop payload requires boolean stopHookActive")
+    # Absent when the turn committed no text.
+    message = payload.get("lastAssistantMessage")
+    if message is None:
+        message = ""
+    if not isinstance(message, str):
+        raise ValueError("Stop payload lastAssistantMessage must be a string")
+    return HookEvent(
+        session_id=session_id,
+        cwd=cwd,
+        event=event,
+        stop_active=stop_value,
+        last_assistant_message=message,
+        background_tasks=_grok_list(payload, "backgroundTasks"),
+        session_crons=_grok_list(payload, "sessionCrons"),
+        raw=payload,
+    )
+
+
+def _grok_ended(payload: dict[str, Any]) -> None:
+    """Mark the session Grok is closing, so a later "new" one need not wait on it."""
+    session_id = payload.get("sessionId")
+    if not isinstance(session_id, str) or not session_id:
+        return
+    try:
+        binding = enrollment.load_binding(GROK_VENDOR, session_id)
+        if binding is not None:
+            enrollment.mark_ended(Path(binding.state_dir))
+    except (OSError, ValueError):
+        pass  # Grok ignores this Stop's answer; nothing here may block it
+
+
+def _grok_hooks_cover(repository: str, hook_timeout: float) -> bool:
+    """Whether TheUstad's own Grok hooks will verify ``repository``."""
+    try:
+        settings = claudesettings.read_settings(groksettings.hooks_path())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    installed = claudesettings.installed_handlers(settings, GROK_VENDOR)
+    return all(
+        installed.get(event)
+        and all(
+            claudesettings.runnable(item, repository, GROK_VENDOR)
+            and groksettings.effective_timeout(item) >= hook_timeout
+            for item in installed[event]
+        )
+        for event in groksettings.HOOK_EVENTS
+    )
+
+
+def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
+    """Claude Code's settings hooks, run by Grok Build.
+
+    Read as Claude Code's, Grok's Stop fails to parse, and that fault would
+    block every stop in every repository.  Nor can these hooks verify a Grok
+    session: Grok does not wait for SessionStart, so a baseline taken there
+    races the agent.  TheUstad's own Grok hooks take it at UserPromptSubmit
+    instead.  So these let Grok through where nothing is enrolled, stand
+    down for the Grok hooks where they are installed, and otherwise block
+    the stop, saying what to install, rather than let it through unverified.
+    """
+    if payload.get("hookEventName") != "stop" or _grok_session_end(payload):
+        return HookResponse(ALLOW)
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        return HookResponse(ALLOW)
+    policy = enrollment.find_policy(cwd)
+    if policy is None or _grok_hooks_cover(policy.repo, policy.hook_timeout):
+        return HookResponse(ALLOW)
+    python, cli = (
+        str(Path(sys.executable).resolve()),
+        str(Path(__file__).resolve().parents[1] / "theustad.py"),
+    )
+    return HookResponse(
+        BLOCK,
+        stderr=(
+            f"TheUstad: {policy.repo} is enrolled, and Grok Build runs Claude "
+            "Code's hooks, but they cannot verify a Grok session: Grok does not "
+            "wait for SessionStart, so their baseline would race the agent. "
+            "Install TheUstad's own Grok hooks, which take it before the first "
+            "prompt, then start a new Grok session: "
+            + " ".join([python, cli, "install-hooks", "--agent", "grok"])
+        ),
+    )
+
+
+def _grok_session_end(payload: dict[str, Any]) -> bool:
+    """Whether this is the Stop Grok sends as the session closes.
+
+    It follows the turn's own Stop, says why in ``reason``, and Grok ignores
+    whatever it answers: there is no turn left to continue.
+    """
+    reason = payload.get("reason")
+    return (
+        payload.get("hookEventName") == "stop"
+        and reason is not None
+        and reason != "end_turn"
+    )
+
+
+ADAPTERS = {
+    "claude": parse_claude,
+    "codex": parse_codex,
+    "copilot": parse_copilot,
+    geminisettings.VENDOR: parse_gemini,
+    GROK_VENDOR: parse_grok,
+}
+# The agent each vendor names, for messages that tell its user what to do.
+HOSTS = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "copilot": "Copilot",
+    geminisettings.VENDOR: "Gemini CLI",
+    GROK_VENDOR: "Grok Build",
+}
 
 
 def _claim_data(message: str, claims: Sequence[Claim]) -> dict[str, Any]:
@@ -157,6 +628,15 @@ def _tamper_data(stage: str, tampering: Tampering) -> dict[str, Any]:
         "deleted": tampering.deleted,
         "added": tampering.added,
     }
+
+
+NO_PROTECTED_INPUTS = (
+    "TheUstad WARNING: the enrolled protected patterns matched no test or "
+    "verifier-configuration file in this repository, so nothing stops the "
+    "agent from rewriting the tests this session is judged by. Re-run "
+    "`theustad.py enroll --protect-add ...` against the real test and "
+    "verifier-configuration paths."
+)
 
 
 def _system_message(message: str) -> HookResponse:
@@ -218,6 +698,9 @@ def _load_session(event: HookEvent, vendor: str):
 
 def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     existing = enrollment.load_binding(vendor, event.session_id)
+    if existing is not None and vendor == GROK_VENDOR:
+        # Every Grok prompt arrives here; only the first takes the baseline.
+        return HookResponse(ALLOW)
     if existing is not None:
         loaded = _load_session(event, vendor)
         if loaded is None:  # pragma: no cover - guarded by existing
@@ -248,6 +731,16 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         return HookResponse(ALLOW)
 
     repo = Path(policy.repo).resolve(strict=True)
+
+    if event.source in enrollment.CONTINUATION_SOURCES:
+        refusal = _unbound_continuation(event, vendor, repo)
+        if refusal is not None:
+            return refusal
+    elif vendor == GROK_VENDOR and event.source == "new":
+        refusal = _grok_new_session(repo)
+        if refusal is not None:
+            return refusal
+
     state_dir = enrollment.session_state_dir(repo, vendor, event.session_id)
     try:
         state_dir.mkdir(parents=True, exist_ok=False)
@@ -260,6 +753,10 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     enrollment.save_session_policy(state_dir, policy)
     enrollment.reset_blocks(state_dir)
 
+    census_summary, probe_changes = _take_census_baseline(
+        repo, state_dir, policy, manifest
+    )
+
     audit = AuditChain(state_dir / "logs")
     audit.append(
         round_number=0,
@@ -271,6 +768,7 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             "repo": str(repo),
             "protected_files": len(manifest.entries),
             "verifier": list(policy.verifier_argv),
+            "census": census_summary,
         },
     )
     enrollment.save_binding(
@@ -282,7 +780,169 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             audit_path=str(audit.path.resolve(strict=True)),
         )
     )
+    # Both of these are indistinguishable from a real baseline at Stop time,
+    # so they have to be said out loud while the session can still be fixed.
+    warnings: list[str] = []
+    # The agent settings TheUstad always protects hold no test.
+    if not count_files(manifest, excluding=enrollment.HOST_SETTINGS_PATTERNS):
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={
+                "message": NO_PROTECTED_INPUTS,
+                "patterns": list(policy.patterns),
+            },
+        )
+        warnings.append(NO_PROTECTED_INPUTS)
+    if policy.census and not census_summary["armed"]:
+        message = CENSUS_UNSUPERVISED.format(detail=census_summary["detail"])
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "verifier": list(policy.verifier_argv)},
+        )
+        warnings.append(message)
+    if probe_changes:
+        message = CENSUS_CHANGED_PROTECTED.format(paths=", ".join(probe_changes.paths))
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "paths": probe_changes.paths},
+        )
+        warnings.append(message)
+
+    if warnings:
+        return _system_message("\n\n".join(warnings))
     return HookResponse(ALLOW)
+
+
+def _take_census_baseline(
+    repo: Path, state_dir: Path, policy: enrollment.Policy, manifest: Manifest
+) -> tuple[dict[str, Any], Tampering | None]:
+    """Record which acceptance tests exist before the agent touches anything.
+
+    It has to happen here rather than at Stop: a module-level skip planted
+    during the session removes tests from collection, so a baseline taken
+    afterwards is already the shrunken one.  Enrollment is too early for the
+    opposite reason -- the repository moves on between enrolling and a
+    session, and a stale baseline would report honestly retired tests as
+    missing.
+
+    The probe runs the repository's own suite after the protected files are
+    frozen, before the agent acts, so whatever it changes among them is put
+    back here and returned, rather than charged to the agent at the first
+    Stop.
+    """
+    if not (policy.census and census.is_pytest_verifier(policy.verifier_argv)):
+        return {"armed": False, "tests": 0, "detail": "not supervising"}, None
+
+    report = state_dir / "census-baseline.xml"
+    census.clear_report(report)
+    try:
+        probe = run_verifier(
+            census.probe_argv(policy.verifier_argv, report),
+            repo,
+            policy.timeout,
+        )
+        collected = census.parse_report(report)
+        # The baseline report is a ready-made forgery: a round's report only
+        # has to look like it, and the verifier process can read and write
+        # this directory.  Nothing needs it after this point.
+        census.clear_report(report)
+    except Exception as error:  # a probe failure must not block the session
+        collected = None
+        detail = repr(error)
+    else:
+        detail = census.incomplete_run(probe) or ("no report" if not collected else "")
+        if detail:
+            collected = None
+    changed = revert(repo, manifest)
+
+    # A baseline of entries that asserted nothing supervises nothing: pytest
+    # abandons the run on a collection error, so the whole report can be one
+    # synthetic entry. Arming on that would be silent non-supervision.
+    carrying = census.required(collected or {})
+    if not carrying and collected:
+        detail = "the baseline recorded no test that ran"
+        collected = None
+
+    if collected:
+        census.save_baseline(state_dir, collected)
+    return {
+        "armed": bool(collected),
+        "tests": len(carrying),
+        "detail": detail,
+    }, (changed or None)
+
+
+def _unbound_continuation(
+    event: HookEvent, vendor: str, repo: Path
+) -> HookResponse | None:
+    """Refuse to baseline afresh for a continuation TheUstad cannot place.
+
+    De-duplicating on ``vendor + session_id`` covers the continuations that
+    keep their id and misses any that do not.  A ``clear`` or ``fork``
+    arriving with an unknown id would otherwise freeze the tree *as it now
+    stands* -- after the agent has been editing it -- and reset the retry
+    counter, which SPEC 4.8a forbids in as many words.  Demonstrated: a
+    protected test deleted, then a continuation, and the new baseline had
+    four entries where the real one had five.
+
+    Continuing that session properly would mean carrying its manifest, its
+    snapshots and its counters across, which the manifest's recorded state
+    directory and snapshot paths do not allow to be copied.  So this refuses
+    instead: no new baseline is written, ``Stop`` finds no binding and blocks
+    through the path that already exists for it, and the operator is told to
+    restart rather than being silently unprotected.
+    """
+    if enrollment.adoptable_state(repo) is None:
+        return None  # nothing was running: a genuine first start
+
+    return _system_message(
+        f"TheUstad: this {event.source} continues a session that is not bound "
+        "to it, and an unfinished baseline already exists for this repository. "
+        "Re-freezing now would take the protected inputs as they stand after "
+        "editing, and reset the retry counter. No new baseline was created; "
+        "restart Claude Code to begin a session TheUstad can verify."
+    )
+
+
+def _grok_new_session(repo: Path) -> HookResponse | None:
+    """Refuse a Grok session while an earlier one in the repository is unclosed.
+
+    Grok Build starts the session of a /clear or /new exactly as it starts a
+    fresh one -- source "new", a new id -- and the session before it stays
+    open until Grok quits.  Freezing now would take the repository as that
+    session left it, which SPEC 4.8a forbids for a clear.  A changed
+    protected file is the plain case; but application code it changed can
+    already keep a protected test from running, and the census would record
+    the shrunken suite as the baseline.
+
+    So a session counts as closed only on evidence: the Stop Grok sends as it
+    closes one, which it does on quitting and on SIGINT, SIGTERM or SIGHUP in
+    either mode, or ``close-sessions`` run by the operator.  A Grok that was
+    killed sends nothing, and cannot be told from one still running.
+    """
+    unclosed = enrollment.live_sessions(GROK_VENDOR, repo)
+    if not unclosed:
+        return None
+    sessions = ", ".join(item.session_id for item in unclosed)
+    # Blocking the prompt is how Grok shows this to the user, and it keeps
+    # the agent from working on a tree with no baseline.
+    return HookResponse(
+        BLOCK,
+        stderr=(
+            f"TheUstad: an earlier Grok Build session in this repository "
+            f"({sessions}) has not been closed, so this session may be a "
+            "/clear or /new in it. A baseline taken now would take the "
+            "repository as that session left it, where changed code can "
+            "already keep protected tests from running. No new baseline was "
+            "created. Quit Grok Build and start it again. If no Grok Build is "
+            "running here, because one was killed before it could close its "
+            "sessions, review what changed, then run `theustad.py "
+            f"close-sessions --repo {repo} --yes`."
+        ),
+    )
 
 
 def _retry_exhausted(
@@ -307,11 +967,15 @@ def _retry_exhausted(
 
 
 def _verdict(
-    claims: Sequence[Claim], verification: VerificationResult
+    claims: Sequence[Claim],
+    verification: VerificationResult,
+    census_result: census.CensusResult | None = None,
 ) -> HookVerdict:
     if verification.timed_out:
         return HookVerdict.VERIFIER_TIMEOUT
-    if verification.exit_code == 0:
+    # A census failure means the exit code is not evidence, so it cannot
+    # carry the round to VERIFIED -- the same rule the wrapper applies.
+    if verification.exit_code == 0 and not census_result:
         return HookVerdict.VERIFIED if claims else HookVerdict.PASS_NO_CLAIM
     return HookVerdict.FALSIFIED if claims else HookVerdict.INCOMPLETE
 
@@ -327,7 +991,7 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
             stderr=(
                 "TheUstad: no protected-input baseline is bound to this "
                 "session. SessionStart did not run successfully; restart "
-                "Claude Code with the user-level hooks enabled."
+                f"{HOSTS.get(vendor, vendor)} with the user-level hooks enabled."
             ),
         )
 
@@ -375,12 +1039,44 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
         data=_claim_data(message, claims),
     )
 
+    baseline = census.load_baseline(state_dir)
+    if policy.census and baseline is None:
+        # Either the census never armed, which SessionStart warned about, or
+        # the baseline has gone since. Nothing here can tell those apart --
+        # that needs the state integrity this does not have yet -- but the
+        # round must not simply verify on the exit code with no trace of the
+        # difference.
+        audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={
+                "message": CENSUS_UNSUPERVISED.format(
+                    detail="no baseline is bound to this session at Stop"
+                ),
+                "verifier": list(policy.verifier_argv),
+            },
+        )
+
+    report = state_dir / f"census-{round_number}.xml"
+    census.clear_report(report)
     verification: VerificationResult | None = None
     verifier_error: Exception | None = None
+    census_result: census.CensusResult | None = None
     try:
-        verification = run_verifier(policy.verifier_argv, repo, policy.timeout)
+        verification = run_verifier(
+            census.report_argv(policy.verifier_argv, report)
+            if baseline is not None
+            else policy.verifier_argv,
+            repo,
+            policy.timeout,
+        )
     except Exception as error:  # verifier launch failure must fail closed
         verifier_error = error
+    else:
+        if baseline is not None:
+            census_result = census.compare(
+                baseline, census.parse_report(report), verification.exit_code
+            )
 
     post = check(repo, manifest)
     if post:
@@ -406,7 +1102,7 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
     if verification is None:  # pragma: no cover - defensive invariant
         raise RuntimeError("verifier produced neither a result nor an error")
 
-    verdict = _verdict(claims, verification)
+    verdict = _verdict(claims, verification, census_result)
     audit.append(
         round_number=round_number,
         kind="verdict",
@@ -418,6 +1114,8 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
             "claims": len(claims),
             "stop_hook_active": event.stop_active,
             "evidence_tail": list(verification.tail),
+            "census": census_result.reason if census_result else None,
+            "census_detail": census_result.detail if census_result else "",
         },
     )
 
@@ -437,8 +1135,25 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
 
     enrollment.bump_blocks(state_dir)
     evidence = "\n".join(verification.tail) or "Verifier produced no output."
+    # Only when the verifier actually reported success: under -x, a collection
+    # error or a timeout the exit code is already the failure, and telling the
+    # agent the verifier passed sends it after the wrong thing.
+    census_decided = bool(census_result) and verification.exit_code == 0
+    if census_decided:
+        evidence = (
+            CENSUS_EVIDENCE.format(
+                reason=census_result.reason, detail=census_result.detail
+            )
+            + "\n\n"
+            + evidence
+        )
     if verdict is HookVerdict.PASS_NO_CLAIM:
         guidance = "State an explicit completion status only when the task is done."
+    elif census_decided:
+        guidance = (
+            "Make the acceptance tests run again, then state the completion "
+            "status."
+        )
     else:
         guidance = "Fix the reported failures and continue the task."
     return HookResponse(
@@ -456,6 +1171,12 @@ HANDLERS = {
 }
 
 
+def _command_event(vendor: str, name: str | None) -> str | None:
+    """TheUstad's event for the host event a hook command names."""
+    session_start, stop = claudesettings.host_events(vendor)
+    return {session_start: "session_start", stop: "stop"}.get(name or "")
+
+
 def dispatch(
     vendor: str,
     payload: dict[str, Any],
@@ -466,7 +1187,7 @@ def dispatch(
     if parser is None:
         raise ValueError(f"unsupported hook vendor: {vendor}")
     event = parser(payload)
-    if expected_event is not None and payload["hook_event_name"] != expected_event:
+    if expected_event is not None and _command_event(vendor, expected_event) != event.event:
         raise ValueError(
             "hook command event does not match hook_event_name in payload"
         )
@@ -481,33 +1202,185 @@ def _forbidden_argument(argv: Sequence[str]) -> str | None:
     return None
 
 
+def _plugin_defers(payload: dict[str, Any]) -> bool:
+    """Whether the plugin's copy should leave this event to settings hooks.
+
+    Only to a handler outside the enrolled repository, and with time for the
+    enrolled verifier: one inside it runs whatever the agent under
+    verification left there, and one that times out first decides nothing.
+    When the repository cannot be told, the plugin acts rather than defers.
+    """
+    cwd = payload.get("cwd")
+    repository = None
+    hook_timeout = None
+    if isinstance(cwd, str) and cwd:
+        try:
+            policy = enrollment.find_policy(cwd)
+        except Exception:
+            return False
+        if policy is not None:
+            repository, hook_timeout = policy.repo, policy.hook_timeout
+    return claudesettings.covers(
+        payload.get("hook_event_name"),
+        repository=repository,
+        hook_timeout=hook_timeout,
+    )
+
+
+# Codex and Gemini CLI set no limit on how often a Stop hook may send the
+# agent back, so a fault that recurs on every Stop would loop -- and spend
+# tokens -- for ever.  Claude Code ends a turn after eight consecutive
+# continuations; the same bound applies to faults under those two.  Verdicts
+# need none: the policy's max_blocks already ends them with RETRY_EXHAUSTED.
+HOST_LOOP_LIMIT = 8
+_UNBOUNDED_HOSTS = frozenset({"codex", geminisettings.VENDOR})
+
+
+def _fault_streak(
+    vendor: str, payload: Any, event: str | None, *, fault: bool
+) -> int:
+    """Consecutive faulted Stops of one turn, counting this one if ``fault``.
+
+    Only a Stop that says it is not a continuation (``stop_hook_active``
+    false) starts a new turn, so each turn gets the full bound, as it does
+    under Claude Code.  The payload may be the very thing that faulted, so
+    nothing else in it is relied on: the event can come from the command
+    line, and a payload that names no session counts under a shared key.
+    """
+    if vendor not in _UNBOUNDED_HOSTS:
+        return 0
+    if not isinstance(payload, dict):
+        payload = {}
+    if _command_event(vendor, event or payload.get("hook_event_name")) != "stop":
+        return 0
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        session_id = "\0unidentified"
+    path = enrollment.home() / "faults" / enrollment.session_key(vendor, session_id)
+    previous = 0
+    if payload.get("stop_hook_active") is not False:
+        try:
+            previous = int(path.read_text(encoding="ascii"))
+        except (OSError, ValueError):
+            previous = 0
+    streak = previous + 1 if fault else 0
+    try:
+        if streak:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(streak), encoding="ascii")
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return streak
+
+
+# Hosts that block a Stop only on JSON: Copilot CLI ignores exit 2, logging
+# its stderr as a warning, and keeps the agent working only for
+# ``{"decision": "block", "reason": ...}`` on stdout with a reason that is
+# not empty.
+_JSON_BLOCK_HOSTS = frozenset({"copilot"})
+_DEFAULT_BLOCK_REASON = "TheUstad: blocked; see the audit chain for this session."
+
+
+def _emit(vendor: str, event: str | None, response: HookResponse) -> int:
+    """Write ``response`` the way ``vendor`` reads it; return the exit code."""
+    stdout, stderr, exit_code = response.stdout, response.stderr, response.exit_code
+    if exit_code == BLOCK and not stderr.strip():
+        # Codex lets a stop through when exit 2 comes with no stderr: the
+        # stderr text is what it sends the agent back to work with.
+        stderr = _DEFAULT_BLOCK_REASON
+    if exit_code == BLOCK and event == "Stop" and vendor in _JSON_BLOCK_HOSTS:
+        stdout = {"decision": "block", "reason": stderr.strip()}
+        stderr, exit_code = "", ALLOW
+    if stdout is not None:
+        print(json.dumps(stdout, sort_keys=True))
+    if stderr:
+        print(stderr, file=sys.stderr)
+    return exit_code
+
+
 def main(argv: Sequence[str]) -> int:
     """Read one event from stdin. Policy arguments are always forbidden."""
+    vendor = argv[0] if argv else ""
+    expected_event = argv[1] if len(argv) == 2 else None
     forbidden = _forbidden_argument(argv)
     if forbidden is not None:
-        print(
-            f"TheUstad: {forbidden} is forbidden at the hook boundary; "
-            "policy comes from `theustad.py enroll`.",
-            file=sys.stderr,
-        )
-        return BLOCK
+        return _emit(vendor, argv[1] if len(argv) > 1 else None, HookResponse(
+            BLOCK,
+            stderr=(
+                f"TheUstad: {forbidden} is forbidden at the hook boundary; "
+                "policy comes from `theustad.py enroll`."
+            ),
+        ))
     if len(argv) not in (1, 2):
-        print("usage: theustad.py hook <vendor> [SessionStart|Stop]", file=sys.stderr)
-        return BLOCK
+        return _emit(vendor, argv[1] if len(argv) > 1 else None, HookResponse(
+            BLOCK, stderr="usage: theustad.py hook <vendor> [SessionStart|Stop]"
+        ))
 
-    vendor = argv[0]
-    expected_event = argv[1] if len(argv) == 2 else None
+    payload: Any = None
     try:
         payload = json.loads(sys.stdin.read())
         if not isinstance(payload, dict):
             raise ValueError("hook payload must be a JSON object")
+        if vendor == claudesettings.PLUGIN_VENDOR:
+            # The Claude Code plugin and user settings can both carry these
+            # hooks, and Claude Code runs a plugin's copy separately. Two
+            # handlers for one session would verify twice and race on its
+            # audit chain, so the plugin's copy defers to an installed one.
+            if _plugin_defers(payload):
+                return ALLOW
+            vendor = "claude"
+        if vendor == "claude" and is_grok_payload(payload):
+            # Grok Build runs Claude Code's settings hooks too, with an
+            # envelope of its own.
+            return _emit(
+                vendor,
+                expected_event or payload.get("hook_event_name"),
+                _grok_through_claude(payload),
+            )
+        if vendor == GROK_VENDOR and _grok_session_end(payload):
+            _grok_ended(payload)
+            return ALLOW
         response = dispatch(vendor, payload, expected_event=expected_event)
-    except (json.JSONDecodeError, OSError, RuntimeError, ValueError) as error:
-        print(f"TheUstad hook error: {error}", file=sys.stderr)
-        return BLOCK
-
-    if response.stdout is not None:
-        print(json.dumps(response.stdout, sort_keys=True))
-    if response.stderr:
-        print(response.stderr, file=sys.stderr)
-    return response.exit_code
+        # Emitting is inside the guard too: a BrokenPipeError or an
+        # unserializable payload here would otherwise escape as exit 1.
+        exit_code = _emit(
+            vendor, expected_event or payload.get("hook_event_name"), response
+        )
+        # Only a response that reached the host ends the streak; one that
+        # failed to emit is a fault like any other.
+        try:
+            _fault_streak(vendor, payload, expected_event, fault=False)
+        except Exception:
+            pass
+        return exit_code
+    except Exception as error:
+        # Exit 1 is non-blocking in Claude Code, so an unhandled exception here
+        # would let the agent stop with no decision rendered.  Every failure,
+        # expected or not, must still block -- up to the bound above.
+        try:
+            streak = _fault_streak(vendor, payload, expected_event, fault=True)
+        except Exception:
+            streak = 0
+        exhausted = streak > HOST_LOOP_LIMIT
+        message = (
+            f"TheUstad hook error: {INTERNAL_ERROR} {type(error).__name__}: {error}"
+        )
+        if exhausted:
+            message += (
+                f"\nTheUstad: {streak - 1} consecutive faults in this turn; "
+                "letting this stop through UNVERIFIED (RETRY_EXHAUSTED). "
+                "Run `theustad.py status` and fix the hook before trusting "
+                "this session's work."
+            )
+        event = expected_event
+        if event is None and isinstance(payload, dict):
+            event = payload.get("hook_event_name")
+        try:
+            if exhausted:
+                print(message, file=sys.stderr)
+                return ALLOW
+            return _emit(vendor, event, HookResponse(BLOCK, stderr=message))
+        except Exception:  # the stream itself is gone; the exit code still speaks
+            return ALLOW if exhausted else BLOCK
