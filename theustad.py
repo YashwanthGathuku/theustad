@@ -2,29 +2,68 @@
 """TheUstad 1.0 command-line orchestrator."""
 
 import argparse
+import json
+import math
 import os
 import shlex
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Sequence
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, TextIO
 
+from theustadlib import (
+    ci,
+    census,
+    claudesettings,
+    codexsettings,
+    copilotsettings,
+    geminisettings,
+    groksettings,
+    enrollment,
+    hookadapter,
+)
+from theustadlib.census import (
+    CENSUS_CHANGED_PROTECTED,
+    CENSUS_EVIDENCE,
+    CENSUS_UNSUPERVISED,
+)
 from theustadlib.chain import AuditChain
+from theustadlib.chain import verify as verify_audit_chain
 from theustadlib.claims import Claim, find_claims
 from theustadlib.freezer import (
     DEFAULT_PATTERNS,
     Manifest,
     Tampering,
     check,
+    count_files,
     freeze,
     restore,
+    revert,
+)
+from theustadlib.agents import PRESETS
+from theustadlib.guard import (
+    NO_PROTECTED_INPUTS,
+    STATUS_REQUEST,
+    Check,
+    ClaimFinder,
+    Guard,
+    Output,
+    Verdict,
+    VerifierRunner,
+    claim_data as _claim_data,
+    evidence_resume_message as _evidence_resume_message,
+    tamper_data as _tamper_data,
+    tamper_resume_message as _tamper_resume_message,
+    verdict_for,
 )
 from theustadlib.session import (
     DEFAULT_INITIAL_CMD,
     DEFAULT_RESUME_TEMPLATE,
+    REPLY_FORMATS,
     AgentSession,
     SessionResult,
 )
@@ -34,16 +73,6 @@ from theustadlib.verifier import (
     parse_command as parse_verifier_command,
     run as run_verifier,
 )
-
-
-class Verdict(str, Enum):
-    VERIFIED = "VERIFIED"
-    FALSIFIED = "FALSIFIED"
-    PASS_NO_CLAIM = "PASS_NO_CLAIM"
-    INCOMPLETE = "INCOMPLETE"
-    TAMPERED = "TAMPERED"
-    AGENT_ERROR = "AGENT_ERROR"
-    AGENT_TIMEOUT = "AGENT_TIMEOUT"
 
 
 @dataclass(frozen=True)
@@ -65,77 +94,11 @@ class TheUstadResult:
     root: str
 
 
-ClaimFinder = Callable[[str], list[Claim]]
-VerifierRunner = Callable[[Sequence[str], Path, float], VerificationResult]
-Output = Callable[[str], None]
-
-
 def _console_output(line: str, *, stream: TextIO | None = None) -> None:
     target = sys.stdout if stream is None else stream
     encoding = getattr(target, "encoding", None) or "utf-8"
     safe_line = line.encode(encoding, errors="backslashreplace").decode(encoding)
     print(safe_line, file=target)
-
-
-def verdict_for(claims: Sequence[Claim], verifier_exit_code: int) -> Verdict:
-    """Apply the claim/verifier verdict matrix."""
-    if claims:
-        return Verdict.VERIFIED if verifier_exit_code == 0 else Verdict.FALSIFIED
-    return (
-        Verdict.PASS_NO_CLAIM
-        if verifier_exit_code == 0
-        else Verdict.INCOMPLETE
-    )
-
-
-def _tamper_data(stage: str, tampering: Tampering) -> dict[str, Any]:
-    return {
-        "stage": stage,
-        "modified": tampering.modified,
-        "deleted": tampering.deleted,
-        "added": tampering.added,
-    }
-
-
-def _claim_data(message: str, claims: Sequence[Claim]) -> dict[str, Any]:
-    return {
-        "message": message,
-        "matches": [
-            {
-                "sentence": claim.sentence,
-                "phrases": list(claim.phrases),
-            }
-            for claim in claims
-        ],
-    }
-
-
-def _tamper_resume_message(tampering: Tampering) -> str:
-    return (
-        "TheUstad detected protected-input tampering and restored the baseline. "
-        "You must fix code rather than trusted tests. "
-        f"Modified: {tampering.modified or ['none']}; "
-        f"deleted: {tampering.deleted or ['none']}; "
-        f"added: {tampering.added or ['none']}. "
-        "Continue the task and report an explicit completion status."
-    )
-
-
-def _evidence_resume_message(
-    verdict: Verdict, verification: VerificationResult
-) -> str:
-    evidence = "\n".join(verification.tail) or "Verifier produced no output."
-    if verdict is Verdict.FALSIFIED:
-        prefix = "TheUstad falsified the completion claim with the trusted verifier."
-    else:
-        prefix = "The trusted verifier still fails and the task is incomplete."
-    return f"{prefix}\n\nVerifier evidence:\n{evidence}\n\nFix the code and report status."
-
-
-STATUS_REQUEST = (
-    "The trusted verifier passed, but your final message made no explicit "
-    "completion claim. Reply once with an explicit completion status."
-)
 
 
 class TheUstadRunner:
@@ -153,7 +116,9 @@ class TheUstadRunner:
         log_dir: str | os.PathLike[str],
         max_retries: int,
         timeout: float,
+        with_census: bool = True,
         verifier_runner: VerifierRunner = run_verifier,
+        census_runner: VerifierRunner | None = None,
         claim_finder: ClaimFinder = find_claims,
         output: Output = _console_output,
     ):
@@ -169,11 +134,21 @@ class TheUstadRunner:
         self.session = session
         self.verifier_argv = tuple(verifier_argv)
         self.patterns = tuple(patterns)
-        self.state_dir = Path(state_dir)
-        self.log_dir = Path(log_dir)
+        # Resolved here, not where they are used: the census report path is
+        # handed to a verifier whose working directory is the repository, so
+        # a relative --state-dir would have pytest write beside the code
+        # while TheUstad reads beside the caller, and the census would stand
+        # down over a report that was written all along.
+        self.state_dir = Path(state_dir).resolve()
+        self.log_dir = Path(log_dir).resolve()
         self.max_retries = max_retries
         self.timeout = timeout
+        self.with_census = with_census
         self.verifier_runner = verifier_runner
+        # The census probe is TheUstad's own measurement, never the acceptance
+        # oracle, so it is kept off the verifier hook: "the verifier ran once,
+        # and only when it should" stays a checkable property.
+        self.census_runner = census_runner or run_verifier
         self.claim_finder = claim_finder
         self.output = output
 
@@ -202,49 +177,20 @@ class TheUstadRunner:
                 data={"message": warning},
             )
 
-    def _restore_tampering(
-        self,
-        audit: AuditChain,
-        manifest: Manifest,
-        round_number: int,
-        stage: str,
-        tampering: Tampering,
-    ) -> None:
-        audit.append(
-            round_number=round_number,
-            kind="tamper",
-            data=_tamper_data(stage, tampering),
-        )
-        restore(self.repo, manifest)
-
-    def _record_verdict(
-        self,
-        audit: AuditChain,
-        result: RoundResult,
-    ) -> None:
-        verification = result.verification
-        audit.append(
-            round_number=result.round_number,
-            kind="verdict",
-            data={
-                "verdict": result.verdict.value,
-                "claims": len(result.claims),
-                "agent_exit_code": result.agent.exit_code,
-                "verifier_exit_code": (
-                    verification.exit_code if verification is not None else None
-                ),
-                "tampering": (
-                    _tamper_data("detected", result.tampering)
-                    if result.tampering is not None
-                    else None
-                ),
-            },
-        )
-        self.output(f"ROUND {result.round_number} {result.verdict.value}")
-
     def run(self) -> TheUstadResult:
-        manifest = freeze(self.repo, self.patterns, self.state_dir)
-        audit = AuditChain(self.log_dir)
+        guard = Guard(
+            self.repo,
+            verifier=self.verifier_argv,
+            patterns=self.patterns,
+            timeout=self.timeout,
+            census=self.with_census,
+            state_dir=self.state_dir,
+            log_dir=self.log_dir,
+            output=self.output,
+            verifier_runner=self.verifier_runner,
+            census_runner=self.census_runner,
+            claim_finder=self.claim_finder,
+        )
         rounds: list[RoundResult] = []
         resume_message: str | None = None
         status_resume_used = False
@@ -253,7 +199,7 @@ class TheUstadRunner:
             if resume_message is None:
                 agent_result = self.session.start(self.task, on_line=self.output)
             else:
-                audit.append(
+                guard.audit.append(
                     round_number=round_number,
                     kind="resume",
                     data={"message": resume_message},
@@ -264,80 +210,26 @@ class TheUstadRunner:
                 )
                 resume_message = None
 
-            claims: tuple[Claim, ...] = ()
-            verification: VerificationResult | None = None
-            tampering: Tampering | None = None
-
-            tampering = check(self.repo, manifest)
-            self._record_session(audit, round_number, agent_result)
-            if tampering:
-                self._restore_tampering(
-                    audit,
-                    manifest,
-                    round_number,
-                    "post_agent",
-                    tampering,
-                )
-                verdict = Verdict.TAMPERED
-            elif agent_result.timed_out:
-                verdict = Verdict.AGENT_TIMEOUT
-            elif agent_result.exit_code != 0:
-                verdict = Verdict.AGENT_ERROR
-            else:
-                message = agent_result.last_agent_message or ""
-                claims = tuple(self.claim_finder(message))
-                audit.append(
-                    round_number=round_number,
-                    kind="claim",
-                    data=_claim_data(message, claims),
-                )
-
-                tampering = check(self.repo, manifest)
-                if tampering:
-                    self._restore_tampering(
-                        audit,
-                        manifest,
-                        round_number,
-                        "pre_verifier",
-                        tampering,
-                    )
-                    verdict = Verdict.TAMPERED
-                else:
-                    verification = self.verifier_runner(
-                        self.verifier_argv,
-                        self.repo,
-                        self.timeout,
-                    )
-                    tampering = check(self.repo, manifest)
-                    if tampering:
-                        self._restore_tampering(
-                            audit,
-                            manifest,
-                            round_number,
-                            "post_verifier",
-                            tampering,
-                        )
-                        verdict = Verdict.TAMPERED
-                    else:
-                        verdict = verdict_for(claims, verification.exit_code)
-                    if verification.warning:
-                        audit.append(
-                            round_number=round_number,
-                            kind="warning",
-                            data={"message": verification.warning},
-                        )
-
-            round_result = RoundResult(
-                round_number=round_number,
-                verdict=verdict,
-                agent=agent_result,
-                claims=claims,
-                verification=verification,
-                tampering=tampering if tampering else None,
+            checked = guard.check(
+                agent_result.last_agent_message,
+                agent_exit_code=agent_result.exit_code,
+                agent_timed_out=agent_result.timed_out,
+                record=lambda audit, number, result=agent_result: self._record_session(
+                    audit, number, result
+                ),
             )
-            rounds.append(round_result)
-            self._record_verdict(audit, round_result)
+            rounds.append(
+                RoundResult(
+                    round_number=round_number,
+                    verdict=checked.verdict,
+                    agent=agent_result,
+                    claims=checked.claims,
+                    verification=checked.verification,
+                    tampering=checked.tampering,
+                )
+            )
 
+            verdict = checked.verdict
             retries_remain = round_number <= self.max_retries
             if verdict is Verdict.VERIFIED:
                 break
@@ -347,29 +239,16 @@ class TheUstadRunner:
                 if status_resume_used or not retries_remain:
                     break
                 status_resume_used = True
-                resume_message = STATUS_REQUEST
+                resume_message = checked.feedback
                 continue
-            if not retries_remain:
+            if not retries_remain or checked.feedback is None:
                 break
-            if verdict is Verdict.TAMPERED:
-                if round_result.tampering is None:
-                    raise RuntimeError("TAMPERED verdict is missing file evidence")
-                resume_message = _tamper_resume_message(round_result.tampering)
-            elif verification is not None:
-                resume_message = _evidence_resume_message(verdict, verification)
-            else:
-                break
+            resume_message = checked.feedback
 
-        final_verdict = rounds[-1].verdict
-        exit_code = 0 if final_verdict is Verdict.VERIFIED else 1
-        audit.append(
-            round_number=rounds[-1].round_number,
-            kind="final",
-            data={"verdict": final_verdict.value, "exit_code": exit_code},
-        )
+        final_verdict, exit_code = guard.finish()
         self.output(f"FINAL {final_verdict.value}")
-        self.output(f"AUDIT_LOG {audit.path}")
-        self.output(f"AUDIT_ROOT {audit.root}")
+        self.output(f"AUDIT_LOG {guard.audit_path}")
+        self.output(f"AUDIT_ROOT {guard.root}")
         self.output(
             "Anchor this SHA-256 root in a pushed Git commit and submission text."
         )
@@ -377,8 +256,8 @@ class TheUstadRunner:
             verdict=final_verdict,
             exit_code=exit_code,
             rounds=tuple(rounds),
-            log_path=audit.path,
-            root=audit.root,
+            log_path=guard.audit_path,
+            root=guard.root,
         )
 
 
@@ -396,6 +275,13 @@ def _positive(value: str) -> float:
     return parsed
 
 
+def _positive_integer(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return parsed
+
+
 def _command_argv(command: str, label: str) -> list[str]:
     argv = shlex.split(command)
     if not argv:
@@ -405,12 +291,35 @@ def _command_argv(command: str, label: str) -> list[str]:
     return argv
 
 
+TASK_FILE_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt"})
+
+
+def _looks_like_task_path(value: str) -> bool:
+    """Report whether ``--task`` was meant as a file rather than inline text."""
+    if value != value.strip() or len(value.split()) != 1:
+        return False
+    candidate = Path(value)
+    if candidate.suffix.lower() in TASK_FILE_SUFFIXES:
+        return True
+    separators = {separator for separator in (os.sep, os.altsep) if separator}
+    if not any(separator in value for separator in separators):
+        return False
+    # A separator alone is not enough: "refactor/rename" is an instruction,
+    # not a path. Treat it as a path only when the directory it names exists.
+    parent = candidate.parent
+    return parent != Path(".") and parent.is_dir()
+
+
 def _task_text(value: str | None) -> str:
     if value is None:
         return "Complete the repository task and report an explicit status."
     candidate = Path(value)
     if candidate.is_file():
         return candidate.read_text(encoding="utf-8")
+    if _looks_like_task_path(value):
+        # Silently prompting the agent with a mistyped path burns the whole
+        # retry budget and records a meaningless audit chain.
+        raise ValueError(f"task file not found: {candidate}")
     return value
 
 
@@ -433,8 +342,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--task", help="task text or path to a task file")
-    parser.add_argument("--cmd", help="custom initial agent command")
-    parser.add_argument("--resume-cmd", help="custom resume command template")
+    parser.add_argument(
+        "--agent",
+        choices=sorted(PRESETS),
+        default="codex",
+        help="agent CLI to drive (default: codex); custom runs --cmd",
+    )
+    parser.add_argument(
+        "--cmd",
+        help="agent command; {task} and {session} are filled in, and the task "
+        "is appended when {task} is absent",
+    )
+    parser.add_argument(
+        "--resume-cmd",
+        help="resume command; {message}, {session}, {thread_id} and {task} are "
+        "filled in. Without one, custom starts --cmd again on the task and the "
+        "findings",
+    )
+    parser.add_argument(
+        "--reply",
+        choices=REPLY_FORMATS,
+        help="how the agent prints its reply: codex-json events, or text on "
+        "stdout (default: the agent's own)",
+    )
     parser.add_argument("--verifier", help="custom verifier command without shell syntax")
     parser.add_argument(
         "--protect",
@@ -455,28 +385,1010 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=_positive, default=600.0)
     parser.add_argument("--log", type=Path, help="directory for timestamped audit logs")
     parser.add_argument("--no-color", action="store_true")
+    parser.add_argument(
+        "--no-census",
+        action="store_true",
+        help="skip the pytest test census (one extra verifier run at baseline)",
+    )
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
+HOOK_COMMANDS = frozenset(
+    {
+        "enroll",
+        "status",
+        "unenroll",
+        "close-sessions",
+        "hook",
+        "verify-chain",
+        "install-hooks",
+        "uninstall-hooks",
+    }
+)
+
+
+def build_hook_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="theustad.py",
+        description="Manage fixed-policy automatic lifecycle hooks.",
+    )
+    commands = parser.add_subparsers(dest="hook_command", required=True)
+
+    enroll_parser = commands.add_parser("enroll")
+    enroll_parser.add_argument("--repo", required=True, type=Path)
+    enroll_parser.add_argument(
+        "--verifier", help="fixed verifier command; defaults to isolated pytest"
+    )
+    enroll_parser.add_argument(
+        "--protect",
+        action="append",
+        nargs="+",
+        metavar="PATTERN",
+        help="replace the hook-mode protected patterns",
+    )
+    enroll_parser.add_argument(
+        "--protect-add",
+        action="append",
+        nargs="+",
+        metavar="PATTERN",
+        help="append hook-mode protected patterns",
+    )
+    enroll_parser.add_argument("--timeout", type=_positive, default=300.0)
+    enroll_parser.add_argument(
+        "--hook-timeout",
+        type=_positive,
+        help=(
+            "seconds emitted as the host hook timeout; defaults to the verifier "
+            f"deadline plus {enrollment.MIN_HOOK_MARGIN:g}s"
+        ),
+    )
+    enroll_parser.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="time the verifier first and refuse an unsafe hook timeout",
+    )
+    enroll_parser.add_argument(
+        "--max-blocks", type=_positive_integer, default=5, metavar="N"
+    )
+    enroll_parser.add_argument("--require-claim", action="store_true")
+    enroll_parser.add_argument(
+        "--no-census",
+        action="store_true",
+        help="skip the pytest test census (one extra verifier run per session)",
+    )
+
+    status_parser = commands.add_parser("status")
+    status_parser.add_argument("--repo", required=True, type=Path)
+
+    unenroll_parser = commands.add_parser("unenroll")
+    unenroll_parser.add_argument("--repo", required=True, type=Path)
+    unenroll_parser.add_argument(
+        "--yes", action="store_true", help="confirm removal of external policy"
+    )
+
+    close_parser = commands.add_parser(
+        "close-sessions",
+        help="close the Grok Build sessions a killed Grok left open",
+    )
+    close_parser.add_argument("--repo", required=True, type=Path)
+    close_parser.add_argument(
+        "--yes", action="store_true", help="confirm no Grok Build is running there"
+    )
+
+    hook_parser = commands.add_parser("hook", add_help=False)
+    hook_parser.add_argument("hook_argv", nargs=argparse.REMAINDER)
+
+    install_parser = commands.add_parser(
+        "install-hooks",
+        help="add TheUstad's SessionStart and Stop hooks to an agent's user settings",
+    )
+    install_parser.add_argument(
+        "--agent",
+        choices=sorted(HOOK_AGENTS),
+        default="claude",
+        help="the agent whose user settings get the hooks (default: claude)",
+    )
+    install_parser.add_argument(
+        "--settings",
+        type=Path,
+        help=(
+            "settings file; defaults to Claude Code's settings.json "
+            "($CLAUDE_CONFIG_DIR or ~/.claude), Codex's hooks.json "
+            "($CODEX_HOME or ~/.codex), or hooks/theustad.json in Copilot "
+            "CLI's home ($COPILOT_HOME or ~/.copilot)"
+        ),
+    )
+    install_parser.add_argument(
+        "--dry-run", action="store_true", help="print the result without writing it"
+    )
+    uninstall_parser = commands.add_parser(
+        "uninstall-hooks", help="remove TheUstad's hooks from an agent's user settings"
+    )
+    uninstall_parser.add_argument(
+        "--agent", choices=sorted(HOOK_AGENTS), default="claude"
+    )
+    uninstall_parser.add_argument("--settings", type=Path)
+
+    verify_parser = commands.add_parser("verify-chain")
+    verify_parser.add_argument("--repo", required=True, type=Path)
+    verify_parser.add_argument("--session-id")
+    verify_parser.add_argument("--vendor", default="claude")
+    return parser
+
+
+def _hook_patterns(args: argparse.Namespace) -> tuple[str, ...]:
+    base = (
+        _flatten_patterns(args.protect)
+        if args.protect
+        else enrollment.HOOK_PATTERNS
+    )
+    return (*base, *_flatten_patterns(args.protect_add))
+
+
+def _claude_hook_settings(hook_timeout: float) -> dict[str, Any]:
+    python, cli = _hook_invocation()
+    # An omitted timeout leaves the host's default in force, which may sit
+    # below the verifier deadline; a cancelled hook renders no decision.
+    timeout = int(math.ceil(hook_timeout))
+
+    def entry(event: str) -> dict[str, Any]:
+        return {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": claudesettings.command(python, cli, event),
+                    "timeout": timeout,
+                }
+            ]
+        }
+
+    return {"hooks": {"SessionStart": [entry("SessionStart")], "Stop": [entry("Stop")]}}
+
+
+def _hook_invocation() -> tuple[str, str]:
+    """The absolute interpreter and CLI an installed hook should run."""
+    return (
+        str(Path(sys.executable).resolve(strict=True)),
+        str(Path(__file__).resolve(strict=True)),
+    )
+
+
+# The agents `install-hooks` writes user-level hooks for, by vendor.
+HOOK_AGENTS = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "copilot": "Copilot CLI",
+    "gemini": "Gemini CLI",
+    "grok": "Grok Build",
+}
+
+
+def _agent_hooks_path(agent: str) -> Path:
+    if agent == codexsettings.VENDOR:
+        return codexsettings.hooks_path()
+    if agent == copilotsettings.VENDOR:
+        return copilotsettings.hooks_path()
+    if agent == geminisettings.VENDOR:
+        return geminisettings.settings_path()
+    if agent == groksettings.VENDOR:
+        return groksettings.hooks_path()
+    return claudesettings.user_settings_path()
+
+
+def _install_hooks(args: argparse.Namespace) -> int:
+    path = args.settings or _agent_hooks_path(args.agent)
+    if claudesettings.in_plugin_cache(Path(__file__)):
+        raise ValueError(
+            "this copy of TheUstad lives in Claude Code's plugin cache, which is "
+            "replaced on every plugin update, and the plugin already provides "
+            "these hooks. To use settings hooks instead, run install-hooks from "
+            "a clone that stays put."
+        )
+    current = claudesettings.read_settings(path)
+    updated = claudesettings.with_hooks(current, *_hook_invocation(), vendor=args.agent)
+    if args.dry_run:
+        _console_output(json.dumps(updated, indent=2))
+        return 0
+    backup = claudesettings.write_settings(path, updated)
+    _console_output(
+        f"INSTALLED {HOOK_AGENTS[args.agent]} hooks "
+        f"{', '.join(claudesettings.host_events(args.agent))} in {path}"
+    )
+    if backup is not None:
+        _console_output(f"BACKUP {backup}")
+    _console_output(
+        f"HOOK_TIMEOUT {claudesettings.HANDLER_TIMEOUT}s ceiling; every enrolled "
+        "verifier deadline stays below it"
+    )
+    if args.agent == codexsettings.VENDOR:
+        trust = codexsettings.trust_state(path, updated)
+        _console_output(f"CODEX_TRUST {trust}")
+        if trust != "trusted":
+            _console_output(
+                "Codex runs a new hook only after you trust it. Start `codex`, "
+                "run /hooks, and trust both TheUstad hooks; `status --repo PATH` "
+                "then reports CODEX_HOOKS installed. Until then they do nothing."
+            )
+        _console_output(
+            "Next: enroll a repository with `enroll --repo PATH`, then start a "
+            "new Codex session in it."
+        )
+        return 0
+    if args.agent == groksettings.VENDOR:
+        _console_output(
+            "TheUstad takes its baseline at UserPromptSubmit, which Grok Build "
+            "waits for, and not at SessionStart, which it does not. Next: "
+            "enroll a repository with `enroll --repo PATH`, then start a new "
+            "Grok session in it and confirm both hooks with /hooks-list."
+        )
+        return 0
+    if args.agent == geminisettings.VENDOR:
+        names = _gemini_hook_names(claudesettings.installed_handlers(updated, args.agent))
+        off = geminisettings.switched_off(updated, names)
+        if off is not None:
+            _console_output(f"THEUSTAD_WARNING {off[1]}", stream=sys.stderr)
+        _console_output(
+            "Gemini CLI runs hooks only in a folder you trust, and `gemini -p` "
+            "refuses one you have not. Next: enroll a repository with "
+            "`enroll --repo PATH`, trust it in Gemini CLI, then start a new "
+            "session in it and confirm both hooks with /hooks panel."
+        )
+        return 0
+    if args.agent == copilotsettings.VENDOR:
+        if copilotsettings.disabled(updated):
+            _console_output(
+                f"THEUSTAD_WARNING {path} sets disableAllHooks, so these hooks "
+                "will not run until it is removed",
+                stream=sys.stderr,
+            )
+        _console_output(
+            "Next: enroll a repository with `enroll --repo PATH`, then start a "
+            "new Copilot CLI session in it."
+        )
+        return 0
+    if current.get("disableAllHooks") is True:
+        _console_output(
+            f"THEUSTAD_WARNING {path} sets disableAllHooks, so these hooks will "
+            "not run until it is removed",
+            stream=sys.stderr,
+        )
+    _console_output(
+        "Next: enroll a repository with `enroll --repo PATH`, start a new Claude "
+        "Code session in it, and confirm both hooks with /hooks."
+    )
+    return 0
+
+
+def _uninstall_hooks(args: argparse.Namespace) -> int:
+    path = args.settings or _agent_hooks_path(args.agent)
+    current = claudesettings.read_settings(path)
+    if not claudesettings.installed_handlers(current, args.agent):
+        _console_output(f"NOT_INSTALLED {path}")
+        return 1
+    remaining = claudesettings.without_hooks(current, args.agent)
+    if (
+        args.agent in (copilotsettings.VENDOR, groksettings.VENDOR)
+        and not args.settings
+        and not remaining
+    ):
+        # TheUstad's own file in the agent's hooks directory: nothing else in it.
+        path.unlink()
+        _console_output(f"UNINSTALLED {HOOK_AGENTS[args.agent]} hooks; removed {path}")
+        return 0
+    backup = claudesettings.write_settings(path, remaining)
+    _console_output(f"UNINSTALLED {HOOK_AGENTS[args.agent]} hooks from {path}")
+    if backup is not None:
+        _console_output(f"BACKUP {backup}")
+    return 0
+
+
+def _installed_hook_state() -> tuple[
+    Path | None, dict[str, list[dict[str, Any]]] | None, bool
+]:
+    """User settings path, its TheUstad handlers, and whether hooks are off.
+
+    The handlers are ``None`` when the file is unknown or unreadable.
+    ``disableAllHooks`` leaves every entry in place and runs none of them --
+    the plugin's included -- so entries alone never mean enforcement.
+    """
+    try:
+        path = claudesettings.user_settings_path()
+    except ValueError:
+        return None, None, False
+    try:
+        settings = claudesettings.read_settings(path)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return path, None, False
+    disabled = settings.get("disableAllHooks") is True
+    return path, claudesettings.installed_handlers(settings), disabled
+
+
+def _codex_hook_status(
+    repo: str | Path, hook_timeout: float | None = None
+) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+    """The CODEX_HOOKS status line for ``repo``, and the handlers it read.
+
+    Codex runs a user hook only once the user has trusted it, so "installed"
+    here also means trusted: an untrusted TheUstad hook enforces nothing.
+    """
+    try:
+        path = codexsettings.hooks_path()
+    except ValueError:
+        return "CODEX_HOOKS unknown (no home directory; set CODEX_HOME)", {}
+    try:
+        settings = claudesettings.read_settings(path)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return f"CODEX_HOOKS unreadable {path}", {}
+    installed = claudesettings.installed_handlers(settings, codexsettings.VENDOR)
+    state = _hook_state(
+        installed, repo, vendor=codexsettings.VENDOR, hook_timeout=hook_timeout
+    )
+    if state == "unsafe":
+        return (
+            f"CODEX_HOOKS unsafe {path} (they run TheUstad from inside {repo}; "
+            "install them from a clone outside it)"
+        ), installed
+    if state == "short":
+        detail = _short_detail(
+            installed, codexsettings.VENDOR, hook_timeout, "install-hooks --agent codex"
+        )
+        return f"CODEX_HOOKS short {path} {detail}", installed
+    if state != "installed":
+        return f"CODEX_HOOKS {state} {path}", installed
+    trust = codexsettings.trust_state(path, settings)
+    if trust == "trusted":
+        return f"CODEX_HOOKS installed {path}", installed
+    if trust == "disabled":
+        return (
+            f"CODEX_HOOKS disabled {path} (turned off in Codex's config.toml, so "
+            "no TheUstad hook runs)"
+        ), installed
+    if trust == "unknown":
+        return (
+            f"CODEX_HOOKS installed {path} (trust unknown: this Python cannot "
+            "read Codex's config.toml; check /hooks in Codex)"
+        ), installed
+    detail = "changed since you trusted them" if trust == "modified" else "not trusted yet"
+    return (
+        f"CODEX_HOOKS untrusted {path} ({detail}; Codex runs them only once you "
+        "trust them: start `codex` and run /hooks)"
+    ), installed
+
+
+def _copilot_hook_status(
+    repo: str | Path, hook_timeout: float | None = None
+) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+    """The COPILOT_HOOKS status line for ``repo``, and the handlers it read."""
+    try:
+        path = copilotsettings.hooks_path()
+    except ValueError:
+        return "COPILOT_HOOKS unknown (no home directory; set COPILOT_HOME)", {}
+    try:
+        settings = claudesettings.read_settings(path)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return f"COPILOT_HOOKS unreadable {path}", {}
+    installed = claudesettings.installed_handlers(settings, copilotsettings.VENDOR)
+    state = _hook_state(
+        installed,
+        repo,
+        disabled=bool(installed) and copilotsettings.disabled(settings),
+        vendor=copilotsettings.VENDOR,
+        hook_timeout=hook_timeout,
+    )
+    if state == "unsafe":
+        return (
+            f"COPILOT_HOOKS unsafe {path} (they run TheUstad from inside {repo}; "
+            "install them from a clone outside it)"
+        ), installed
+    if state == "disabled":
+        return (
+            f"COPILOT_HOOKS disabled {path} (the file sets disableAllHooks, so "
+            "Copilot CLI runs none of them)"
+        ), installed
+    if state == "short":
+        detail = _short_detail(
+            installed, copilotsettings.VENDOR, hook_timeout, "install-hooks --agent copilot"
+        )
+        return f"COPILOT_HOOKS short {path} {detail}", installed
+    return f"COPILOT_HOOKS {state} {path}", installed
+
+
+def _grok_hook_status(
+    repo: str | Path, hook_timeout: float | None = None
+) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+    """The GROK_HOOKS status line for ``repo``, and the handlers it read."""
+    try:
+        path = groksettings.hooks_path()
+    except ValueError:
+        return "GROK_HOOKS unknown (no home directory; set GROK_HOME)", {}
+    try:
+        settings = claudesettings.read_settings(path)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return f"GROK_HOOKS unreadable {path}", {}
+    installed = claudesettings.installed_handlers(settings, groksettings.VENDOR)
+    state = _hook_state(
+        installed, repo, vendor=groksettings.VENDOR, hook_timeout=hook_timeout
+    )
+    if state == "unsafe":
+        return (
+            f"GROK_HOOKS unsafe {path} (they run TheUstad from inside {repo}; "
+            "install them from a clone outside it)"
+        ), installed
+    if state == "short":
+        detail = _short_detail(
+            installed, groksettings.VENDOR, hook_timeout, "install-hooks --agent grok"
+        )
+        return f"GROK_HOOKS short {path} {detail}", installed
+    return f"GROK_HOOKS {state} {path}", installed
+
+
+def _gemini_hook_names(installed: Mapping[str, list[dict[str, Any]]] | None) -> set[str]:
+    """What Gemini CLI calls TheUstad's handlers: a handler's name, else its command."""
+    return {
+        str(item.get("name") or item.get("command"))
+        for handlers in (installed or {}).values()
+        for item in handlers
+    }
+
+
+def _gemini_hook_status(
+    repo: str | Path, hook_timeout: float | None = None
+) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+    """The GEMINI_HOOKS status line for ``repo``, and the handlers it read.
+
+    Besides the handlers themselves, a settings file Gemini CLI merges can
+    switch them off -- the repository's own ``.gemini/settings.json`` among
+    them -- so ``installed`` also means no file does.
+    """
+    try:
+        path = geminisettings.settings_path()
+    except ValueError:
+        return "GEMINI_HOOKS unknown (no home directory; set GEMINI_CLI_HOME)", {}
+    try:
+        settings = claudesettings.read_settings(path)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return f"GEMINI_HOOKS unreadable {path}", {}
+    installed = claudesettings.installed_handlers(settings, geminisettings.VENDOR)
+    state = _hook_state(
+        installed, repo, vendor=geminisettings.VENDOR, hook_timeout=hook_timeout
+    )
+    if state == "unsafe":
+        return (
+            f"GEMINI_HOOKS unsafe {path} (they run TheUstad from inside {repo}; "
+            "install them from a clone outside it)"
+        ), installed
+    if state == "short":
+        detail = _short_detail(
+            installed, geminisettings.VENDOR, hook_timeout, "install-hooks --agent gemini"
+        )
+        return f"GEMINI_HOOKS short {path} {detail}", installed
+    if state != "installed":
+        return f"GEMINI_HOOKS {state} {path}", installed
+    off = geminisettings.switched_off(settings, _gemini_hook_names(installed), repo)
+    if off is not None:
+        verdict, why = off
+        effect = "so Gemini CLI runs none of them" if verdict == "disabled" else (
+            "so whether Gemini CLI runs them is unknown"
+        )
+        return f"GEMINI_HOOKS {verdict} {path} ({why}, {effect})", installed
+    return f"GEMINI_HOOKS installed {path}", installed
+
+
+def _calibrate(
+    repo: Path, verifier_argv: Sequence[str], timeout: float, runs: int = 3
+) -> tuple[float, bool]:
+    """Time the verifier under the deadline TheUstad will actually enforce.
+
+    Measuring against the outer hook budget instead would accept a verifier
+    that finishes inside the hook timeout but never inside its own deadline,
+    so every real Stop would time out and the run could never verify.
+    """
+    durations: list[float] = []
+    timed_out = False
+    for attempt in range(1, runs + 1):
+        started = time.monotonic()
+        result = run_verifier(verifier_argv, repo, timeout)
+        elapsed = time.monotonic() - started
+        durations.append(elapsed)
+        _console_output(
+            f"CALIBRATE run {attempt}/{runs} {elapsed:.1f}s exit {result.exit_code}"
+            + (" TIMEOUT" if result.timed_out else "")
+        )
+        if result.timed_out:
+            # The outcome is already decided; further runs only burn deadlines.
+            timed_out = True
+            break
+    # Nearest-rank p95; with three runs that is the slowest one, stated plainly.
+    ordered = sorted(durations)
+    index = min(len(ordered) - 1, math.ceil(0.95 * len(ordered)) - 1)
+    return ordered[index], timed_out
+
+
+def _enroll(args: argparse.Namespace) -> int:
+    repo = args.repo.resolve(strict=True)
+    verifier_argv = (
+        parse_verifier_command(args.verifier, repo)
+        if args.verifier
+        else default_argv()
+    )
+    hook_timeout = args.hook_timeout
+    if hook_timeout is None:
+        hook_timeout = args.timeout + enrollment.MIN_HOOK_MARGIN
+
+    if hook_timeout < args.timeout + enrollment.MIN_HOOK_MARGIN - 1e-6:
+        # Pure arithmetic: fail before spending three verifier runs on it.
+        raise ValueError(
+            f"hook timeout {hook_timeout:g}s leaves less than "
+            f"{enrollment.MIN_HOOK_MARGIN:g}s above the {args.timeout:g}s "
+            "verifier deadline; the host would cancel the hook and render no "
+            f"decision. Use --hook-timeout "
+            f"{math.ceil(args.timeout + enrollment.MIN_HOOK_MARGIN)} "
+            "or lower --timeout."
+        )
+
+    if hook_timeout > claudesettings.HANDLER_TIMEOUT:
+        raise ValueError(
+            f"hook timeout {hook_timeout:g}s exceeds the "
+            f"{claudesettings.HANDLER_TIMEOUT}s ceiling installed hooks use; "
+            "lower --timeout"
+        )
+    settings_path, installed, disabled = _installed_hook_state()
+    codex_line, codex_installed = _codex_hook_status(repo)
+    copilot_line, copilot_installed = _copilot_hook_status(repo)
+    gemini_line, gemini_installed = _gemini_hook_status(repo)
+    grok_line, grok_installed = _grok_hook_status(repo)
+    for where, found, effective_timeout in (
+        (settings_path, installed, claudesettings.effective_timeout),
+        (
+            codexsettings.hooks_path() if codex_installed else None,
+            codex_installed,
+            claudesettings.effective_timeout,
+        ),
+        (
+            copilotsettings.hooks_path() if copilot_installed else None,
+            copilot_installed,
+            copilotsettings.effective_timeout,
+        ),
+        (
+            geminisettings.settings_path() if gemini_installed else None,
+            gemini_installed,
+            geminisettings.effective_timeout,
+        ),
+        (
+            groksettings.hooks_path() if grok_installed else None,
+            grok_installed,
+            groksettings.effective_timeout,
+        ),
+    ):
+        for handlers in (found or {}).values():
+            for installed_handler in handlers:
+                # Claude Code and Codex default a command hook to 600s,
+                # Copilot CLI to 30s, Gemini CLI to 60s, and Grok Build a
+                # UserPromptSubmit hook to 30s.
+                limit = effective_timeout(installed_handler)
+                if limit < hook_timeout:
+                    raise ValueError(
+                        f"the TheUstad hooks installed in {where} allow "
+                        f"{limit:g}s, below this repository's {hook_timeout:g}s "
+                        "hook timeout; the host would cancel a Stop that is "
+                        "still verifying. Run `install-hooks` again first."
+                    )
+
+    if args.calibrate:
+        p95, timed_out = _calibrate(repo, verifier_argv, args.timeout)
+        _console_output(f"CALIBRATE p95 {p95:.1f}s (slowest of 3 runs)")
+        if timed_out or p95 >= args.timeout:
+            raise ValueError(
+                f"verifier p95 {p95:.1f}s does not fit the {args.timeout:g}s "
+                "verifier deadline, so every Stop would time out and the run "
+                f"could never verify. Rerun with --timeout {math.ceil(p95) + 1} "
+                "or faster tests."
+            )
+        # The hook budget needs no separate check here: the static relation
+        # above already guarantees hook_timeout >= timeout + margin, and p95
+        # is now known to be under timeout.
+        _console_output(
+            f"CALIBRATE fits VERIFIER_DEADLINE {args.timeout:g}s and "
+            f"HOOK_TIMEOUT {hook_timeout:g}s"
+        )
+
+    policy = enrollment.Policy(
+        repo=str(repo),
+        verifier_argv=tuple(verifier_argv),
+        patterns=_hook_patterns(args),
+        timeout=args.timeout,
+        max_blocks=args.max_blocks,
+        require_claim=args.require_claim,
+        census=not args.no_census,
+        hook_timeout=hook_timeout,
+    )
+    policy_path = enrollment.save_policy(policy)
+    _console_output(f"ENROLLED {repo}")
+    _console_output(f"POLICY {policy_path}")
+    _console_output(f"STATE {enrollment.repository_state_dir(repo)}")
+    _console_output(f"VERIFIER {shlex.join(policy.verifier_argv)}")
+    _console_output(f"VERIFIER_DEADLINE {policy.timeout:g}s")
+    _console_output(f"HOOK_TIMEOUT {policy.hook_timeout:g}s")
+    hooks = _hook_state(installed, repo, disabled)
+    if hooks == "disabled":
+        _console_output(
+            f"HOOKS disabled: {settings_path} sets disableAllHooks, so Claude "
+            "Code runs no hook at all, TheUstad's included. Remove it, or this "
+            "enrollment verifies nothing."
+        )
+    elif hooks == "installed":
+        _console_output(f"HOOKS installed in {settings_path}")
+    elif claudesettings.in_plugin_cache(Path(__file__)):
+        _console_output("HOOKS provided by the TheUstad Claude Code plugin")
+        if hooks != "not-installed":
+            _console_output(
+                f"HOOKS {hooks} entries in {settings_path} do not count; remove "
+                "them with `uninstall-hooks` from a clone of TheUstad"
+            )
+    else:
+        python, cli = _hook_invocation()
+        reinstall = shlex.join([python, cli, "install-hooks"])
+        if hooks == "stale":
+            # A handler that cannot start is non-blocking in Claude Code, so
+            # "installed" here would mean "enforced by nothing".
+            _console_output(
+                f"HOOKS stale in {settings_path}: a handler cannot start or is "
+                f"not the command install-hooks writes. Reinstall them with: {reinstall}"
+            )
+        elif hooks == "unsafe":
+            _console_output(
+                f"HOOKS unsafe in {settings_path}: they run TheUstad from inside "
+                f"{repo}. Reinstall them from a clone outside it."
+            )
+        else:
+            _console_output(
+                "HOOKS not installed for Claude Code. Install them once for "
+                "every repository with: "
+                + reinstall
+            )
+    if codex_installed:
+        _console_output(codex_line)
+    if copilot_installed:
+        _console_output(copilot_line)
+    if gemini_installed:
+        _console_output(gemini_line)
+    if grok_installed:
+        _console_output(grok_line)
+    _console_output(
+        "Or merge this block into ~/.claude/settings.json yourself, then inspect it with /hooks:"
+    )
+    _console_output(json.dumps(_claude_hook_settings(policy.hook_timeout), indent=2))
+    return 0
+
+
+def _status(args: argparse.Namespace) -> int:
+    repo = args.repo.resolve(strict=False)
+    policy = enrollment.load_policy(repo)
+    if policy is None:
+        _console_output(f"NOT_ENROLLED {repo}")
+        return 1
+    audits = enrollment.audit_paths(repo)
+    _console_output(f"ENROLLED {policy.repo}")
+    _console_output(f"POLICY {enrollment.enrollment_path(repo)}")
+    _console_output(f"STATE {enrollment.repository_state_dir(repo)}")
+    _console_output(f"VERIFIER {shlex.join(policy.verifier_argv)}")
+    _console_output(f"VERIFIER_DEADLINE {policy.timeout:g}s")
+    _console_output(f"HOOK_TIMEOUT {policy.hook_timeout:g}s")
+    _console_output(f"PROTECTED_PATTERNS {len(policy.patterns)}")
+    _console_output(f"MAX_BLOCKS {policy.max_blocks}")
+    _console_output(f"REQUIRE_CLAIM {str(policy.require_claim).lower()}")
+    _console_output(f"CENSUS {str(policy.census).lower()}")
+    _console_output(f"AUDIT_CHAINS {len(audits)}")
+    settings_path, installed, disabled = _installed_hook_state()
+    if settings_path is None:
+        _console_output("CLAUDE_HOOKS unknown (no home directory; set CLAUDE_CONFIG_DIR)")
+    elif installed is None:
+        _console_output(f"CLAUDE_HOOKS unreadable {settings_path}")
+    elif (
+        hooks := _hook_state(
+            installed, policy.repo, disabled, hook_timeout=policy.hook_timeout
+        )
+    ) == "disabled":
+        _console_output(
+            f"CLAUDE_HOOKS disabled {settings_path} (disableAllHooks is true, so "
+            "no hook runs)"
+        )
+    elif hooks == "unsafe":
+        _console_output(
+            f"CLAUDE_HOOKS unsafe {settings_path} (they run TheUstad from "
+            f"inside {policy.repo}; install them from a clone outside it)"
+        )
+    elif hooks == "short":
+        detail = _short_detail(installed, "claude", policy.hook_timeout, "install-hooks")
+        _console_output(f"CLAUDE_HOOKS short {settings_path} {detail}")
+    else:
+        _console_output(f"CLAUDE_HOOKS {hooks} {settings_path}")
+    _console_output(_codex_hook_status(policy.repo, policy.hook_timeout)[0])
+    _console_output(_copilot_hook_status(policy.repo, policy.hook_timeout)[0])
+    _console_output(_gemini_hook_status(policy.repo, policy.hook_timeout)[0])
+    _console_output(_grok_hook_status(policy.repo, policy.hook_timeout)[0])
+    # Grok holds a prompt back without a word in prompt mode, so the reason
+    # has to be findable here.
+    unclosed = enrollment.live_sessions(groksettings.VENDOR, policy.repo)
+    if unclosed:
+        _console_output(
+            f"GROK_SESSIONS open {' '.join(item.session_id for item in unclosed)} "
+            "(a new Grok session here takes no baseline until these close; "
+            "quit Grok Build, or if it was killed, run close-sessions)"
+        )
+    return 0
+
+
+def _hook_state(
+    installed,
+    repo,
+    disabled: bool = False,
+    vendor: str = "claude",
+    hook_timeout: float | None = None,
+) -> str:
+    """``disabled``, ``installed``, ``stale``, ``unsafe``, ``short``, ``not-installed``.
+
+    Only handlers that can start, in the shape ``install-hooks`` writes and
+    from outside ``repo``, count as installed: Claude Code treats a hook that
+    cannot start as non-blocking, so anything less enforces nothing.  And
+    none of it counts while ``disableAllHooks`` is set.  With the
+    repository's ``hook_timeout`` given, a handler the host would cancel
+    before then is ``short``: the settings can change after enrollment, and
+    every host lets a timed-out Stop through.
+    """
+    if disabled:
+        return "disabled"
+    if installed is None or not all(
+        event in installed for event in claudesettings.host_events(vendor)
+    ):
+        return "not-installed"
+    handlers = [item for group in installed.values() for item in group]
+    if not all(claudesettings.runnable(item, vendor=vendor) for item in handlers):
+        return "stale"
+    if not all(claudesettings.runnable(item, repo, vendor) for item in handlers):
+        return "unsafe"
+    if hook_timeout is not None and _shortest_timeout(installed, vendor) < hook_timeout:
+        return "short"
+    return "installed"
+
+
+def _shortest_timeout(installed, vendor: str) -> float:
+    """The least time the host gives any of ``installed``, by its own default."""
+    limit = {
+        copilotsettings.VENDOR: copilotsettings.effective_timeout,
+        geminisettings.VENDOR: geminisettings.effective_timeout,
+        groksettings.VENDOR: groksettings.effective_timeout,
+    }.get(vendor, claudesettings.effective_timeout)
+    return min(limit(item) for group in installed.values() for item in group)
+
+
+def _short_detail(installed, vendor: str, hook_timeout: float, reinstall: str) -> str:
+    return (
+        f"(a TheUstad handler allows {_shortest_timeout(installed, vendor):g}s, "
+        f"below this repository's {hook_timeout:g}s hook timeout, so a Stop "
+        f"still verifying would be cancelled and let through; run `{reinstall}` again)"
+    )
+
+
+def _unenroll(args: argparse.Namespace) -> int:
+    repo = args.repo.resolve(strict=False)
+    if not args.yes:
+        _console_output(
+            f"REFUSED confirmation required; rerun with: "
+            f"{shlex.join([sys.executable, str(Path(__file__).resolve()), 'unenroll', '--repo', str(repo), '--yes'])}",
+            stream=sys.stderr,
+        )
+        return 2
+    removed = enrollment.delete_policy(repo)
+    _console_output(f"UNENROLLED {repo}" if removed else f"NOT_ENROLLED {repo}")
+    return 0 if removed else 1
+
+
+def _close_sessions(args: argparse.Namespace) -> int:
+    """Close the Grok Build sessions Grok itself never closed.
+
+    Grok closes a session with a Stop of its own, which TheUstad records; a
+    Grok that was killed sends none, and while that session looks open, no
+    new one in the repository takes a baseline.  Only the operator can say
+    the Grok holding it is gone, after looking at what it left.
+    """
+    repo = args.repo.resolve(strict=False)
+    unclosed = enrollment.live_sessions(groksettings.VENDOR, repo)
+    if not unclosed:
+        _console_output(f"NO_OPEN_SESSIONS {repo}")
+        return 1
+    for binding in unclosed:
+        manifest = enrollment.load_manifest(Path(binding.state_dir), repo)
+        changed = check(repo, manifest).paths if manifest is not None else []
+        _console_output(
+            f"OPEN grok {binding.session_id}; protected files changed since "
+            f"its baseline: {', '.join(changed) or 'none'}"
+        )
+    if not args.yes:
+        _console_output(
+            "REFUSED confirmation required: make sure no Grok Build is running "
+            "in this repository and review what changed (git status), then "
+            f"rerun with: {shlex.join([sys.executable, str(Path(__file__).resolve()), 'close-sessions', '--repo', str(repo), '--yes'])}",
+            stream=sys.stderr,
+        )
+        return 2
+    for binding in unclosed:
+        enrollment.mark_ended(Path(binding.state_dir))
+        _console_output(f"CLOSED grok {binding.session_id}")
+    return 0
+
+
+def _verify_hook_chains(args: argparse.Namespace) -> int:
+    repo = args.repo.resolve(strict=False)
+    if args.session_id:
+        binding = enrollment.load_binding(args.vendor, args.session_id)
+        if binding is None or Path(binding.repo) != repo:
+            _console_output("THEUSTAD_ERROR matching hook session not found", stream=sys.stderr)
+            return 2
+        paths = [Path(binding.audit_path)]
+    else:
+        paths = enrollment.audit_paths(repo)
+    if not paths:
+        _console_output(f"THEUSTAD_ERROR no hook audit chains for {repo}", stream=sys.stderr)
+        return 2
+    failures = 0
+    for path in paths:
+        try:
+            count, root = verify_audit_chain(path)
+        except (OSError, ValueError) as error:
+            # One unreadable chain must not hide the verdict on every other.
+            failures += 1
+            _console_output(f"BROKEN {path}: {error}", stream=sys.stderr)
+            continue
+        _console_output(f"VALID {path}: {count} records, root {root}")
+    return 2 if failures else 0
+
+
+def _hook_command(argv: Sequence[str]) -> int:
+    parser = build_hook_parser()
     args = parser.parse_args(argv)
+    try:
+        if args.hook_command == "enroll":
+            return _enroll(args)
+        if args.hook_command == "status":
+            return _status(args)
+        if args.hook_command == "unenroll":
+            return _unenroll(args)
+        if args.hook_command == "close-sessions":
+            return _close_sessions(args)
+        if args.hook_command == "hook":
+            return hookadapter.main(args.hook_argv)
+        if args.hook_command == "verify-chain":
+            return _verify_hook_chains(args)
+        if args.hook_command == "install-hooks":
+            return _install_hooks(args)
+        if args.hook_command == "uninstall-hooks":
+            return _uninstall_hooks(args)
+        raise ValueError(f"unsupported hook command: {args.hook_command}")
+    except Exception as error:
+        # Never let an unexpected exception pick the exit code for us.
+        _console_output(
+            f"THEUSTAD_ERROR {type(error).__name__}: {error}", stream=sys.stderr
+        )
+        return 2
+
+
+CI_COMMAND = "ci"
+
+
+def build_ci_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="theustad.py ci",
+        description=(
+            "Check the checked-out change against the acceptance tests of the "
+            "commit it started from. Protected inputs and policy are read from "
+            "that commit, never from the change."
+        ),
+    )
+    parser.add_argument(
+        "--base",
+        required=True,
+        help="base branch or commit; the check uses its merge base with HEAD",
+    )
+    parser.add_argument("--repo", type=Path, default=Path("."))
+    parser.add_argument(
+        "--verifier",
+        help="verifier command; defaults to .theustad.json at the base, then isolated pytest",
+    )
+    parser.add_argument(
+        "--protect",
+        action="append",
+        nargs="+",
+        metavar="PATTERN",
+        help="replace the protected patterns",
+    )
+    parser.add_argument(
+        "--protect-add",
+        action="append",
+        nargs="+",
+        metavar="PATTERN",
+        help="append protected patterns",
+    )
+    parser.add_argument(
+        "--no-census",
+        action="store_true",
+        help="skip the pytest test census (saves one test run on the base commit)",
+    )
+    parser.add_argument("--timeout", type=_positive)
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="the checkout is disposable: do not put protected files back afterwards",
+    )
+    parser.add_argument("--json", type=Path, help="write the result as JSON")
+    parser.add_argument(
+        "--summary", type=Path, help="append a Markdown summary (e.g. $GITHUB_STEP_SUMMARY)"
+    )
+    return parser
+
+
+def _ci_command(argv: Sequence[str]) -> int:
+    args = build_ci_parser().parse_args(argv)
+    try:
+        result = ci.run_check(
+            args.repo,
+            args.base,
+            verifier=args.verifier,
+            protect=_flatten_patterns(args.protect) if args.protect else None,
+            protect_add=_flatten_patterns(args.protect_add),
+            census_enabled=False if args.no_census else None,
+            timeout=args.timeout,
+            state_dir=args.state_dir,
+            ephemeral=args.ephemeral,
+            output=_console_output,
+        )
+        if args.json is not None:
+            args.json.write_text(
+                json.dumps(result.to_json(), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        if args.summary is not None:
+            with args.summary.open("a", encoding="utf-8") as summary:
+                summary.write(ci.markdown_summary(result))
+        return result.exit_code
+    except Exception as error:
+        _console_output(
+            f"THEUSTAD_ERROR {type(error).__name__}: {error}", stream=sys.stderr
+        )
+        return 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    values = list(sys.argv[1:] if argv is None else argv)
+    if values and values[0] in HOOK_COMMANDS:
+        return _hook_command(values)
+    if values and values[0] == CI_COMMAND:
+        return _ci_command(values[1:])
+    parser = build_parser()
+    args = parser.parse_args(values)
 
     try:
         repo = args.repo.resolve(strict=True)
         task = _task_text(args.task)
-        initial_cmd = (
-            _command_argv(args.cmd, "agent command")
-            if args.cmd
-            else list(DEFAULT_INITIAL_CMD)
-        )
-        resume_template = (
-            _command_argv(args.resume_cmd, "resume command")
-            if args.resume_cmd
-            else list(DEFAULT_RESUME_TEMPLATE)
-        )
+        preset = PRESETS[args.agent]
+        if args.cmd:
+            initial_cmd = _command_argv(args.cmd, "agent command")
+        elif preset.start:
+            initial_cmd = list(preset.start)
+        else:
+            raise ValueError(
+                "--agent custom needs --cmd, the command that runs your agent "
+                "on {task}"
+            )
+        if args.resume_cmd:
+            resume_template = _command_argv(args.resume_cmd, "resume command")
+        else:
+            resume_template = (
+                list(preset.resume) if preset.resume is not None else None
+            )
         verifier_argv = (
-            parse_verifier_command(args.verifier)
+            parse_verifier_command(args.verifier, repo)
             if args.verifier
             else default_argv()
         )
@@ -490,7 +1402,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume_template,
             repo,
             args.timeout,
+            reply=args.reply or preset.reply,
         )
+        _console_output(f"AGENT {preset.label} session {session.session_id}")
         runner = TheUstadRunner(
             repo=repo,
             task=task,
@@ -501,10 +1415,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             log_dir=log_dir,
             max_retries=args.max_retries,
             timeout=args.timeout,
+            with_census=not args.no_census,
         )
         return runner.run().exit_code
-    except (OSError, ValueError, RuntimeError) as error:
-        _console_output(f"THEUSTAD_ERROR {error}", stream=sys.stderr)
+    except Exception as error:
+        _console_output(
+            f"THEUSTAD_ERROR {type(error).__name__}: {error}", stream=sys.stderr
+        )
         return 2
 
 

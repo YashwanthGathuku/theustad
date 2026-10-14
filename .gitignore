@@ -5,3 +5,6 @@ __pycache__/
 .theustad-state/
 .worktrees/
 .superpowers/
+build/
+dist/
+*.egg-info/

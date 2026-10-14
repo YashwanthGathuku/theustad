@@ -1,0 +1,8 @@
+{
+  "hook_event_name": "SessionStart",
+  "session_id": "0b4e7d2c-5f3a-4e8b-9c1d-2a6f8e0b3c71",
+  "timestamp": "2026-10-11T02:33:05.280Z",
+  "cwd": "/home/user/project",
+  "source": "new",
+  "initial_prompt": "Fix the parser."
+}

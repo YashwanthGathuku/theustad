@@ -1,0 +1,13 @@
+{
+  "hookEventName": "user_prompt_submit",
+  "sessionId": "019a2f61-7c4e-7b20-9d3a-5e8f1c2b4a90",
+  "cwd": "/home/user/project",
+  "workspaceRoot": "/home/user/project",
+  "timestamp": "2026-10-13T13:10:09.779728664+00:00",
+  "promptId": "a4a81897-5067-4438-97d2-65d559f374a5",
+  "permissionMode": "bypassPermissions",
+  "prompt": "Fix the parser.",
+  "hook_event_name": "UserPromptSubmit",
+  "session_id": "019a2f61-7c4e-7b20-9d3a-5e8f1c2b4a90",
+  "permission_mode": "bypassPermissions"
+}

@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -201,3 +202,34 @@ def test_restore_replaces_protected_directory_with_original_file(tmp_path):
     assert protected.is_file()
     assert protected.read_text() == "def test_guard(): pass\n"
     assert freezer.check(repo, manifest).clean
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="Windows has no executable bit")
+
+
+@posix_only
+def test_a_protected_script_that_loses_its_executable_bit_is_tampered_and_restored(tmp_path):
+    # A protected custom verifier that can no longer run fails every round
+    # with a launch error; the cause is the mode, so the mode is tampering.
+    repo, state_dir = _seed_repo(tmp_path)
+    script = repo / "tests" / "verify"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    manifest = freezer.freeze(repo, freezer.DEFAULT_PATTERNS, state_dir)
+    script.chmod(0o644)
+
+    assert freezer.check(repo, manifest).modified == ["tests/verify"]
+
+    freezer.restore(repo, manifest)
+    assert script.stat().st_mode & 0o111 and not freezer.check(repo, manifest)
+
+
+@posix_only
+def test_permission_bits_the_umask_decides_are_not_tampering(tmp_path):
+    repo, state_dir = _seed_repo(tmp_path)
+    guard = repo / "tests" / "test_guard.py"
+    guard.chmod(0o644)
+    manifest = freezer.freeze(repo, freezer.DEFAULT_PATTERNS, state_dir)
+    guard.chmod(0o664)
+
+    assert not freezer.check(repo, manifest)

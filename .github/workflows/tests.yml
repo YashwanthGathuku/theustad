@@ -35,3 +35,11 @@ jobs:
       - run: python scripts/build_plugin_assets.py
       - run: git diff --exit-code -- assets
       - run: python -m pytest tests -q
+      - name: The package builds, installs and runs
+        shell: bash
+        run: |
+          python -m pip wheel --no-deps -w dist .
+          python -m pip install dist/theustad-*.whl
+          cd "$RUNNER_TEMP"   # away from the checkout, so the installed copy is imported
+          theustad --help
+          python -c "import theustad, theustadlib.guard as g; assert theustad.Guard is g.Guard; assert 'site-packages' in theustad.__file__, theustad.__file__"
