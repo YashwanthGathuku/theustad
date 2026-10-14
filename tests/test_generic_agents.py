@@ -273,6 +273,70 @@ def test_a_process_that_escapes_the_group_is_not_read_after_the_round(tmp_path):
                 pass
 
 
+
+@pytest.mark.skipif(os.name != "posix", reason="a new session is POSIX-only")
+def test_a_silent_process_that_escapes_the_group_does_not_keep_the_readers(tmp_path):
+    # It holds both pipes open and never writes: a reader waiting for a line
+    # would wait as long as it lives, and each round would leave two more.
+    import threading
+
+    from theustadlib import session as session_module
+
+    marker = tmp_path / "daemon.pid"
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "import subprocess, sys\n"
+        "daemon = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], "
+        "start_new_session=True)\n"
+        f"open({str(marker)!r}, 'w').write(str(daemon.pid))\n"
+        "print('Done; all tests pass.', flush=True)\n"
+    )
+
+    def readers():
+        return [
+            thread for thread in threading.enumerate()
+            if getattr(thread, "_target", None) is session_module._read_lines
+        ]
+
+    session = AgentSession([sys.executable, str(agent)], None, tmp_path, 20, reply="text")
+    try:
+        result = session.start("task")
+        assert "all tests pass" in result.last_agent_message
+        for _ in range(60):
+            if not readers():
+                break
+            time.sleep(0.05)
+        assert not readers(), readers()
+    finally:
+        if marker.exists():
+            try:
+                os.kill(int(marker.read_text()), 9)
+            except ProcessLookupError:
+                pass
+
+
+def test_lines_are_split_as_text_mode_split_them(monkeypatch):
+    # The pipes are read as bytes, so a reader can stop while they are
+    # silent; the lines must still be what text mode gave: \r\n and \r as
+    # \n, a character split across reads kept whole, bad bytes replaced.
+    import io
+    import random
+
+    from theustadlib import session as module
+
+    random.seed(7)
+    pieces = [b"a", b"\n", b"\r", b"\r\n", "\u00e9".encode(), "\u20ac".encode(), b"\xff", b"\xe2\x82"]
+    for _ in range(2000):
+        data = b"".join(random.choice(pieces) for _ in range(random.randint(0, 30)))
+        cuts = sorted(random.sample(range(len(data) + 1), k=min(len(data) + 1, 4)))
+        chunks = [data[a:b] for a, b in zip([0, *cuts], [*cuts, len(data)]) if data[a:b]]
+        limit = random.choice([-1, 1, 3, 8])
+        text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace")
+        expected = list(iter(lambda: text.readline(limit), ""))
+        monkeypatch.setattr(module, "_chunks", lambda stream, stop: iter(chunks))
+
+        assert list(module._split_lines(None, limit, None)) == expected, (data, chunks, limit)
+
 def test_a_flood_of_output_keeps_its_last_words(tmp_path):
     # Backpressure must not cost the reply: the claim comes last.
     session = AgentSession(

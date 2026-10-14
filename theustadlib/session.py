@@ -7,8 +7,11 @@ Copilot, Gemini and Grok in prompt mode, or any script. Their stderr is
 kept as evidence but never read as the reply.
 """
 
+import codecs
+import io
 import os
 import queue
+import select
 import signal
 import subprocess
 import threading
@@ -18,7 +21,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
+from typing import BinaryIO
 
 from .childenv import child_environment
 from .events import extract_agent_text, extract_thread_id, parse_line
@@ -71,8 +74,57 @@ class SessionResult:
     warnings: tuple[str, ...]
 
 
+def _chunks(stream: BinaryIO, stop: threading.Event | None):
+    """What arrives on ``stream`` until it closes or ``stop`` is set.
+
+    A process the agent left outside its group can hold the pipe open
+    without ever writing: a read would then wait as long as it lives, so on
+    POSIX the pipe is only read once it has something to give.
+    """
+    descriptor = stream.fileno()
+    while stop is None or not stop.is_set():
+        if os.name == "posix":
+            ready, _, _ = select.select([descriptor], [], [], 0.1)
+            if not ready:
+                continue
+        chunk = os.read(descriptor, 65536)
+        if not chunk:
+            return
+        yield chunk
+
+
+def _split_lines(stream: BinaryIO, limit: int, stop: threading.Event | None):
+    """The lines of ``stream`` as text mode would read them, at most ``limit``
+    characters at a time when ``limit`` is positive."""
+    decoder = io.IncrementalNewlineDecoder(
+        codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True
+    )
+    pending = ""
+
+    def complete(final: bool):
+        nonlocal pending
+        while pending:
+            end = pending.find("\n") + 1
+            if end and (limit < 0 or end <= limit):
+                line, pending = pending[:end], pending[end:]
+            elif 0 < limit <= len(pending):
+                line, pending = pending[:limit], pending[limit:]
+            elif final:
+                line, pending = pending, ""
+            else:
+                return
+            yield line
+
+    for chunk in _chunks(stream, stop):
+        pending += decoder.decode(chunk)
+        yield from complete(final=False)
+    if stop is None or not stop.is_set():
+        pending += decoder.decode(b"", final=True)
+        yield from complete(final=True)
+
+
 def _read_lines(
-    stream: TextIO,
+    stream: BinaryIO,
     lines: queue.Queue[tuple[str, str | None]],
     name: str = "stdout",
     limit: int = -1,
@@ -82,11 +134,11 @@ def _read_lines(
 
     A line with no end, a minified JSON reply or a redrawn progress bar,
     would otherwise be held whole in memory.  Once ``stop`` is set nothing
-    more is queued: a process the agent left outside its group can keep the
-    pipe open and printing after the round has ended.
+    more is queued and the pipe is closed: a process the agent left outside
+    its group can keep it open, printing or silent, after the round has ended.
     """
     try:
-        for line in iter(lambda: stream.readline(limit), ""):
+        for line in _split_lines(stream, limit, stop):
             while True:
                 if stop is not None and stop.is_set():
                     return
@@ -96,6 +148,7 @@ def _read_lines(
                 except queue.Full:
                     continue
     finally:
+        stream.close()
         try:
             lines.put_nowait((name, None))
         except queue.Full:
@@ -271,10 +324,7 @@ class AgentSession:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if text_reply else subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
+            bufsize=0,
             shell=False,
             start_new_session=os.name == "posix",
             env=child_environment(),
