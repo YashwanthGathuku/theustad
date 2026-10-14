@@ -21,7 +21,25 @@ because they require POSIX process-group termination.
 
 ## Fresh install
 
-Clone TheUstad and create a trusted environment outside any target repository:
+Install the plugin from GitHub, and create a trusted environment outside any
+target repository:
+
+```bash
+codex plugin marketplace add YashwanthGathuku/theustad
+codex plugin add theustad@theustad
+python3 -m venv "$HOME/.local/share/theustad/plugin-venv"
+"$HOME/.local/share/theustad/plugin-venv/bin/python" -m pip install --upgrade pip pytest
+```
+
+Add `--ref <branch, tag or commit>` to the first command to install a
+particular version. `codex plugin list --json` then shows `theustad@theustad`
+with `installed` and `enabled` set to `true`; before `plugin add` it lists
+nothing, because it shows installed plugins only. Restart Codex after
+installing or updating the plugin.
+
+### From a clone
+
+Or clone TheUstad and install it into your personal marketplace:
 
 ```bash
 git clone https://github.com/YashwanthGathuku/theustad.git
@@ -103,7 +121,21 @@ toolchain before running `$theustad:doctor` or `$theustad:run`.
 
 ## Upgrade or remove
 
-Update an installed canonical package:
+Update a plugin installed from GitHub, then restart Codex:
+
+```bash
+codex plugin marketplace upgrade theustad
+codex plugin add theustad@theustad
+```
+
+Remove it with:
+
+```bash
+codex plugin remove theustad@theustad
+codex plugin marketplace remove theustad
+```
+
+Update a plugin installed from a clone:
 
 ```bash
 git -C "$HOME/code/theustad" pull --ff-only

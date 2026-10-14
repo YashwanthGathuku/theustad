@@ -241,9 +241,11 @@ claude plugin install theustad@theustad
 ```
 
 Inside Claude Code the same steps are `/plugin marketplace add
-YashwanthGathuku/theustad` and `/plugin install theustad@theustad`. To stay on
-one reviewed commit, add the marketplace as
-`YashwanthGathuku/theustad@<commit>`.
+YashwanthGathuku/theustad` and `/plugin install theustad@theustad`.
+
+To install from a branch or a release tag instead of the default branch, add
+it to the source: `YashwanthGathuku/theustad@<branch-or-tag>`. Claude Code
+cannot pin a commit id; a tag keeps you on one reviewed version.
 
 **Step 2.** Enroll each project as in [section 4, step 2](#4-hooks-inside-your-agent),
 with an installed `theustad` or with the plugin's own copy, whose path
@@ -262,25 +264,35 @@ settings hooks do the work, so a session is never checked twice.
 The Codex plugin runs a task as a separate child Codex session that TheUstad
 controls, then reports its verdict.
 
+**Step 1.** Install it from GitHub:
+
 ```bash
-git clone https://github.com/YashwanthGathuku/theustad.git
-cd theustad
-python3 -m venv "$HOME/.local/share/theustad/plugin-venv"
-THEUSTAD_PYTHON="$HOME/.local/share/theustad/plugin-venv/bin/python"
-"$THEUSTAD_PYTHON" -m pip install --upgrade pip pytest
-"$THEUSTAD_PYTHON" scripts/install_plugin.py
-codex plugin list --json      # theustad@personal: installed, enabled
+codex plugin marketplace add YashwanthGathuku/theustad
+codex plugin add theustad@theustad
 ```
 
-Restart Codex, then in a new task:
+To install a particular version, add `--ref <branch, tag or commit>` to the
+first command.
+
+**Step 2.** Give it a Python with pytest, outside any project, and check that
+Codex is logged in:
+
+```bash
+python3 -m venv "$HOME/.local/share/theustad/plugin-venv"
+"$HOME/.local/share/theustad/plugin-venv/bin/python" -m pip install --upgrade pip pytest
+codex login status
+```
+
+**Step 3.** Restart Codex, then in a new task:
 
 ```text
-$theustad:doctor Check this Git repository using the trusted absolute Python.
+$theustad:doctor Check this Git repository with the Python at ~/.local/share/theustad/plugin-venv/bin/python.
 $theustad:run Implement the task in /absolute/path/to/task.md and report CHILD_THREAD, FINAL, AUDIT_LOG, and AUDIT_ROOT exactly.
 $theustad:audit Verify the exact absolute AUDIT_LOG path emitted by the completed run.
 ```
 
-Details: [plugin guide](PLUGIN_GUIDE.md).
+`$theustad:doctor` must end with `THEUSTAD_DOCTOR_OK`. To install from a
+clone instead, or on WSL 2, see the [plugin guide](PLUGIN_GUIDE.md).
 
 ## 6. Wrapper: TheUstad runs your agent
 
@@ -387,11 +399,20 @@ For each project:
    | Project | Verifier | Protect |
    |---|---|---|
    | Python | `.venv/bin/python -m pytest -q` | defaults |
-   | JavaScript (Jest) | `npx jest --ci` | `tests/**` `__tests__/**` `jest.config.js` `package.json` |
+   | JavaScript (Jest) | `npx jest --ci` | `tests/**` `__tests__/**` `src/*.test.*` `src/*.spec.*` `jest.config.*` `package.json` |
    | Go | `go test ./...` | `*_test.go` `go.mod` |
    | Rust | `cargo test` | `tests/**` `Cargo.toml` |
 
-   A pattern's `*` also matches `/`, so `*_test.go` covers every directory.
+   A pattern's `*` also matches `/`, so `*_test.go` covers every directory,
+   and `src/*.test.*` every test file under `src/`.
+
+   - **JavaScript:** protect test files beside the code by the folder they
+     live in (`src/`, `lib/`, ...), never as a bare `*.test.*`. That would
+     also match the test files inside `node_modules`, and a package the agent
+     installs would count as tampering.
+   - **Rust:** keep the acceptance tests in `tests/`. TheUstad protects whole
+     files, and a `#[cfg(test)]` module in `src/` shares its file with the
+     code the agent has to change.
 
 3. **Enroll it** for hooks (`theustad enroll --repo ...`), **and/or** add the
    [pull request check](#3-pull-request-check) workflow, with the same
@@ -475,14 +496,18 @@ It prints `FALSIFIED -> TAMPERED -> VERIFIED`.
 | `... census changed protected files` | The tests write into protected paths | Have them write elsewhere, or leave those files out of `--protect` |
 | Every Stop says `FALSIFIED`, `No module named pytest` | The verifier's Python lacks pytest or the project | Enroll with the project's own interpreter as `--verifier` |
 | `TAMPERED` though the agent touched no test | Something wrote into a protected path, such as a generated file under `tests/` | See the line above, or protect less |
+| Claude Code: `isn't a marketplace` or `Marketplace file not found ... marketplace.json` | The branch it read has no `.claude-plugin/marketplace.json` | Add the marketplace at a branch or tag that has one: `YashwanthGathuku/theustad@<branch-or-tag>` |
+| Codex: `plugin list` shows no `theustad` after `marketplace add` | `list` shows installed plugins only | `codex plugin add theustad@theustad` |
 
 ## 11. Uninstall
 
 ```bash
 theustad uninstall-hooks                    # and --agent codex|copilot|gemini|grok
 theustad unenroll --repo /path/to/project --yes
-claude plugin uninstall theustad@theustad   # if you installed the plugin
-codex plugin remove theustad@personal --json
+claude plugin uninstall theustad@theustad   # the Claude Code plugin
+claude plugin marketplace remove theustad
+codex plugin remove theustad@theustad       # the Codex plugin (theustad@personal from a clone)
+codex plugin marketplace remove theustad
 rm -rf ~/.local/share/theustad/venv         # the pip install
 rm -rf ~/.theustad                          # policies, snapshots and audit chains
 ```
