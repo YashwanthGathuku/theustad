@@ -526,6 +526,37 @@ def _grok_ended(payload: dict[str, Any]) -> None:
         pass  # Grok ignores this Stop's answer; nothing here may block it
 
 
+def _grok_plugin_defers(payload: dict[str, Any]) -> bool:
+    """Whether the Grok plugin's copy should leave this event to Grok hooks.
+
+    TheUstad's own Grok hooks and its Grok plugin can both be installed, and
+    Grok runs both: two handlers for one session would verify twice and race
+    on its audit chain.  The plugin defers only to hooks that will verify
+    the enrolled repository; where it cannot tell, it acts.
+    """
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        return False
+    try:
+        policy = enrollment.find_policy(cwd)
+    except Exception:
+        return False
+    return policy is not None and _grok_hooks_cover(policy.repo, policy.hook_timeout)
+
+
+def _grok_session_bound(payload: dict[str, Any], repository: str) -> bool:
+    """Whether TheUstad's Grok hooks, or its Grok plugin, took this session's
+    baseline in ``repository``: they will judge its stop."""
+    session_id = payload.get("sessionId")
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    try:
+        binding = enrollment.load_binding(GROK_VENDOR, session_id)
+    except (OSError, ValueError):
+        return False
+    return binding is not None and Path(binding.repo) == Path(repository)
+
+
 def _grok_hooks_cover(repository: str, hook_timeout: float) -> bool:
     """Whether TheUstad's own Grok hooks will verify ``repository``."""
     try:
@@ -550,10 +581,11 @@ def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
     Read as Claude Code's, Grok's Stop fails to parse, and that fault would
     block every stop in every repository.  Nor can these hooks verify a Grok
     session: Grok does not wait for SessionStart, so a baseline taken there
-    races the agent.  TheUstad's own Grok hooks take it at UserPromptSubmit
-    instead.  So these let Grok through where nothing is enrolled, stand
-    down for the Grok hooks where they are installed, and otherwise block
-    the stop, saying what to install, rather than let it through unverified.
+    races the agent.  TheUstad's own Grok hooks, and its Grok plugin, take
+    it at UserPromptSubmit instead.  So these let Grok through where nothing
+    is enrolled, stand down where the Grok hooks are installed or either
+    took this session's baseline, and otherwise block the stop, saying what
+    to install, rather than let it through unverified.
     """
     if payload.get("hookEventName") != "stop" or _grok_session_end(payload):
         return HookResponse(ALLOW)
@@ -561,7 +593,11 @@ def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
     if not isinstance(cwd, str) or not cwd:
         return HookResponse(ALLOW)
     policy = enrollment.find_policy(cwd)
-    if policy is None or _grok_hooks_cover(policy.repo, policy.hook_timeout):
+    if (
+        policy is None
+        or _grok_hooks_cover(policy.repo, policy.hook_timeout)
+        or _grok_session_bound(payload, policy.repo)
+    ):
         return HookResponse(ALLOW)
     python, cli = (
         str(Path(sys.executable).resolve()),
@@ -576,6 +612,8 @@ def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
             "Install TheUstad's own Grok hooks, which take it before the first "
             "prompt, then start a new Grok session: "
             + " ".join([python, cli, "install-hooks", "--agent", "grok"])
+            + " (or its Grok plugin: grok plugin install "
+            "YashwanthGathuku/theustad --trust)"
         ),
     )
 
@@ -1331,6 +1369,10 @@ def main(argv: Sequence[str]) -> int:
             if _plugin_defers(payload):
                 return ALLOW
             vendor = "claude"
+        if vendor == groksettings.PLUGIN_VENDOR:
+            if _grok_plugin_defers(payload):
+                return ALLOW
+            vendor = GROK_VENDOR
         if vendor == "claude" and is_grok_payload(payload):
             # Grok Build runs Claude Code's settings hooks too, with an
             # envelope of its own.

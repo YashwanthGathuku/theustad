@@ -1,0 +1,37 @@
+{
+  "name": "theustad",
+  "description": "Verify Grok's \"done\" before the turn ends: protected tests, a fixed verifier, and a tamper-evident audit chain for every enrolled repository.",
+  "author": {
+    "name": "Yashwanth Gathuku",
+    "url": "https://github.com/YashwanthGathuku"
+  },
+  "homepage": "https://github.com/YashwanthGathuku/theustad",
+  "repository": "https://github.com/YashwanthGathuku/theustad",
+  "license": "MIT",
+  "keywords": ["verification", "testing", "reward-hacking", "hooks", "audit"],
+  "skills": [],
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh \"$GROK_PLUGIN_ROOT/claude-code/hooks/run-hook.sh\" UserPromptSubmit grok-plugin",
+            "timeout": 3600
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh \"$GROK_PLUGIN_ROOT/claude-code/hooks/run-hook.sh\" Stop grok-plugin",
+            "timeout": 3600
+          }
+        ]
+      }
+    ]
+  }
+}

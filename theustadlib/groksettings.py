@@ -13,6 +13,7 @@ agent can act, and installs no ``SessionStart`` handler at all.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
@@ -20,6 +21,9 @@ from typing import Any, Mapping
 
 
 VENDOR = "grok"
+# TheUstad's Grok Build plugin runs the same handlers from Grok's plugin
+# directory; ``.grok-plugin/plugin.json`` names this vendor.
+PLUGIN_VENDOR = "grok-plugin"
 BASELINE_EVENT = "UserPromptSubmit"
 HOOK_EVENTS = (BASELINE_EVENT, "Stop")
 FILE_NAME = "theustad.json"
@@ -44,6 +48,51 @@ def grok_home(environ: Mapping[str, str] | None = None) -> Path:
 
 def hooks_path(environ: Mapping[str, str] | None = None) -> Path:
     return grok_home(environ) / "hooks" / FILE_NAME
+
+
+def _runs_theustad(root: Path) -> bool:
+    """Whether ``root`` holds TheUstad's Grok plugin manifest."""
+    try:
+        manifest = json.loads(
+            (root / ".grok-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(manifest, dict)
+        and manifest.get("name") == "theustad"
+        and PLUGIN_VENDOR in json.dumps(manifest.get("hooks"))
+    )
+
+
+def plugin_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
+    """Where TheUstad's Grok plugin is installed: the plugins Grok's registry
+    lists, and its user plugin folder, which Grok trusts without asking.
+
+    Whether Grok has it enabled and trusted is Grok's to say:
+    ``grok plugin list`` and ``grok inspect``.
+    """
+    home = grok_home(environ)
+    candidates: list[Path] = []
+    try:
+        registry = json.loads(
+            (home / "installed-plugins" / "registry.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        registry = {}
+    repos = registry.get("repos") if isinstance(registry, dict) else None
+    for entry in (repos or {}).values() if isinstance(repos, dict) else ():
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("path"), str)
+            and "theustad" in (entry.get("plugins") or {})
+        ):
+            candidates.append(Path(entry["path"]))
+    candidates.extend(
+        manifest.parent.parent
+        for manifest in sorted((home / "plugins").glob("*/.grok-plugin/plugin.json"))
+    )
+    return [path for path in candidates if _runs_theustad(path)]
 
 
 def effective_timeout(handler: Mapping[str, Any]) -> float:

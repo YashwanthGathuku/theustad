@@ -8,6 +8,9 @@
 installing TheUstad to every way of using it, step by step: the pull request
 check, hooks for Claude Code, Codex, Copilot, Gemini and Grok, the plugins,
 the wrapper for any agent CLI, the Python API, and your other projects.
+[See it work](docs/EXAMPLES.md) installs the plugin in Claude Code, Codex and
+Grok Build, runs the same two requests in each, and checks the result; it
+also shows what checks Antigravity's work today.
 
 When I use a coding agent, I give it a goal or a prompt to build something. It works for a while and eventually says, “It’s done.” But when I check the work, it is sometimes incomplete or the full test suite is still failing. A completion message is only a claim.
 

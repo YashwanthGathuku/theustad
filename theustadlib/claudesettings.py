@@ -68,6 +68,40 @@ def user_settings_path(environ: Mapping[str, str] | None = None) -> Path:
     return home / ".claude" / "settings.json"
 
 
+def plugin_installs(
+    environ: Mapping[str, str] | None = None,
+) -> list[tuple[Path, bool]]:
+    """TheUstad's Claude Code plugin installs, from Claude Code's own record,
+    each with whether user settings leave it enabled."""
+    settings_path = user_settings_path(environ)
+    try:
+        record = json.loads(
+            (settings_path.parent / "plugins" / "installed_plugins.json").read_text(
+                encoding="utf-8"
+            )
+        )
+    except (OSError, ValueError):
+        return []
+    try:
+        enabled = read_settings(settings_path).get("enabledPlugins")
+    except (OSError, ValueError, UnicodeDecodeError):
+        enabled = None
+    if not isinstance(enabled, dict):
+        enabled = {}
+    plugins = record.get("plugins") if isinstance(record, dict) else None
+    found = []
+    for key, installs in plugins.items() if isinstance(plugins, dict) else ():
+        if not isinstance(key, str) or key.split("@")[0] != "theustad":
+            continue
+        for install in installs if isinstance(installs, list) else ():
+            path = install.get("installPath") if isinstance(install, dict) else None
+            if isinstance(path, str) and (
+                Path(path) / ".claude-plugin" / "plugin.json"
+            ).is_file():
+                found.append((Path(path), enabled.get(key) is not False))
+    return found
+
+
 def in_plugin_cache(path: Path, environ: Mapping[str, str] | None = None) -> bool:
     """Whether ``path`` lives in Claude Code's plugin cache.
 

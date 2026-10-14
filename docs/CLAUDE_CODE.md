@@ -122,6 +122,15 @@ starts, so enrolling or re-enrolling never changes a session already running.
 Run `install-hooks` again, from a clone outside the repository, to fix
 `stale`, `unsafe` or `short`. `unenroll --repo PATH --yes` removes the policy.
 
+It also shows one `CLAUDE_PLUGIN` state, read from Claude Code's own record
+of installed plugins:
+
+- `installed`: the plugin is installed and not disabled; it stands down
+  where `CLAUDE_HOOKS` are installed
+- `disabled`: your settings turn it off; `claude plugin enable
+  theustad@theustad`
+- `not-installed`
+
 ## 3. What a session looks like
 
 | Claude's last message | Verifier | Result |

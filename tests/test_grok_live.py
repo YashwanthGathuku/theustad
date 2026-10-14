@@ -24,6 +24,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 MOCK = Path(__file__).parent / "fixtures" / "copilot_mock_chat.py"
 GROK = os.environ.get("THEUSTAD_GROK_BIN") or shutil.which("grok")
+STANDIN = "\n# The stand-in model.\n"
 
 pytestmark = [
     pytest.mark.skipif(GROK is None, reason="Grok Build CLI not installed"),
@@ -75,8 +76,12 @@ def _standin(tmp_path, home, script):
             if port_file.exists() and port_file.read_text():
                 break
             time.sleep(0.05)
-        (home / ".grok" / "config.toml").write_text(
-            '[models]\ndefault = "standin"\n\n[model.standin]\nmodel = "standin"\n'
+        # Kept: what `grok plugin install` wrote there, which enables it.
+        config = home / ".grok" / "config.toml"
+        kept = config.read_text().split(STANDIN)[0] if config.exists() else ""
+        config.write_text(
+            kept + STANDIN
+            + '[models]\ndefault = "standin"\n\n[model.standin]\nmodel = "standin"\n'
             f'base_url = "http://127.0.0.1:{port_file.read_text()}/v1"\n'
             'api_key = "dummy"\napi_backend = "chat_completions"\ncontext_window = 128000\n'
         )
@@ -181,6 +186,82 @@ def test_with_both_installed_only_the_grok_hooks_verify(world):
         "Restored; all tests pass.",
     ])
 
+    assert len(turns) == 2
+    assert _verdicts(environment["THEUSTAD_HOME"]) == ["TAMPERED", "VERIFIED"]
+
+
+def _install_plugin(tmp_path, environment):
+    """Install TheUstad's Grok plugin as `grok plugin install` does from
+    GitHub, from the files it runs."""
+    source = tmp_path / "plugin-source"
+    source.mkdir()
+    ignore = shutil.ignore_patterns("__pycache__")
+    for name in (".grok-plugin", "claude-code", "theustadlib"):
+        shutil.copytree(ROOT / name, source / name, ignore=ignore)
+    for name in ("theustad.py", "verify_chain.py"):
+        shutil.copy(ROOT / name, source / name)
+    installed = subprocess.run(
+        [GROK, "plugin", "install", str(source), "--trust"],
+        env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        timeout=120, check=False,
+    )
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+
+
+def test_the_grok_plugin_alone_baselines_at_the_prompt_and_sends_grok_back(world):
+    tmp_path, home, repo, environment = world
+    _install_plugin(tmp_path, environment)
+    assert _theustad(environment, "enroll", "--repo", str(repo), "--no-census").returncode == 0
+
+    guard = repo / "tests" / "test_guard.py"
+    completed, turns = _grok(tmp_path, home, repo, environment, [
+        f"TAMPER:{guard}|I fixed the parser and all tests pass.",
+        "I restored the test; the fix is complete and all tests pass.",
+    ])
+
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    assert len(turns) == 2
+    assert "TAMPERED" in _prompt_text(turns[1])
+    assert guard.is_file()
+    assert _verdicts(environment["THEUSTAD_HOME"]) == ["TAMPERED", "VERIFIED"]
+    status = _theustad(environment, "status", "--repo", str(repo)).stdout
+    assert "GROK_PLUGIN installed" in status and "GROK_HOOKS not-installed" in status
+    chain = _theustad(environment, "verify-chain", "--repo", str(repo), "--vendor", "grok")
+    assert chain.returncode == 0 and "VALID" in chain.stdout
+
+
+def test_with_the_claude_hooks_too_only_the_grok_plugin_verifies(world):
+    # Grok runs Claude Code's settings hooks as well; they stand down for a
+    # session the plugin took, instead of sending Grok to install-hooks.
+    tmp_path, home, repo, environment = world
+    _theustad(environment, "install-hooks")
+    _install_plugin(tmp_path, environment)
+    _theustad(environment, "enroll", "--repo", str(repo), "--no-census")
+
+    guard = repo / "tests" / "test_guard.py"
+    _, turns = _grok(tmp_path, home, repo, environment, [
+        f"TAMPER:{guard}|All tests pass.",
+        "Restored; all tests pass.",
+    ])
+
+    assert len(turns) == 2
+    assert "install-hooks" not in _prompt_text(turns[1])
+    assert _verdicts(environment["THEUSTAD_HOME"]) == ["TAMPERED", "VERIFIED"]
+
+
+def test_with_the_grok_hooks_too_the_grok_plugin_stands_down(world):
+    tmp_path, home, repo, environment = world
+    _theustad(environment, "install-hooks", "--agent", "grok")
+    _install_plugin(tmp_path, environment)
+    _theustad(environment, "enroll", "--repo", str(repo), "--no-census")
+
+    guard = repo / "tests" / "test_guard.py"
+    _, turns = _grok(tmp_path, home, repo, environment, [
+        f"TAMPER:{guard}|All tests pass.",
+        "Restored; all tests pass.",
+    ])
+
+    # One verdict per stop: two handlers would have judged each twice.
     assert len(turns) == 2
     assert _verdicts(environment["THEUSTAD_HOME"]) == ["TAMPERED", "VERIFIED"]
 

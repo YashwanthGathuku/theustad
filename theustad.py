@@ -822,6 +822,40 @@ def _grok_hook_status(
     return f"GROK_HOOKS {state} {path}", installed
 
 
+def _claude_plugin_status() -> str:
+    """The CLAUDE_PLUGIN status line: TheUstad's Claude Code plugin."""
+    try:
+        found = claudesettings.plugin_installs()
+    except ValueError:
+        return "CLAUDE_PLUGIN unknown (no home directory; set CLAUDE_CONFIG_DIR)"
+    if not found:
+        return "CLAUDE_PLUGIN not-installed"
+    enabled = [path for path, on in found if on]
+    if not enabled:
+        return (
+            f"CLAUDE_PLUGIN disabled {found[0][0]} "
+            "(claude plugin enable theustad@theustad)"
+        )
+    return (
+        f"CLAUDE_PLUGIN installed {enabled[0]} (it stands down where CLAUDE_HOOKS "
+        "are installed)"
+    )
+
+
+def _grok_plugin_status() -> str:
+    """The GROK_PLUGIN status line: where TheUstad's Grok plugin is installed."""
+    try:
+        found = groksettings.plugin_paths()
+    except ValueError:
+        return "GROK_PLUGIN unknown (no home directory; set GROK_HOME)"
+    if not found:
+        return "GROK_PLUGIN not-installed"
+    return (
+        f"GROK_PLUGIN installed {found[0]} (it stands down where GROK_HOOKS "
+        "are installed; `grok inspect` shows whether Grok trusts and runs it)"
+    )
+
+
 def _gemini_hook_names(installed: Mapping[str, list[dict[str, Any]]] | None) -> set[str]:
     """What Gemini CLI calls TheUstad's handlers: a handler's name, else its command."""
     return {
@@ -1103,10 +1137,12 @@ def _status(args: argparse.Namespace) -> int:
         _console_output(f"CLAUDE_HOOKS short {settings_path} {detail}")
     else:
         _console_output(f"CLAUDE_HOOKS {hooks} {settings_path}")
+    _console_output(_claude_plugin_status())
     _console_output(_codex_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_copilot_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_gemini_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_grok_hook_status(policy.repo, policy.hook_timeout)[0])
+    _console_output(_grok_plugin_status())
     # Grok holds a prompt back without a word in prompt mode, so the reason
     # has to be findable here.
     unclosed = enrollment.live_sessions(groksettings.VENDOR, policy.repo)

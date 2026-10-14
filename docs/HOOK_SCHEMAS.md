@@ -256,6 +256,15 @@ same payload. TheUstad installs `UserPromptSubmit` and `Stop` handlers in
 - Hooks run through `sh -c` with `GROK_HOOK_EVENT`, `GROK_SESSION_ID`,
   `GROK_WORKSPACE_ROOT` and `CLAUDE_PROJECT_DIR` set; `timeout` is in seconds
   and 3600 is honoured.
+- A plugin's hooks receive the same envelope. Grok reads
+  `.grok-plugin/plugin.json` before `.claude-plugin/plugin.json`, copies an
+  installed plugin under `$GROK_HOME/installed-plugins/`, enables it in
+  `config.toml`, and runs its hooks only once the plugin is trusted
+  (`grok plugin install ... --trust`). They also get `GROK_PLUGIN_ROOT` and
+  `GROK_PLUGIN_DATA`, with `CLAUDE_PLUGIN_ROOT` and `CLAUDE_PLUGIN_DATA` as
+  aliases, and `GROK_HOOK_NAME` naming the plugin. Grok skips a handler that
+  sets Claude Code's `args` or `if`, so the Claude Code plugin's hooks never
+  run under Grok.
 
 Fixtures: `tests/fixtures/hooks/grok/session_start.json`,
 `user_prompt_submit.json`, `stop.json` and `stop_session_end.json`, with

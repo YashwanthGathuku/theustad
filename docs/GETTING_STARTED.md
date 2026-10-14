@@ -7,13 +7,15 @@ edits or deletes, runs your test command, and only says `VERIFIED` when the
 agent claims to be finished **and** the untouched tests pass. Every step goes
 into a SHA-256 audit chain.
 
-This guide takes you from nothing to a working setup, step by step:
+This guide takes you from nothing to a working setup, step by step. To
+see it work first, [See it work](EXAMPLES.md) runs one trial project through
+Claude Code, Codex, Grok Build and Antigravity.
 
 1. [Install TheUstad](#1-install-theustad) (once per machine)
 2. [Choose how to use it](#2-choose-how-to-use-it)
 3. [Pull request check](#3-pull-request-check) (GitHub Action)
 4. [Hooks inside your agent](#4-hooks-inside-your-agent) (Claude Code, Codex, Copilot, Gemini, Grok)
-5. [Plugins](#5-plugins) (Claude Code plugin, Codex plugin)
+5. [Plugins](#5-plugins) (Claude Code, Codex, Grok Build)
 6. [Wrapper: TheUstad runs your agent](#6-wrapper-theustad-runs-your-agent) (any agent CLI)
 7. [Python API: your program runs your agent](#7-python-api-your-program-runs-your-agent)
 8. [Using TheUstad in your other projects](#8-using-theustad-in-your-other-projects)
@@ -75,7 +77,7 @@ theustad ci --help     # the pull request check
 |---|---|---|---|
 | [Pull request check](#3-pull-request-check) | when its change reaches a pull request | any agent, or a person | Strongest for teams: the change cannot edit its own judge |
 | [Hooks](#4-hooks-inside-your-agent) | every time the agent tries to stop | Claude Code, Codex CLI, Copilot CLI, Gemini CLI, Grok Build | Automatic while you work |
-| [Plugins](#5-plugins) | like hooks (Claude Code), or as a protected child task (Codex) | Claude Code, Codex | Nothing to wire by hand |
+| [Plugins](#5-plugins) | like hooks (Claude Code, Grok Build), or as a protected child task (Codex) | Claude Code, Codex, Grok Build | Nothing to wire by hand |
 | [Wrapper](#6-wrapper-theustad-runs-your-agent) | after each run of the agent, which TheUstad starts and resumes | Claude Code, Codex, Copilot, Gemini, Grok, or any CLI | Strongest single-run boundary: TheUstad owns the agent process |
 | [Python API](#7-python-api-your-program-runs-your-agent) | whenever your code calls `check()` | any agent your program drives | For orchestrators and custom tools |
 
@@ -252,7 +254,8 @@ with an installed `theustad` or with the plugin's own copy, whose path
 `/theustad:status` prints.
 
 **Step 3.** Start a new Claude Code session in the project and run
-`/theustad:status`.
+`/theustad:status`. From your terminal, `theustad status --repo ...` shows
+`CLAUDE_PLUGIN installed`.
 
 The plugin's hooks run the first `python3` on your `PATH` that lies outside
 the project, so Python 3.10+ must be installed outside it. If you also
@@ -293,6 +296,23 @@ $theustad:audit Verify the exact absolute AUDIT_LOG path emitted by the complete
 
 `$theustad:doctor` must end with `THEUSTAD_DOCTOR_OK`. To install from a
 clone instead, or on WSL 2, see the [plugin guide](PLUGIN_GUIDE.md).
+
+### Grok Build plugin
+
+The plugin gives Grok Build TheUstad's Grok hooks without editing your
+settings:
+
+```bash
+grok plugin install YashwanthGathuku/theustad --trust
+grok inspect      # Hooks: inline  plugin: theustad
+```
+
+`--trust` lets Grok run the plugin's hooks; without it Grok installs nothing.
+Then enroll each project as in [section 4, step 2](#4-hooks-inside-your-agent),
+and `theustad status` shows `GROK_PLUGIN installed`. Its hooks run the first
+`python3` on your `PATH` outside the project, as the Claude Code plugin's
+do. If you also installed `theustad install-hooks --agent grok`, the plugin
+stands down for those. Details: [Grok Build](GROK.md).
 
 ## 6. Wrapper: TheUstad runs your agent
 
@@ -495,6 +515,8 @@ It prints `FALSIFIED -> TAMPERED -> VERIFIED`.
 | `THEUSTAD_WARNING ... no protected inputs matched` | Nothing protects the tests | Point `--protect` / `--protect-add` at them |
 | `... census changed protected files` | The tests write into protected paths | Have them write elsewhere, or leave those files out of `--protect` |
 | Every Stop says `FALSIFIED`, `No module named pytest` | The verifier's Python lacks pytest or the project | Enroll with the project's own interpreter as `--verifier` |
+| `CLAUDE_PLUGIN disabled` | Claude Code has the plugin turned off | `claude plugin enable theustad@theustad` |
+| `GROK_PLUGIN installed`, but `grok inspect` lists no `plugin: theustad` hook | Grok has not enabled or trusted it | `grok plugin install YashwanthGathuku/theustad --trust` again, or `grok plugin enable theustad` |
 | `TAMPERED` though the agent touched no test | Something wrote into a protected path, such as a generated file under `tests/` | See the line above, or protect less |
 | Claude Code: `isn't a marketplace` or `Marketplace file not found ... marketplace.json` | The branch it read has no `.claude-plugin/marketplace.json` | Add the marketplace at a branch or tag that has one: `YashwanthGathuku/theustad@<branch-or-tag>` |
 | Codex: `plugin list` shows no `theustad` after `marketplace add` | `list` shows installed plugins only | `codex plugin add theustad@theustad` |
@@ -508,6 +530,7 @@ claude plugin uninstall theustad@theustad   # the Claude Code plugin
 claude plugin marketplace remove theustad
 codex plugin remove theustad@theustad       # the Codex plugin (theustad@personal from a clone)
 codex plugin marketplace remove theustad
+grok plugin uninstall theustad              # the Grok Build plugin
 rm -rf ~/.local/share/theustad/venv         # the pip install
 rm -rf ~/.theustad                          # policies, snapshots and audit chains
 ```

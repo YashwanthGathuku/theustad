@@ -61,7 +61,8 @@ def test_declared_hooks_route_through_the_plugin_vendor(event):
     assert handler["args"] == ["${CLAUDE_PLUGIN_ROOT}/claude-code/hooks/run-hook.sh", event]
     assert handler["timeout"] == claudesettings.HANDLER_TIMEOUT
     launcher = LAUNCHER.read_text(encoding="utf-8")
-    assert f'theustad.py" hook {claudesettings.PLUGIN_VENDOR} "$event"' in launcher
+    assert f'host="${{2:-{claudesettings.PLUGIN_VENDOR}}}"' in launcher
+    assert 'theustad.py" hook "$host" "$event"' in launcher
 
 
 def _tools(tmp_path):
@@ -276,3 +277,33 @@ def test_claude_code_accepts_the_manifests():
         )
         assert completed.returncode == 0, completed.stdout + completed.stderr
         assert "Validation passed" in completed.stdout
+
+
+@pytest.mark.parametrize("enabled", [None, True, False])
+def test_status_reports_the_plugin_from_claude_codes_own_record(tmp_path, enabled):
+    # Recorded from Claude Code 2.1.296: installs in plugins/installed_plugins.json,
+    # and the switch in settings.json's enabledPlugins.
+    config = tmp_path / "claude"
+    install = config / "plugins" / "cache" / "theustad" / "theustad" / "236ba80f0129"
+    (install / ".claude-plugin").mkdir(parents=True)
+    shutil.copy(ROOT / ".claude-plugin" / "plugin.json", install / ".claude-plugin" / "plugin.json")
+    repo = _enrolled_repo(tmp_path)
+    environment = {
+        **os.environ, "CLAUDE_CONFIG_DIR": str(config), "THEUSTAD_HOME": str(tmp_path / "external"),
+    }
+    status = [sys.executable, str(ROOT / "theustad.py"), "status", "--repo", str(repo)]
+
+    before = subprocess.run(status, capture_output=True, text=True, env=environment, check=False)
+    (config / "plugins" / "installed_plugins.json").write_text(json.dumps({
+        "version": 2,
+        "plugins": {"theustad@theustad": [{"scope": "user", "installPath": str(install)}]},
+    }))
+    if enabled is not None:
+        (config / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"theustad@theustad": enabled}})
+        )
+    after = subprocess.run(status, capture_output=True, text=True, env=environment, check=False)
+
+    assert "CLAUDE_PLUGIN not-installed" in before.stdout
+    state = "disabled" if enabled is False else "installed"
+    assert f"CLAUDE_PLUGIN {state} {install}" in after.stdout

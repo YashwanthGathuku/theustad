@@ -22,6 +22,16 @@ search_path="${PATH:-}"
 PATH=/usr/bin:/bin
 
 event="${1:-}"
+# The host whose plugin runs this: Claude Code's, or Grok Build's, whose
+# manifest passes grok-plugin.  Either sets CLAUDE_PROJECT_DIR.
+host="${2:-claude-plugin}"
+case $host in
+  claude-plugin|grok-plugin) ;;
+  *)
+    echo "TheUstad: unknown plugin host $host; the hook did not run." >&2
+    exit 2
+    ;;
+esac
 plugin_root=$(cd -P "$(dirname "$0")/../.." && pwd -P) || exit 2
 
 # The project, and the outermost directory around it that holds a .git: the
@@ -82,4 +92,4 @@ PATH=$search_path
 export PATH
 # -E and -s, as for every installed hook: a PYTHONPATH into the repository
 # would otherwise let it shadow a module TheUstad imports.
-exec "$python" -E -s "$plugin_root/theustad.py" hook claude-plugin "$event"
+exec "$python" -E -s "$plugin_root/theustad.py" hook "$host" "$event"

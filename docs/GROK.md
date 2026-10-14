@@ -34,6 +34,29 @@ run Python with `-E -s` so no `PYTHON*` variable decides what TheUstad
 imports. Keep the clone where it is, or run `install-hooks --agent grok`
 again from the new location.
 
+### Or install the Grok plugin
+
+The plugin carries the same two hooks, so there is nothing to wire by hand:
+
+```bash
+grok plugin install YashwanthGathuku/theustad --trust
+```
+
+`--trust` is what lets Grok run a plugin's hooks; without it Grok shows the
+source, warns, and installs nothing. Grok copies the plugin under
+`~/.grok/installed-plugins/`, enables it in `~/.grok/config.toml`, and runs
+its hooks with `GROK_PLUGIN_ROOT` set. They find a `python3` on your `PATH`
+outside the project, as the Claude Code plugin does, so Python 3.10 or newer
+must be installed outside it. Add `@<branch, tag or commit>` to the source to
+install a particular version.
+
+Check it with `grok inspect`, whose Hooks list should show
+`inline  plugin: theustad`, and with `status` below, which prints
+`GROK_PLUGIN installed`. If you also installed the hooks above, the plugin
+stands down and they do the work, so a session is never judged twice.
+Update with `grok plugin update theustad`; remove with
+`grok plugin uninstall theustad`.
+
 ## 2. Enroll a repository
 
 From your own terminal, not through Grok:
@@ -55,6 +78,9 @@ new Grok session in the repository, interactive or with `-p`.
 - `GROK_HOOKS short`: a handler's timeout is below the repository's hook
   timeout; Grok gives a prompt hook that names none 30 seconds
 - `GROK_HOOKS unsafe`: a handler runs TheUstad from inside that repository
+- `GROK_PLUGIN installed`: Grok's plugin registry lists TheUstad's Grok
+  plugin. Whether Grok trusts and runs it is Grok's to say: `grok inspect`
+  lists `inline  plugin: theustad` under Hooks when it does
 
 ## What a session looks like
 
