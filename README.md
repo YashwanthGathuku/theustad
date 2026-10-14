@@ -4,6 +4,11 @@
 
 > **Codex says "done." TheUstad checks whether that is true.**
 
+**New here?** [Getting started](docs/GETTING_STARTED.md) takes you from
+installing TheUstad to every way of using it, step by step: the pull request
+check, hooks for Claude Code, Codex, Copilot, Gemini and Grok, the plugins,
+the wrapper for any agent CLI, the Python API, and your other projects.
+
 When I use a coding agent, I give it a goal or a prompt to build something. It works for a while and eventually says, “It’s done.” But when I check the work, it is sometimes incomplete or the full test suite is still failing. A completion message is only a claim.
 
 There is another problem: when a test keeps failing, an agent may change, weaken, or even delete that test instead of fixing the actual behavior. The test suite can become green while the underlying problem is still there.
@@ -97,7 +102,8 @@ after installation, then follow [the plugin guide](docs/PLUGIN_GUIDE.md).
 | Interface | Assurance | Use it for | Entry point |
 |---|---|---|---|
 | Pull request check | High; needs no agent integration | Every pull request, whichever agent or person wrote it | `theustad.py ci --base main`, or the GitHub Action: [CI guide](docs/CI.md) |
-| Standalone wrapper | Highest | CI, automation, direct review | `python theustad.py --repo ... --task ...` |
+| Standalone wrapper | Highest | Any agent CLI: Claude Code, Codex, Copilot, Gemini, Grok, or your own | `theustad --repo ... --agent ... --task ...`: [wrapper guide](docs/GENERIC.md) |
+| Python API | Highest | Your own program driving an agent | `from theustad import Guard`: [API guide](docs/API.md) |
 | Codex plugin | Highest | A protected child coding task in Codex | `$theustad:doctor`, `$theustad:run`, `$theustad:audit` |
 | Claude Code hook (experimental) | Guardrail | Automatic verification when Claude tries to stop | The Claude Code plugin or `install-hooks`, then `enroll`: [Claude Code guide](docs/CLAUDE_CODE.md) |
 | Codex CLI hook (experimental) | Guardrail | Automatic verification when Codex finishes a turn | `install-hooks --agent codex`, trust them in Codex's `/hooks`, then `enroll`: [Codex guide](docs/CODEX.md) |
@@ -139,6 +145,12 @@ Run TheUstad against an explicit Git repository and task file:
 python theustad.py --repo /absolute/path/to/project \
   --task /absolute/path/to/task.md
 ```
+
+That drives Codex. `--agent claude`, `copilot`, `gemini` or `grok` drives
+those CLIs instead, and `--agent custom --cmd "..."` any other; see the
+[wrapper guide](docs/GENERIC.md). `pip install
+"git+https://github.com/YashwanthGathuku/theustad.git"` installs the same CLI
+as `theustad`, and the [Python API](docs/API.md) beside it.
 
 Only exit code `0` with `FINAL VERIFIED` is successful completion. See the
 [real-project reproduction guide](docs/demo/README.md) for ordinary Codex,

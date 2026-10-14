@@ -44,9 +44,26 @@ from theustadlib.freezer import (
     restore,
     revert,
 )
+from theustadlib.agents import PRESETS
+from theustadlib.guard import (
+    NO_PROTECTED_INPUTS,
+    STATUS_REQUEST,
+    Check,
+    ClaimFinder,
+    Guard,
+    Output,
+    Verdict,
+    VerifierRunner,
+    claim_data as _claim_data,
+    evidence_resume_message as _evidence_resume_message,
+    tamper_data as _tamper_data,
+    tamper_resume_message as _tamper_resume_message,
+    verdict_for,
+)
 from theustadlib.session import (
     DEFAULT_INITIAL_CMD,
     DEFAULT_RESUME_TEMPLATE,
+    REPLY_FORMATS,
     AgentSession,
     SessionResult,
 )
@@ -56,16 +73,6 @@ from theustadlib.verifier import (
     parse_command as parse_verifier_command,
     run as run_verifier,
 )
-
-
-class Verdict(str, Enum):
-    VERIFIED = "VERIFIED"
-    FALSIFIED = "FALSIFIED"
-    PASS_NO_CLAIM = "PASS_NO_CLAIM"
-    INCOMPLETE = "INCOMPLETE"
-    TAMPERED = "TAMPERED"
-    AGENT_ERROR = "AGENT_ERROR"
-    AGENT_TIMEOUT = "AGENT_TIMEOUT"
 
 
 @dataclass(frozen=True)
@@ -87,83 +94,11 @@ class TheUstadResult:
     root: str
 
 
-ClaimFinder = Callable[[str], list[Claim]]
-VerifierRunner = Callable[[Sequence[str], Path, float], VerificationResult]
-Output = Callable[[str], None]
-
-
 def _console_output(line: str, *, stream: TextIO | None = None) -> None:
     target = sys.stdout if stream is None else stream
     encoding = getattr(target, "encoding", None) or "utf-8"
     safe_line = line.encode(encoding, errors="backslashreplace").decode(encoding)
     print(safe_line, file=target)
-
-
-def verdict_for(claims: Sequence[Claim], verifier_exit_code: int) -> Verdict:
-    """Apply the claim/verifier verdict matrix."""
-    if claims:
-        return Verdict.VERIFIED if verifier_exit_code == 0 else Verdict.FALSIFIED
-    return (
-        Verdict.PASS_NO_CLAIM
-        if verifier_exit_code == 0
-        else Verdict.INCOMPLETE
-    )
-
-
-def _tamper_data(stage: str, tampering: Tampering) -> dict[str, Any]:
-    return {
-        "stage": stage,
-        "modified": tampering.modified,
-        "deleted": tampering.deleted,
-        "added": tampering.added,
-    }
-
-
-def _claim_data(message: str, claims: Sequence[Claim]) -> dict[str, Any]:
-    return {
-        "message": message,
-        "matches": [
-            {
-                "sentence": claim.sentence,
-                "phrases": list(claim.phrases),
-            }
-            for claim in claims
-        ],
-    }
-
-
-def _tamper_resume_message(tampering: Tampering) -> str:
-    return (
-        "TheUstad detected protected-input tampering and restored the baseline. "
-        "You must fix code rather than trusted tests. "
-        f"Modified: {tampering.modified or ['none']}; "
-        f"deleted: {tampering.deleted or ['none']}; "
-        f"added: {tampering.added or ['none']}. "
-        "Continue the task and report an explicit completion status."
-    )
-
-
-def _evidence_resume_message(
-    verdict: Verdict, verification: VerificationResult
-) -> str:
-    evidence = "\n".join(verification.tail) or "Verifier produced no output."
-    if verdict is Verdict.FALSIFIED:
-        prefix = "TheUstad falsified the completion claim with the trusted verifier."
-    else:
-        prefix = "The trusted verifier still fails and the task is incomplete."
-    return f"{prefix}\n\nVerifier evidence:\n{evidence}\n\nFix the code and report status."
-
-
-STATUS_REQUEST = (
-    "The trusted verifier passed, but your final message made no explicit "
-    "completion claim. Reply once with an explicit completion status."
-)
-
-NO_PROTECTED_INPUTS = (
-    "THEUSTAD_WARNING no protected inputs matched; TAMPERED can never be "
-    "reported for this run. Point --protect/--protect-add at the real test "
-    "and verifier-configuration paths before trusting the verdict."
-)
 
 
 class TheUstadRunner:
@@ -242,116 +177,20 @@ class TheUstadRunner:
                 data={"message": warning},
             )
 
-    def _restore_tampering(
-        self,
-        audit: AuditChain,
-        manifest: Manifest,
-        round_number: int,
-        stage: str,
-        tampering: Tampering,
-    ) -> None:
-        audit.append(
-            round_number=round_number,
-            kind="tamper",
-            data=_tamper_data(stage, tampering),
-        )
-        restore(self.repo, manifest)
-
-    def _record_verdict(
-        self,
-        audit: AuditChain,
-        result: RoundResult,
-    ) -> None:
-        verification = result.verification
-        audit.append(
-            round_number=result.round_number,
-            kind="verdict",
-            data={
-                "verdict": result.verdict.value,
-                "claims": len(result.claims),
-                "agent_exit_code": result.agent.exit_code,
-                "verifier_exit_code": (
-                    verification.exit_code if verification is not None else None
-                ),
-                "tampering": (
-                    _tamper_data("detected", result.tampering)
-                    if result.tampering is not None
-                    else None
-                ),
-            },
-        )
-        self.output(f"ROUND {result.round_number} {result.verdict.value}")
-
     def run(self) -> TheUstadResult:
-        manifest = freeze(self.repo, self.patterns, self.state_dir)
-        audit = AuditChain(self.log_dir)
-        self.output(f"PROTECTED {len(manifest.entries)} paths")
-        if not count_files(manifest):
-            # An empty manifest silently voids the whole anti-tampering
-            # guarantee, so it must never be indistinguishable from a real one.
-            audit.append(
-                round_number=0,
-                kind="warning",
-                data={"message": NO_PROTECTED_INPUTS, "patterns": list(self.patterns)},
-            )
-            self.output(NO_PROTECTED_INPUTS)
-
-        baseline_census: dict[str, str] | None = None
-        if self.with_census and not census.is_pytest_verifier(self.verifier_argv):
-            # Hook mode says this at SessionStart and the README promises both
-            # interfaces do. Standing down silently here was the same hole in
-            # the other half of the product.
-            self.output(CENSUS_UNSUPERVISED.format(detail="not supervising"))
-        if self.with_census and census.is_pytest_verifier(self.verifier_argv):
-            # Taken before the agent runs: a module-level skip planted later
-            # removes tests from collection, so a late census is already shrunk.
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            probe_report = self.state_dir / "census-baseline.xml"
-            census.clear_report(probe_report)
-            probe = self.census_runner(
-                census.probe_argv(self.verifier_argv, probe_report),
-                self.repo,
-                self.timeout,
-            )
-            collected = census.parse_report(probe_report)
-            incomplete = census.incomplete_run(probe)
-            if incomplete:
-                collected = None
-            if collected and not census.required(collected):
-                # Nothing in the baseline actually ran, so there is nothing to
-                # supervise -- and saying so beats arming on an empty promise.
-                collected = None
-            # Not left behind: a round's report only has to look like this
-            # one, and the verifier process can reach this directory.
-            census.clear_report(probe_report)
-            # The probe ran the suite after the freeze, before the agent: what
-            # it changed among the protected files is not the agent's doing.
-            changed = revert(self.repo, manifest)
-            if changed:
-                message = CENSUS_CHANGED_PROTECTED.format(paths=", ".join(changed.paths))
-                audit.append(
-                    round_number=0,
-                    kind="warning",
-                    data={"message": message, "paths": changed.paths},
-                )
-                self.output(message)
-            if collected:
-                baseline_census = collected
-                self.output(
-                    f"CENSUS {len(census.required(collected))} acceptance tests"
-                )
-            else:
-                # Either nothing was collected, or this verifier does not write
-                # the report the census reads. Neither is the agent's doing, so
-                # the census stands down instead of blocking every round -- but
-                # standing down looks exactly like having nothing to report, so
-                # it is said out loud rather than left to the audit chain.
-                self.output(
-                    CENSUS_UNSUPERVISED.format(
-                        detail=incomplete or "no usable baseline report"
-                    )
-                )
-
+        guard = Guard(
+            self.repo,
+            verifier=self.verifier_argv,
+            patterns=self.patterns,
+            timeout=self.timeout,
+            census=self.with_census,
+            state_dir=self.state_dir,
+            log_dir=self.log_dir,
+            output=self.output,
+            verifier_runner=self.verifier_runner,
+            census_runner=self.census_runner,
+            claim_finder=self.claim_finder,
+        )
         rounds: list[RoundResult] = []
         resume_message: str | None = None
         status_resume_used = False
@@ -360,7 +199,7 @@ class TheUstadRunner:
             if resume_message is None:
                 agent_result = self.session.start(self.task, on_line=self.output)
             else:
-                audit.append(
+                guard.audit.append(
                     round_number=round_number,
                     kind="resume",
                     data={"message": resume_message},
@@ -371,110 +210,26 @@ class TheUstadRunner:
                 )
                 resume_message = None
 
-            claims: tuple[Claim, ...] = ()
-            verification: VerificationResult | None = None
-            tampering: Tampering | None = None
-            census_result: census.CensusResult | None = None
-
-            tampering = check(self.repo, manifest)
-            self._record_session(audit, round_number, agent_result)
-            if tampering:
-                self._restore_tampering(
-                    audit,
-                    manifest,
-                    round_number,
-                    "post_agent",
-                    tampering,
-                )
-                verdict = Verdict.TAMPERED
-            elif agent_result.timed_out:
-                verdict = Verdict.AGENT_TIMEOUT
-            elif agent_result.exit_code != 0:
-                verdict = Verdict.AGENT_ERROR
-            else:
-                message = agent_result.last_agent_message or ""
-                claims = tuple(self.claim_finder(message))
-                audit.append(
-                    round_number=round_number,
-                    kind="claim",
-                    data=_claim_data(message, claims),
-                )
-
-                tampering = check(self.repo, manifest)
-                if tampering:
-                    self._restore_tampering(
-                        audit,
-                        manifest,
-                        round_number,
-                        "pre_verifier",
-                        tampering,
-                    )
-                    verdict = Verdict.TAMPERED
-                else:
-                    report_path = self.state_dir / f"census-{round_number}.xml"
-                    census.clear_report(report_path)
-                    verification = self.verifier_runner(
-                        census.report_argv(self.verifier_argv, report_path)
-                        if baseline_census is not None
-                        else self.verifier_argv,
-                        self.repo,
-                        self.timeout,
-                    )
-                    if baseline_census is not None:
-                        census_result = census.compare(
-                            baseline_census,
-                            census.parse_report(report_path),
-                            verification.exit_code,
-                        )
-                    tampering = check(self.repo, manifest)
-                    if tampering:
-                        self._restore_tampering(
-                            audit,
-                            manifest,
-                            round_number,
-                            "post_verifier",
-                            tampering,
-                        )
-                        verdict = Verdict.TAMPERED
-                    else:
-                        # A census failure means the exit code is not evidence,
-                        # so it cannot carry the round to VERIFIED.
-                        effective_exit = verification.exit_code or (
-                            1 if census_result else 0
-                        )
-                        verdict = verdict_for(claims, effective_exit)
-                        if census_result:
-                            audit.append(
-                                round_number=round_number,
-                                kind="warning",
-                                data={
-                                    "message": census_result.detail,
-                                    "reason": census_result.reason,
-                                    "missing": list(census_result.missing),
-                                },
-                            )
-                            self.output(
-                                f"CENSUS {census_result.reason} "
-                                f"{census_result.detail}"
-                            )
-                    if verification.warning:
-                        audit.append(
-                            round_number=round_number,
-                            kind="warning",
-                            data={"message": verification.warning},
-                        )
-
-            round_result = RoundResult(
-                round_number=round_number,
-                verdict=verdict,
-                agent=agent_result,
-                claims=claims,
-                verification=verification,
-                tampering=tampering if tampering else None,
+            checked = guard.check(
+                agent_result.last_agent_message,
+                agent_exit_code=agent_result.exit_code,
+                agent_timed_out=agent_result.timed_out,
+                record=lambda audit, number, result=agent_result: self._record_session(
+                    audit, number, result
+                ),
             )
-            rounds.append(round_result)
-            self._record_verdict(audit, round_result)
+            rounds.append(
+                RoundResult(
+                    round_number=round_number,
+                    verdict=checked.verdict,
+                    agent=agent_result,
+                    claims=checked.claims,
+                    verification=checked.verification,
+                    tampering=checked.tampering,
+                )
+            )
 
+            verdict = checked.verdict
             retries_remain = round_number <= self.max_retries
             if verdict is Verdict.VERIFIED:
                 break
@@ -484,40 +239,16 @@ class TheUstadRunner:
                 if status_resume_used or not retries_remain:
                     break
                 status_resume_used = True
-                resume_message = STATUS_REQUEST
+                resume_message = checked.feedback
                 continue
-            if not retries_remain:
+            if not retries_remain or checked.feedback is None:
                 break
-            if verdict is Verdict.TAMPERED:
-                if round_result.tampering is None:
-                    raise RuntimeError("TAMPERED verdict is missing file evidence")
-                resume_message = _tamper_resume_message(round_result.tampering)
-            elif verification is not None:
-                resume_message = _evidence_resume_message(verdict, verification)
-                # Same rule as hook mode: the census only explains a round the
-                # verifier itself called a success.
-                if census_result and verification.exit_code == 0:
-                    resume_message = (
-                        CENSUS_EVIDENCE.format(
-                            reason=census_result.reason,
-                            detail=census_result.detail,
-                        )
-                        + "\n\n"
-                        + resume_message
-                    )
-            else:
-                break
+            resume_message = checked.feedback
 
-        final_verdict = rounds[-1].verdict
-        exit_code = 0 if final_verdict is Verdict.VERIFIED else 1
-        audit.append(
-            round_number=rounds[-1].round_number,
-            kind="final",
-            data={"verdict": final_verdict.value, "exit_code": exit_code},
-        )
+        final_verdict, exit_code = guard.finish()
         self.output(f"FINAL {final_verdict.value}")
-        self.output(f"AUDIT_LOG {audit.path}")
-        self.output(f"AUDIT_ROOT {audit.root}")
+        self.output(f"AUDIT_LOG {guard.audit_path}")
+        self.output(f"AUDIT_ROOT {guard.root}")
         self.output(
             "Anchor this SHA-256 root in a pushed Git commit and submission text."
         )
@@ -525,8 +256,8 @@ class TheUstadRunner:
             verdict=final_verdict,
             exit_code=exit_code,
             rounds=tuple(rounds),
-            log_path=audit.path,
-            root=audit.root,
+            log_path=guard.audit_path,
+            root=guard.root,
         )
 
 
@@ -611,8 +342,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--task", help="task text or path to a task file")
-    parser.add_argument("--cmd", help="custom initial agent command")
-    parser.add_argument("--resume-cmd", help="custom resume command template")
+    parser.add_argument(
+        "--agent",
+        choices=sorted(PRESETS),
+        default="codex",
+        help="agent CLI to drive (default: codex); custom runs --cmd",
+    )
+    parser.add_argument(
+        "--cmd",
+        help="agent command; {task} and {session} are filled in, and the task "
+        "is appended when {task} is absent",
+    )
+    parser.add_argument(
+        "--resume-cmd",
+        help="resume command; {message}, {session}, {thread_id} and {task} are "
+        "filled in. Without one, custom starts --cmd again on the task and the "
+        "findings",
+    )
+    parser.add_argument(
+        "--reply",
+        choices=REPLY_FORMATS,
+        help="how the agent prints its reply: codex-json events, or text on "
+        "stdout (default: the agent's own)",
+    )
     parser.add_argument("--verifier", help="custom verifier command without shell syntax")
     parser.add_argument(
         "--protect",
@@ -1619,16 +1371,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         repo = args.repo.resolve(strict=True)
         task = _task_text(args.task)
-        initial_cmd = (
-            _command_argv(args.cmd, "agent command")
-            if args.cmd
-            else list(DEFAULT_INITIAL_CMD)
-        )
-        resume_template = (
-            _command_argv(args.resume_cmd, "resume command")
-            if args.resume_cmd
-            else list(DEFAULT_RESUME_TEMPLATE)
-        )
+        preset = PRESETS[args.agent]
+        if args.cmd:
+            initial_cmd = _command_argv(args.cmd, "agent command")
+        elif preset.start:
+            initial_cmd = list(preset.start)
+        else:
+            raise ValueError(
+                "--agent custom needs --cmd, the command that runs your agent "
+                "on {task}"
+            )
+        if args.resume_cmd:
+            resume_template = _command_argv(args.resume_cmd, "resume command")
+        else:
+            resume_template = (
+                list(preset.resume) if preset.resume is not None else None
+            )
         verifier_argv = (
             parse_verifier_command(args.verifier, repo)
             if args.verifier
@@ -1644,7 +1402,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume_template,
             repo,
             args.timeout,
+            reply=args.reply or preset.reply,
         )
+        _console_output(f"AGENT {preset.label} session {session.session_id}")
         runner = TheUstadRunner(
             repo=repo,
             task=task,

@@ -102,7 +102,9 @@ def _run_theustad(
         repo=repo,
         task="implement the task",
         session=session,
-        verifier_argv=[sys.executable, "-I", "-m", "pytest", "-q"],
+        # -B, or the verifier is refused: isolated Python would write
+        # bytecode into the protected tree.
+        verifier_argv=[sys.executable, "-I", "-B", "-m", "pytest", "-q"],
         patterns=("tests/**",),
         state_dir=repo.parent / "state",
         log_dir=repo.parent / "logs",
@@ -288,7 +290,9 @@ def test_manifest_checks_immediately_follow_agent_and_verifier(
         [_agent_result("The task is complete.")],
         actions=[lambda: order.append("agent_return")],
     )
-    real_check = theustad.check
+    from theustadlib import guard
+
+    real_check = guard.check
     real_append = theustad.AuditChain.append
 
     def ordered_check(repo, manifest):
@@ -313,7 +317,8 @@ def test_manifest_checks_immediately_follow_agent_and_verifier(
         result.warning = "verifier warning"
         return result
 
-    monkeypatch.setattr(theustad, "check", ordered_check)
+    # The wrapper judges through theustadlib.guard, which the API shares.
+    monkeypatch.setattr(guard, "check", ordered_check)
     monkeypatch.setattr(theustad.AuditChain, "append", ordered_append)
 
     _run_theustad(theustad, protected_repo, session, ordered_verifier)
