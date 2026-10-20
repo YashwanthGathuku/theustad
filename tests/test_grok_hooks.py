@@ -276,21 +276,108 @@ def test_a_grok_clear_takes_no_new_baseline_while_the_session_before_it_is_open(
     assert code == hookadapter.BLOCK and "no protected-input baseline" in err
 
 
-def test_a_fresh_grok_start_after_grok_closed_the_session_baselines_afresh(
-    tmp_path, monkeypatch, capsys
-):
-    # Grok closes every session with a Stop of its own: when it quits, and
-    # when it is interrupted with SIGINT, SIGTERM or SIGHUP.
-    repo = _enroll(tmp_path, monkeypatch)
-    _prompt(monkeypatch, capsys, repo, "first")
-    (repo / "tests" / "test_guard.py").unlink()
-    _run_main(
+def _close_with_stop(monkeypatch, capsys, repo, session_id):
+    # The Stop Grok sends as it closes a session: on quitting, and on
+    # SIGINT, SIGTERM or SIGHUP.
+    return _run_main(
         monkeypatch, capsys, ["grok", "Stop"],
-        _payload("stop_session_end.json", repo, "first"),
+        _payload("stop_session_end.json", repo, session_id),
     )
 
-    assert _prompt(monkeypatch, capsys, repo, "next-launch")[0] == hookadapter.ALLOW
-    assert enrollment.load_binding("grok", "next-launch") is not None
+
+def _verified_turn(monkeypatch, capsys, repo, session_id):
+    monkeypatch.setattr(hookadapter, "run_verifier", lambda *_args: _result(0))
+    _prompt(monkeypatch, capsys, repo, session_id)
+    code, out, _ = _stop(
+        monkeypatch, capsys, repo, session_id,
+        lastAssistantMessage="TASK_STATUS: COMPLETE",
+    )
+    assert code == hookadapter.ALLOW, out
+
+
+def test_a_grok_session_interrupted_after_editing_a_protected_test_holds_the_next_one_back(
+    tmp_path, monkeypatch, capsys
+):
+    # Ctrl-C right after tampering: Grok still sends its closing Stop, but
+    # the turn never reached a clean verdict.  Baselining now would freeze
+    # the tampered tree.
+    repo = _enroll(tmp_path, monkeypatch)
+    _prompt(monkeypatch, capsys, repo, "first")
+    (repo / "tests" / "test_guard.py").write_text("def test_guard():\n    pass\n")
+    assert _close_with_stop(monkeypatch, capsys, repo, "first")[0] == hookadapter.ALLOW
+
+    code, _, err = _prompt(monkeypatch, capsys, repo, "next")
+
+    assert code == hookadapter.BLOCK
+    assert "first" in err and "clean TheUstad verdict" in err
+    assert "No new baseline was created" in err
+    assert "close-sessions --repo" in err
+    assert enrollment.load_binding("grok", "next") is None
+
+    environment = {**os.environ}
+    status = subprocess.run(
+        [sys.executable, str(ROOT / "theustad.py"), "status", "--repo", str(repo)],
+        capture_output=True, text=True, env=environment, check=False,
+    )
+    assert "GROK_SESSIONS open first" in status.stdout
+    asked = _close_sessions(environment, repo)
+    assert asked.returncode == 2
+    assert "OPEN grok first" in asked.stdout and "tests/test_guard.py" in asked.stdout
+    assert _prompt(monkeypatch, capsys, repo, "next")[0] == hookadapter.BLOCK
+
+    closed = _close_sessions(environment, repo, "--yes")
+    assert closed.returncode == 0 and "CLOSED grok first" in closed.stdout
+    assert _prompt(monkeypatch, capsys, repo, "next")[0] == hookadapter.ALLOW
+    assert enrollment.load_binding("grok", "next") is not None
+
+
+def test_a_grok_session_closed_after_a_verified_turn_lets_a_clear_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    # VERIFIED, then /clear: Grok closes the old session with its Stop and
+    # the tree is the one the verifier passed.
+    repo = _enroll(tmp_path, monkeypatch)
+    _verified_turn(monkeypatch, capsys, repo, "first")
+    _close_with_stop(monkeypatch, capsys, repo, "first")
+
+    assert _prompt(monkeypatch, capsys, repo, "after-clear")[0] == hookadapter.ALLOW
+    assert enrollment.load_binding("grok", "after-clear") is not None
+
+
+def test_a_verified_grok_session_not_yet_closed_still_holds_the_next_one_back(
+    tmp_path, monkeypatch, capsys
+):
+    # A clean verdict without the closing Stop: the session may still run.
+    repo = _enroll(tmp_path, monkeypatch)
+    _verified_turn(monkeypatch, capsys, repo, "first")
+
+    assert _prompt(monkeypatch, capsys, repo, "next")[0] == hookadapter.BLOCK
+    assert enrollment.load_binding("grok", "next") is None
+
+
+def test_a_prompt_after_a_clean_verdict_withdraws_it(tmp_path, monkeypatch, capsys):
+    # The next turn may edit the tree; if it is then interrupted, the earlier
+    # verdict must not vouch for what it left.
+    repo = _enroll(tmp_path, monkeypatch)
+    _verified_turn(monkeypatch, capsys, repo, "first")
+    _prompt(monkeypatch, capsys, repo, "first")
+    (repo / "tests" / "test_guard.py").unlink()
+    _close_with_stop(monkeypatch, capsys, repo, "first")
+
+    assert _prompt(monkeypatch, capsys, repo, "next")[0] == hookadapter.BLOCK
+    assert enrollment.load_binding("grok", "next") is None
+
+
+def test_a_grok_session_closed_on_a_terminal_verdict_lets_a_new_one_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+    _prompt(monkeypatch, capsys, repo, "first")
+    state_dir = Path(enrollment.load_binding("grok", "first").state_dir)
+    enrollment.mark_terminal(state_dir, "RETRY_EXHAUSTED")
+    _close_with_stop(monkeypatch, capsys, repo, "first")
+
+    assert _prompt(monkeypatch, capsys, repo, "next")[0] == hookadapter.ALLOW
 
 
 def _close_sessions(environment, repo, *flags):
