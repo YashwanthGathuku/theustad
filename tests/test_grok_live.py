@@ -25,9 +25,33 @@ ROOT = Path(__file__).resolve().parents[1]
 MOCK = Path(__file__).parent / "fixtures" / "copilot_mock_chat.py"
 GROK = os.environ.get("THEUSTAD_GROK_BIN") or shutil.which("grok")
 STANDIN = "\n# The stand-in model.\n"
+RECORDED_WITH = (1, 0, 52)
+
+
+def _grok_version():
+    """The installed Grok's version, or None if it cannot be read."""
+    if GROK is None:
+        return None
+    try:
+        output = subprocess.run(
+            [GROK, "--version"], capture_output=True, text=True, timeout=30, check=False
+        ).stdout
+        return tuple(int(part) for part in output.split()[1].split(".")[:3])
+    except (OSError, IndexError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+GROK_VERSION = _grok_version()
 
 pytestmark = [
     pytest.mark.skipif(GROK is None, reason="Grok Build CLI not installed"),
+    # Older Grok builds differ in how they load plugins and list sessions,
+    # not only in the side requests they send (which _turns filters out).
+    pytest.mark.skipif(
+        GROK is not None and (GROK_VERSION is None or GROK_VERSION < RECORDED_WITH),
+        reason=f"Grok Build older than {'.'.join(map(str, RECORDED_WITH))}, "
+        "the version these tests were recorded with",
+    ),
     pytest.mark.skipif(os.name != "posix", reason="hook mode is POSIX-only"),
 ]
 
@@ -91,12 +115,35 @@ def _standin(tmp_path, home, script):
         server.wait()
 
 
+# Newer Grok builds send side requests of their own besides the agent's
+# turns: a session title, and after a turn a one-line dashboard summary.
+# The stand-in flags the ones it recognises; these markers catch the rest,
+# so the counts below are of agent turns on any Grok version.
+_SIDE_REQUEST_MARKERS = ("dashboard line", "generating the session title")
+
+
+def _is_side_request(record):
+    if record.get("helper"):
+        return True
+    try:
+        messages = json.loads(record["body"]).get("messages") or []
+    except (KeyError, TypeError, ValueError):
+        return False
+    texts = [
+        json.dumps(message.get("content", "")).lower()
+        for message in messages[:1] + messages[-1:]
+        if isinstance(message, dict)
+    ]
+    return any(marker in text for text in texts for marker in _SIDE_REQUEST_MARKERS)
+
+
 def _turns(log):
     if not log.exists():
         return []
     return [
-        json.loads(line) for line in log.read_text().splitlines()
-        if line and not json.loads(line)["helper"]
+        record
+        for record in map(json.loads, filter(None, log.read_text().splitlines()))
+        if not _is_side_request(record)
     ]
 
 
@@ -356,13 +403,13 @@ def test_a_clear_in_the_terminal_ui_takes_no_new_baseline(world):
 
 
 @pytest.mark.parametrize("signal_name", ["SIGINT", "SIGKILL"])
-def test_an_interrupted_grok_closes_its_session_and_a_killed_one_is_closed_by_hand(
+def test_an_interrupted_or_killed_grok_session_is_closed_by_hand(
     world, signal_name
 ):
-    # Grok sends its closing Stop on SIGINT, as on SIGTERM and SIGHUP, and
-    # the next session baselines.  SIGKILL leaves the session unclosed, and
-    # nothing tells it from one still running, so the next session is held
-    # back until the operator runs close-sessions.
+    # Grok sends its closing Stop on SIGINT, as on SIGTERM and SIGHUP, but
+    # the turn it cut short reached no clean verdict.  SIGKILL leaves the
+    # session unclosed.  Either way the next session is held back until the
+    # operator runs close-sessions.
     tmp_path, home, repo, environment = world
     _theustad(environment, "install-hooks", "--agent", "grok")
     _theustad(environment, "enroll", "--repo", str(repo), "--no-census")
@@ -384,10 +431,9 @@ def test_an_interrupted_grok_closes_its_session_and_a_killed_one_is_closed_by_ha
                 process.wait()
 
     completed, turns = _grok(tmp_path, home, repo, environment, ["All tests pass."])
-    if signal_name == "SIGINT":
-        assert completed.returncode == 0, completed.stderr[-2000:]
-        assert len(turns) == 1 and _verdicts(state) == ["VERIFIED"]
-        return
+    # Either way the interrupted turn never reached a clean verdict, so the
+    # next session takes no baseline: SIGINT's closing Stop says the session
+    # is closed, not that the tree it left is one the verifier passed.
     # Grok holds the prompt back without a word in prompt mode; status says why.
     assert turns == [] and _verdicts(state) == []
     assert "GROK_SESSIONS open" in _theustad(environment, "status", "--repo", str(repo)).stdout

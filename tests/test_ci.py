@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -288,7 +289,7 @@ def test_a_policy_that_protects_tests_raises_no_warning(repo, tmp_path):
 def test_policy_comes_from_the_base_commit(repo, tmp_path):
     git(repo, "switch", "-q", "main")
     (repo / ".theustad.json").write_text(
-        json.dumps({"verifier": "python -m pytest -q tests/test_parser.py"}),
+        json.dumps({"verifier": f"{shlex.quote(sys.executable)} -m pytest -q tests/test_parser.py"}),
         encoding="utf-8",
     )
     commit_all(repo, "policy")

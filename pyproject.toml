@@ -31,3 +31,6 @@ theustad = "theustad:main"
 [tool.setuptools]
 py-modules = ["theustad", "verify_chain"]
 packages = ["theustadlib"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
