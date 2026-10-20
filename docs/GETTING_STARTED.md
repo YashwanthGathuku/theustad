@@ -510,7 +510,7 @@ It prints `FALSIFIED -> TAMPERED -> VERIFIED`.
 | `..._HOOKS short` | A hook's timeout is shorter than the project's verifier deadline | Run `install-hooks` again, or enroll with a lower `--timeout` |
 | `CODEX_HOOKS untrusted` | Codex will not run the hooks yet | `/hooks` in Codex, trust both |
 | `..._HOOKS disabled` | The agent's settings switch hooks off | Remove the setting the line names |
-| `GROK_SESSIONS open ...` | An earlier Grok session in the project was not closed | Quit Grok; if it was killed, `theustad close-sessions --repo ... --yes` |
+| `GROK_SESSIONS open ...` | An earlier Grok session in the project was not closed | If it was killed or interrupted (Ctrl-C) without a clean verdict: check the tree against git, run `theustad.py close-sessions --repo ...`, then `theustad.py close-sessions --repo ... --yes`. If it is still open: quit that Grok and start it again |
 | `THEUSTAD_WARNING ... census did not arm` | TheUstad cannot tell whether every test ran | Spell the verifier out (`.../python -m pytest -q`), or pass `--no-census` |
 | `THEUSTAD_WARNING ... no protected inputs matched` | Nothing protects the tests | Point `--protect` / `--protect-add` at them |
 | `... census changed protected files` | The tests write into protected paths | Have them write elsewhere, or leave those files out of `--protect` |

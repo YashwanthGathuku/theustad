@@ -270,7 +270,7 @@ def test_a_grok_clear_takes_no_new_baseline_while_the_session_before_it_is_open(
     # Blocking the prompt shows the user why, and keeps the agent idle.
     assert code == hookadapter.BLOCK
     assert "first" in err and "has not been closed" in err
-    assert "No new baseline was created" in err
+    assert "no new baseline was created" in err
     assert enrollment.load_binding("grok", "after-clear") is None
     code, _, err = _stop(monkeypatch, capsys, repo, "after-clear")
     assert code == hookadapter.BLOCK and "no protected-input baseline" in err
@@ -310,7 +310,7 @@ def test_a_grok_session_interrupted_after_editing_a_protected_test_holds_the_nex
 
     assert code == hookadapter.BLOCK
     assert "first" in err and "clean TheUstad verdict" in err
-    assert "No new baseline was created" in err
+    assert "no new baseline was created" in err
     assert "close-sessions --repo" in err
     assert enrollment.load_binding("grok", "next") is None
 

@@ -8,6 +8,7 @@ module, while verifier policy and snapshots remain outside the target repo.
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 import time
 from dataclasses import dataclass
@@ -972,21 +973,29 @@ def _grok_new_session(repo: Path) -> HookResponse | None:
     if not held:
         return None
     sessions = ", ".join(item.session_id for item in held)
+    preview = shlex.join(["theustad.py", "close-sessions", "--repo", str(repo)])
+    confirm = f"{preview} --yes"
     # Blocking the prompt is how Grok shows this to the user, and it keeps
     # the agent from working on a tree with no baseline.
     return HookResponse(
         BLOCK,
         stderr=(
-            f"TheUstad: an earlier Grok Build session in this repository "
-            f"({sessions}) has not been closed on a clean TheUstad verdict, so "
-            "this session may be a /clear or /new in it, or follow one "
-            "interrupted after editing. A baseline taken now would take the "
-            "repository as that session left it, where changed code can "
-            "already keep protected tests from running. No new baseline was "
-            "created. Quit Grok Build and start it again. If no Grok Build is "
-            "running here, because one was killed or interrupted before it "
-            "ended clean, review what changed, then run `theustad.py "
-            f"close-sessions --repo {repo} --yes`."
+            f"TheUstad: no new baseline was created. An earlier Grok Build "
+            f"session in this repository ({sessions}) has not been closed on "
+            "a clean TheUstad verdict.\n"
+            "If that session ended without a clean verdict (it was killed, "
+            "or interrupted with Ctrl-C after editing), restarting Grok Build "
+            "will not help. Check the working tree against git "
+            "(`git status`, `git diff`) and restore anything it should not "
+            "have changed, then list the held sessions with "
+            f"`{preview}` and release them with `{confirm}`.\n"
+            "If that session is still open in another Grok Build window, "
+            "quit that Grok Build and start it again; a session closed on a "
+            "clean verdict frees the next baseline by itself.\n"
+            "(This session may be a /clear or /new in the earlier one. A "
+            "baseline taken now would take the repository as that session "
+            "left it, where changed code can already keep protected tests "
+            "from running.)"
         ),
     )
 
