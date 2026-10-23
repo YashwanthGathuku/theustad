@@ -50,6 +50,7 @@ from theustadlib.guard import (
     STATUS_REQUEST,
     Check,
     ClaimFinder,
+    ExternalInputs,
     Guard,
     Output,
     Verdict,

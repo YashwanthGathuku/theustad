@@ -11,7 +11,7 @@ from typing import Any
 
 ZERO_ROOT = "0" * 64
 RECORD_KINDS = frozenset(
-    {"session", "claim", "verdict", "tamper", "resume", "warning", "final"}
+    {"session", "claim", "verdict", "tamper", "resume", "warning", "final", "external"}
 )
 
 Clock = Callable[[], datetime]

@@ -87,6 +87,7 @@ raise SystemExit(0 if result.verified else 1)
 | `state_dir` | a new temporary directory | Snapshots, state and the audit chain; must be outside `repo` |
 | `log_dir` | `<state_dir>/logs` | Where the audit chain is written; must be outside `repo` |
 | `output` | silent | A function called with each progress line |
+| `external` | none | Protected inputs outside the repository (below) |
 
 The default patterns are `theustadlib.freezer.DEFAULT_PATTERNS`: `tests/**`,
 `conftest.py`, `**/conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`,
@@ -98,6 +99,32 @@ from theustadlib.freezer import DEFAULT_PATTERNS
 
 Guard(repo, patterns=[*DEFAULT_PATTERNS, "fixtures/**"])
 ```
+
+## Protected inputs outside the repository
+
+Some agents weaken what they are judged by somewhere other than a file: the
+test classes stored in a Salesforce org, a database's constraints, a remote
+configuration.  Pass an object with two methods as `external`:
+
+```python
+class OrgTests:
+    def snapshot(self) -> dict[str, str]:
+        """A digest per protected input name, read from where it lives."""
+    def restore(self, names) -> list[str]:
+        """Put the named inputs back; return the names that could not be."""
+
+Guard(repo, verifier=..., patterns=(), census=False, external=OrgTests())
+```
+
+The snapshot is taken when the `Guard` is created.  At every check, a
+baseline name whose digest changed, or that disappeared, is tampering:
+`TAMPERED`, with the name under `external:` in `tampering`, and `restore`
+is called for it.  A new name is not tampering, so an agent may add tests.
+Names `restore` could not put back are kept in `guard.not_restored`, added
+to `guard.warnings` and the audit chain, and lead the feedback, instead of
+a restore being claimed.  External inputs count as protection, so the
+no-protected-inputs warning only appears when neither files nor external
+inputs were frozen.
 
 ## `guard.check(reply, *, agent_exit_code=0, agent_timed_out=False)`
 
@@ -138,6 +165,8 @@ is `AGENT_ERROR` or `AGENT_TIMEOUT`, and its reply is not judged.
 | `guard.verdict` | The latest verdict, or `None` |
 | `guard.warnings` | Warnings from the baseline, such as protection that matched no test file, or a census that could not arm |
 | `guard.protected_files` | How many protected files were frozen |
+| `guard.protected_external` | How many external inputs were frozen |
+| `guard.not_restored` | External inputs `restore` could not put back |
 | `guard.census_tests` | How many tests the census holds the agent to, or `None` |
 | `guard.audit_path`, `guard.root` | The audit chain and its SHA-256 head |
 | `guard.close()` | Records the final verdict and returns `root`; `with` does it for you |
@@ -156,6 +185,6 @@ or says where the chain breaks.
 
 ## Also importable
 
-`theustad` re-exports `Guard`, `Check` and `Verdict` from
+`theustad` re-exports `Guard`, `Check`, `Verdict` and `ExternalInputs` from
 `theustadlib.guard`. The same objects drive the wrapper, so its documented
 behaviour ([wrapper guide](GENERIC.md)) is the API's too.
