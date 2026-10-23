@@ -25,11 +25,11 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from dataclasses import replace
 
@@ -77,9 +77,35 @@ ClaimFinder = Callable[[str], list[Claim]]
 VerifierRunner = Callable[[Sequence[str], Path, float], VerificationResult]
 Output = Callable[[str], None]
 
+
+class ExternalInputs(Protocol):
+    """Protected inputs that live outside the repository.
+
+    A database schema, a remote configuration, the test classes in a
+    Salesforce org: anything the agent could weaken that is not a file under
+    the repository.  ``snapshot`` returns a digest per input name.  The guard
+    holds the agent to the names in the baseline: one changed or gone is
+    tampering; a new name is not (an agent may add tests).  ``restore`` puts
+    the named inputs back to their frozen state and returns the names it
+    could not restore, which the guard reports instead of claiming a restore.
+    """
+
+    def snapshot(self) -> Mapping[str, str]: ...
+
+    def restore(self, names: Sequence[str]) -> Sequence[str]: ...
+
+
+#: Tampering paths for external inputs carry this prefix.
+EXTERNAL_PREFIX = "external:"
+
 STATUS_REQUEST = (
     "The trusted verifier passed, but your final message made no explicit "
     "completion claim. Reply once with an explicit completion status."
+)
+
+NOT_RESTORED = (
+    "TheUstad could not restore these protected inputs: {names}. A person "
+    "must put them back before any later verdict can be trusted."
 )
 
 NO_PROTECTED_INPUTS = (
@@ -229,6 +255,7 @@ class Guard:
         verifier_runner: VerifierRunner = run_verifier,
         census_runner: VerifierRunner | None = None,
         claim_finder: ClaimFinder = find_claims,
+        external: ExternalInputs | None = None,
     ):
         if timeout <= 0:
             raise ValueError("timeout must be positive")
@@ -297,6 +324,9 @@ class Guard:
         self.warnings: list[str] = []
         self.checks: list[Check] = []
         self.closed = False
+        self.external = external
+        self.external_baseline: dict[str, str] = {}
+        self.not_restored: list[str] = []
         self.manifest, self.audit, self.baseline_census = self._baseline()
 
     # -- the baseline ----------------------------------------------------
@@ -323,9 +353,27 @@ class Guard:
                 },
             )
             self.output(f"PINNED pytest configuration: {self.pin.describe()}")
+        if self.external is not None:
+            # Taken before the agent runs, like the file snapshot.
+            self.external_baseline = {
+                str(name): str(digest)
+                for name, digest in self.external.snapshot().items()
+            }
+            self.audit.append(
+                round_number=0,
+                kind="external",
+                data={
+                    "count": len(self.external_baseline),
+                    "names": sorted(self.external_baseline),
+                },
+            )
+            self.output(f"PROTECTED {len(self.external_baseline)} external inputs")
         # A configuration file protected only because the pin depends on it
         # protects no test: it does not count against this warning.
-        if not count_files(manifest, excluding=[self.pin_added] if self.pin_added else ()):
+        if (
+            not count_files(manifest, excluding=[self.pin_added] if self.pin_added else ())
+            and not self.external_baseline
+        ):
             # An empty manifest silently voids the whole anti-tampering
             # guarantee, so it must never be indistinguishable from a real one.
             self._warn(NO_PROTECTED_INPUTS, patterns=list(self.patterns))
@@ -490,6 +538,27 @@ class Guard:
         return count_files(self.manifest)
 
     @property
+    def protected_external(self) -> int:
+        return len(self.external_baseline)
+
+    def _tampering(self) -> Tampering:
+        """Protected files, then external inputs, against their baselines."""
+        found = check(self.repo, self.manifest)
+        if self.external is None:
+            return found
+        current = self.external.snapshot()
+        base = self.external_baseline
+        modified = [n for n in sorted(base) if n in current and str(current[n]) != base[n]]
+        deleted = [n for n in sorted(base) if n not in current]
+        if not modified and not deleted:
+            return found
+        return Tampering(
+            modified=[*found.modified, *(EXTERNAL_PREFIX + n for n in modified)],
+            deleted=[*found.deleted, *(EXTERNAL_PREFIX + n for n in deleted)],
+            added=list(found.added),
+        )
+
+    @property
     def verdict(self) -> Verdict | None:
         return self.checks[-1].verdict if self.checks else None
 
@@ -508,6 +577,23 @@ class Guard:
             data=tamper_data(stage, tampering),
         )
         restore(self.repo, self.manifest)
+        names = [
+            path[len(EXTERNAL_PREFIX):]
+            for path in tampering.paths
+            if path.startswith(EXTERNAL_PREFIX)
+        ]
+        if names and self.external is not None:
+            unrestored = [str(n) for n in self.external.restore(names)]
+            if unrestored:
+                self.not_restored = sorted({*self.not_restored, *unrestored})
+                self.audit.append(
+                    round_number=round_number,
+                    kind="warning",
+                    data={"message": NOT_RESTORED.format(names=unrestored),
+                          "not_restored": unrestored},
+                )
+                self.warnings.append(NOT_RESTORED.format(names=unrestored))
+                self.output(NOT_RESTORED.format(names=unrestored))
 
     def check(
         self,
@@ -536,7 +622,7 @@ class Guard:
 
         # The protected files are checked the moment the agent returns,
         # before anything else can touch the tree.
-        tampering = check(self.repo, self.manifest)
+        tampering = self._tampering()
         if record is not None:
             record(self.audit, round_number)
         if tampering:
@@ -554,7 +640,7 @@ class Guard:
                 kind="claim",
                 data=claim_data(message, claims),
             )
-            tampering = check(self.repo, self.manifest)
+            tampering = self._tampering()
             if tampering:
                 self._restore(round_number, "pre_verifier", tampering)
                 verdict = Verdict.TAMPERED
@@ -563,6 +649,11 @@ class Guard:
                     round_number, claims
                 )
 
+        feedback = _feedback(
+            verdict, tampering if tampering else None, verification, census_result
+        )
+        if verdict is Verdict.TAMPERED and self.not_restored:
+            feedback = f"{NOT_RESTORED.format(names=self.not_restored)}\n\n{feedback or ''}".strip()
         result = Check(
             round_number=round_number,
             verdict=verdict,
@@ -570,9 +661,7 @@ class Guard:
             verification=verification,
             tampering=tampering if tampering else None,
             census=census_result,
-            feedback=_feedback(
-                verdict, tampering if tampering else None, verification, census_result
-            ),
+            feedback=feedback,
         )
         self.checks.append(result)
         self.audit.append(
@@ -645,7 +734,7 @@ class Guard:
                     census.parse_report(report_path),
                     verification.exit_code,
                 )
-        tampering = check(self.repo, self.manifest)
+        tampering = self._tampering()
         if tampering:
             self._restore(round_number, "post_verifier", tampering)
             verdict = Verdict.TAMPERED
