@@ -120,6 +120,8 @@ Default protected patterns: `tests/**`, `conftest.py`, `**/conftest.py`,
 `pytest/**`, `sitecustomize.py`, `usercustomize.py`, `.github/workflows/**`, and
 `.theustad.json` itself. The last two stay protected whatever `protect` says:
 a pull request that could edit either could hand the check `verifier: true`.
+A virtual environment a step creates in `.venv/` or `venv/` is left alone:
+`**/conftest.py` skips it, because pytest loads no conftest.py from it.
 
 For a JavaScript project, name the test runner directly and protect its
 configuration:

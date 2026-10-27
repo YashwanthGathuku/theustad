@@ -198,7 +198,14 @@ sitecustomize.py
 usercustomize.py
 ```
 
+- A pattern that starts with `**/` does not match inside a virtual
+  environment pytest never searches: a directory holding `pyvenv.cfg` or
+  `conda-meta/history`, at or below a directory pytest's default
+  `norecursedirs` names (except `*.egg`), that holds no protected path of
+  the baseline. Installing a package there is not tampering.
 - Property: after restore, `check` is clean.
+- Property: every conftest.py pytest loads is protected, with pytest's
+  default `norecursedirs` or a project's own.
 
 ### 4.4 `verifier.py`
 

@@ -40,9 +40,12 @@ from .freezer import (
     check,
     freeze,
     freeze_commit,
+    _held,
+    _in_environment,
     _matches,
     _normalize_patterns,
     _tree_entries,
+    _tree_environments,
     git_output,
     restore,
 )
@@ -322,15 +325,19 @@ def protected_changes(
     """Compare protected entries between two commits, by git object id."""
     normalized = _normalize_patterns(patterns)
 
-    def protected(commit: str) -> dict[str, tuple[str, str]]:
+    def protected(
+        commit: str, held: frozenset[str] = frozenset()
+    ) -> dict[str, tuple[str, str]]:
+        entries = _tree_entries(repo, commit)
+        environments = _tree_environments(entries, held)
         return {
             path: (mode, object_id)
-            for mode, _, object_id, path in _tree_entries(repo, commit)
-            if _matches(path, normalized)
+            for mode, _, object_id, path in entries
+            if _matches(path, normalized, _in_environment(path, environments))
         }
 
     before = protected(pristine)
-    after = protected(head)
+    after = protected(head, _held(before))
     return ProtectedChanges(
         modified=tuple(
             sorted(path for path in before.keys() & after.keys() if before[path] != after[path])
