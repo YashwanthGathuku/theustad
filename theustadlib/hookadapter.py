@@ -527,6 +527,21 @@ def _grok_ended(payload: dict[str, Any]) -> None:
         pass  # Grok ignores this Stop's answer; nothing here may block it
 
 
+def _grok_judged(payload: dict[str, Any]) -> None:
+    """Mark the turn a Grok Stop handler has just answered as judged."""
+    if payload.get("hookEventName") != "stop":
+        return
+    session_id = payload.get("sessionId")
+    if not isinstance(session_id, str) or not session_id:
+        return
+    try:
+        binding = enrollment.load_binding(GROK_VENDOR, session_id)
+        if binding is not None:
+            enrollment.mark_judged(Path(binding.state_dir))
+    except (OSError, ValueError):
+        pass
+
+
 def _grok_plugin_defers(payload: dict[str, Any]) -> bool:
     """Whether the Grok plugin's copy should leave this event to Grok hooks.
 
@@ -546,16 +561,54 @@ def _grok_plugin_defers(payload: dict[str, Any]) -> bool:
 
 
 def _grok_session_bound(payload: dict[str, Any], repository: str) -> bool:
-    """Whether TheUstad's Grok hooks, or its Grok plugin, took this session's
-    baseline in ``repository``: they will judge its stop."""
+    """Whether TheUstad's Grok plugin is still installed and already judged
+    this session's current turn in ``repository``.
+
+    A binding alone is no such evidence: the plugin may have been removed or
+    untrusted since it took the baseline, or its Stop may have crashed before
+    answering.  Only a Stop handler that answered marks the turn judged, and
+    the next prompt clears the mark.
+    """
     session_id = payload.get("sessionId")
     if not isinstance(session_id, str) or not session_id:
         return False
     try:
         binding = enrollment.load_binding(GROK_VENDOR, session_id)
-    except (OSError, ValueError):
+        if binding is None or Path(binding.repo) != Path(repository):
+            return False
+        if not groksettings.plugin_paths():
+            return False
+        return enrollment.is_judged(Path(binding.state_dir))
+    except (OSError, ValueError, TypeError):
         return False
-    return binding is not None and Path(binding.repo) == Path(repository)
+
+
+def _grok_plugin_short(payload: dict[str, Any]) -> HookResponse | None:
+    """Fail closed where the plugin manifest's hook timeout is under the
+    enrolled repository's ``hook_timeout``: Grok would kill the verifier
+    mid-run, and a killed hook lets the turn through."""
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        return None
+    policy = enrollment.find_policy(cwd)
+    if policy is None:
+        return None
+    timeout = groksettings.manifest_timeout(Path(__file__).resolve().parents[1])
+    if timeout is not None and timeout >= policy.hook_timeout:
+        return None
+    declared = f"{timeout:g} s" if timeout is not None else "no timeout"
+    return HookResponse(
+        BLOCK,
+        stderr=(
+            f"TheUstad: {policy.repo} is enrolled with a hook_timeout of "
+            f"{policy.hook_timeout:g} s, but TheUstad's Grok plugin manifest "
+            f"gives its hooks {declared}, so Grok Build would kill the "
+            "verifier before it finished. Nothing was verified. Re-enroll "
+            "with a lower --hook-timeout, or install TheUstad's own Grok "
+            "hooks, which carry the enrolled timeout: theustad.py "
+            "install-hooks --agent grok"
+        ),
+    )
 
 
 def _grok_hooks_cover(repository: str, hook_timeout: float) -> bool:
@@ -584,8 +637,8 @@ def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
     session: Grok does not wait for SessionStart, so a baseline taken there
     races the agent.  TheUstad's own Grok hooks, and its Grok plugin, take
     it at UserPromptSubmit instead.  So these let Grok through where nothing
-    is enrolled, stand down where the Grok hooks are installed or either
-    took this session's baseline, and otherwise block the stop, saying what
+    is enrolled, stand down where the Grok hooks are installed or where the
+    Grok plugin, still installed, already answered this turn's stop, and otherwise block the stop, saying what
     to install, rather than let it through unverified.
     """
     if payload.get("hookEventName") != "stop" or _grok_session_end(payload):
@@ -600,6 +653,19 @@ def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
         or _grok_session_bound(payload, policy.repo)
     ):
         return HookResponse(ALLOW)
+    session_id = payload.get("sessionId")
+    try:
+        bound = isinstance(session_id, str) and bool(session_id) and (
+            enrollment.load_binding(GROK_VENDOR, session_id) is not None
+        )
+    except (OSError, ValueError):
+        bound = False
+    if not bound:
+        # An earlier session holding the next baseline back is why nothing
+        # took this one's; say so first, as the Grok hooks would.
+        held = _grok_new_session(Path(policy.repo))
+        if held is not None:
+            return held
     python, cli = (
         str(Path(sys.executable).resolve()),
         str(Path(__file__).resolve().parents[1] / "theustad.py"),
@@ -610,11 +676,19 @@ def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
             f"TheUstad: {policy.repo} is enrolled, and Grok Build runs Claude "
             "Code's hooks, but they cannot verify a Grok session: Grok does not "
             "wait for SessionStart, so their baseline would race the agent. "
-            "Install TheUstad's own Grok hooks, which take it before the first "
+            + (
+                "TheUstad's Grok plugin took this session's baseline, but it "
+                "is no longer installed or did not answer this turn's stop "
+                "(it may have been removed, untrusted, or crashed), so this "
+                "turn is unverified. "
+                if bound
+                else ""
+            )
+            + "Install TheUstad's own Grok hooks, which take it before the first "
             "prompt, then start a new Grok session: "
             + " ".join([python, cli, "install-hooks", "--agent", "grok"])
-            + " (or its Grok plugin: grok plugin install "
-            "YashwanthGathuku/theustad --trust)"
+            + " (or its Grok plugin, with the `grok plugin install ... --trust` "
+            "command your beta access instructions give)"
         ),
     )
 
@@ -742,6 +816,7 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         # The turn it starts may edit the tree, so the last clean verdict no
         # longer vouches for it.
         enrollment.clear_settled(Path(existing.state_dir))
+        enrollment.clear_judged(Path(existing.state_dir))
         return HookResponse(ALLOW)
     if existing is not None:
         loaded = _load_session(event, vendor)
@@ -1391,6 +1466,14 @@ def main(argv: Sequence[str]) -> int:
         if vendor == groksettings.PLUGIN_VENDOR:
             if _grok_plugin_defers(payload):
                 return ALLOW
+            if not _grok_session_end(payload):
+                short = _grok_plugin_short(payload)
+                if short is not None:
+                    return _emit(
+                        GROK_VENDOR,
+                        expected_event or payload.get("hookEventName"),
+                        short,
+                    )
             vendor = GROK_VENDOR
         if vendor == "claude" and is_grok_payload(payload):
             # Grok Build runs Claude Code's settings hooks too, with an
@@ -1404,6 +1487,8 @@ def main(argv: Sequence[str]) -> int:
             _grok_ended(payload)
             return ALLOW
         response = dispatch(vendor, payload, expected_event=expected_event)
+        if vendor == GROK_VENDOR:
+            _grok_judged(payload)
         # Emitting is inside the guard too: a BrokenPipeError or an
         # unserializable payload here would otherwise escape as exit 1.
         exit_code = _emit(

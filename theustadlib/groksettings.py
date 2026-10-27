@@ -81,13 +81,12 @@ def plugin_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
     except (OSError, ValueError):
         registry = {}
     repos = registry.get("repos") if isinstance(registry, dict) else None
-    for entry in (repos or {}).values() if isinstance(repos, dict) else ():
-        if (
-            isinstance(entry, dict)
-            and isinstance(entry.get("path"), str)
-            and "theustad" in (entry.get("plugins") or {})
-        ):
-            candidates.append(Path(entry["path"]))
+    for entry in repos.values() if isinstance(repos, dict) else ():
+        if not isinstance(entry, dict):
+            continue
+        path, plugins = entry.get("path"), entry.get("plugins")
+        if isinstance(path, str) and path and isinstance(plugins, dict) and "theustad" in plugins:
+            candidates.append(Path(path))
     candidates.extend(
         manifest.parent.parent
         for manifest in sorted((home / "plugins").glob("*/.grok-plugin/plugin.json"))
@@ -106,3 +105,24 @@ def effective_timeout(handler: Mapping[str, Any]) -> float:
     ):
         return float(GROK_DEFAULT_TIMEOUT)
     return float(value)
+
+
+def manifest_timeout(root: Path) -> float | None:
+    """The lowest timeout Grok Build applies to the hooks TheUstad's plugin
+    manifest under ``root`` declares, or None when it declares none."""
+    try:
+        manifest = json.loads(
+            (Path(root) / ".grok-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    hooks = manifest.get("hooks") if isinstance(manifest, dict) else None
+    timeouts: list[float] = []
+    for event in HOOK_EVENTS:
+        groups = hooks.get(event) if isinstance(hooks, dict) else None
+        for group in groups if isinstance(groups, list) else ():
+            handlers = group.get("hooks") if isinstance(group, dict) else None
+            for handler in handlers if isinstance(handlers, list) else ():
+                if isinstance(handler, dict):
+                    timeouts.append(effective_timeout(handler))
+    return min(timeouts) if timeouts else None

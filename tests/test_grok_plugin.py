@@ -165,28 +165,162 @@ def test_the_plugin_stands_down_where_the_grok_hooks_verify(tmp_path, monkeypatc
     assert enrollment.load_binding(groksettings.VENDOR, SESSION) is None
 
 
-def test_the_claude_hooks_stand_down_for_a_session_the_grok_plugin_took(
+def _install_grok_plugin():
+    """Put TheUstad's Grok plugin in Grok's user plugin folder."""
+    installed = groksettings.grok_home() / "plugins" / "theustad"
+    (installed / ".grok-plugin").mkdir(parents=True, exist_ok=True)
+    shutil.copy(ROOT / ".grok-plugin" / "plugin.json", installed / ".grok-plugin" / "plugin.json")
+    return installed
+
+
+def _plugin_turn(monkeypatch, capsys, repo, stop=True, session_id=SESSION):
+    prompt = _main(
+        monkeypatch, capsys, [groksettings.PLUGIN_VENDOR, "UserPromptSubmit"],
+        _payload("user_prompt_submit.json", repo, session_id=session_id),
+    )
+    assert prompt[0] == hookadapter.ALLOW, prompt
+    if stop:
+        answered = _main(
+            monkeypatch, capsys, [groksettings.PLUGIN_VENDOR, "Stop"],
+            _payload("stop.json", repo, session_id=session_id),
+        )
+        assert answered[0] == hookadapter.ALLOW, answered
+
+
+def test_the_claude_hooks_stand_down_for_a_turn_the_grok_plugin_judged(
     tmp_path, monkeypatch, capsys
 ):
     # Grok also runs Claude Code's settings hooks.  Without the Grok hooks
-    # installed they hold every stop, unless something took this session's
-    # baseline: here, the plugin.
+    # installed they hold every stop, unless TheUstad's plugin, still
+    # installed, already answered this turn's stop.
     repo = _enroll(tmp_path, monkeypatch)
     monkeypatch.setattr(hookadapter, "run_verifier", _passing)
-    _main(
-        monkeypatch, capsys, [groksettings.PLUGIN_VENDOR, "UserPromptSubmit"],
-        _payload("user_prompt_submit.json", repo),
-    )
+    _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo)
 
     claude = _main(monkeypatch, capsys, ["claude", "Stop"], _payload("stop.json", repo))
+
+    assert claude == (hookadapter.ALLOW, "", "")
+
+
+def test_the_claude_hooks_name_a_held_session_before_what_to_install(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+    monkeypatch.setattr(hookadapter, "run_verifier", _passing)
+    _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo, stop=False)
+
     other = _main(
         monkeypatch, capsys, ["claude", "Stop"],
         _payload("stop.json", repo, session_id="another-session"),
     )
 
-    assert claude == (hookadapter.ALLOW, "", "")
+    assert other[0] == hookadapter.BLOCK
+    assert "close-sessions" in other[2] and SESSION in other[2]
+
+
+def test_the_claude_hooks_say_what_to_install_where_nothing_took_a_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+
+    other = _main(monkeypatch, capsys, ["claude", "Stop"], _payload("stop.json", repo))
+
     assert other[0] == hookadapter.BLOCK
     assert "install-hooks --agent grok" in other[2] and "grok plugin install" in other[2]
+
+
+def test_the_claude_hooks_verify_again_once_the_plugin_is_removed_mid_session(
+    tmp_path, monkeypatch, capsys
+):
+    # The binding outlives the plugin: removed, it judges no more turns.
+    repo = _enroll(tmp_path, monkeypatch)
+    monkeypatch.setattr(hookadapter, "run_verifier", _passing)
+    installed = _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo)
+    shutil.rmtree(installed)
+
+    claude = _main(monkeypatch, capsys, ["claude", "Stop"], _payload("stop.json", repo))
+
+    assert claude[0] == hookadapter.BLOCK
+    assert "no longer installed or did not answer" in claude[2]
+
+
+def test_the_claude_hooks_hold_a_turn_whose_plugin_stop_crashed(
+    tmp_path, monkeypatch, capsys
+):
+    # A second prompt starts a new turn; the plugin's Stop for it never ran.
+    repo = _enroll(tmp_path, monkeypatch)
+    monkeypatch.setattr(hookadapter, "run_verifier", _passing)
+    _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo)
+    _plugin_turn(monkeypatch, capsys, repo, stop=False)
+
+    claude = _main(monkeypatch, capsys, ["claude", "Stop"], _payload("stop.json", repo))
+
+    assert claude[0] == hookadapter.BLOCK
+    assert "did not answer" in claude[2]
+
+
+def test_the_manifest_timeout_is_what_grok_applies():
+    assert groksettings.manifest_timeout(ROOT) == claudesettings.HANDLER_TIMEOUT
+    assert groksettings.manifest_timeout(ROOT / "nowhere") is None
+
+
+def _enroll_long(tmp_path, monkeypatch):
+    repo = _enroll(tmp_path, monkeypatch)
+    policy = enrollment.load_policy(repo)
+    long = claudesettings.HANDLER_TIMEOUT + 600
+    enrollment.save_policy(enrollment.Policy(
+        repo=policy.repo, verifier_argv=policy.verifier_argv, census=False,
+        timeout=long - 15, hook_timeout=long,
+    ))
+    return repo
+
+
+def test_the_plugin_fails_closed_where_its_timeout_is_short(tmp_path, monkeypatch, capsys):
+    # Grok would kill the verifier mid-run, and a killed hook lets it through.
+    repo = _enroll_long(tmp_path, monkeypatch)
+
+    prompt = _main(
+        monkeypatch, capsys, [groksettings.PLUGIN_VENDOR, "UserPromptSubmit"],
+        _payload("user_prompt_submit.json", repo),
+    )
+    stop = _main(
+        monkeypatch, capsys, [groksettings.PLUGIN_VENDOR, "Stop"], _payload("stop.json", repo),
+    )
+    closing = _main(
+        monkeypatch, capsys, [groksettings.PLUGIN_VENDOR, "Stop"],
+        _payload("stop_session_end.json", repo),
+    )
+
+    assert prompt[0] == hookadapter.BLOCK and "hook_timeout" in prompt[2]
+    assert "install-hooks --agent grok" in prompt[2]
+    assert stop[0] == hookadapter.BLOCK and "Nothing was verified" in stop[2]
+    assert closing[0] == hookadapter.ALLOW
+    assert enrollment.load_binding(groksettings.VENDOR, SESSION) is None
+
+
+def test_status_reports_a_short_grok_plugin(tmp_path, monkeypatch):
+    repo = _enroll_long(tmp_path, monkeypatch)
+    installed = _install_grok_plugin()
+    status = [sys.executable, str(ROOT / "theustad.py"), "status", "--repo", str(repo)]
+
+    result = subprocess.run(status, capture_output=True, text=True, env=os.environ, check=False)
+
+    assert f"GROK_PLUGIN short {installed}" in result.stdout
+
+
+def test_a_malformed_grok_registry_is_not_an_install(monkeypatch):
+    home = groksettings.grok_home()
+    (home / "installed-plugins").mkdir(parents=True)
+    (home / "installed-plugins" / "registry.json").write_text(json.dumps({
+        "repos": {"a": {"path": 7, "plugins": {"theustad": {}}},
+                  "b": {"path": "/x", "plugins": ["theustad"]}, "c": "x"},
+    }))
+
+    assert groksettings.plugin_paths() == []
 
 
 def test_status_names_where_the_grok_plugin_is_installed(tmp_path, monkeypatch):
@@ -205,4 +339,4 @@ def test_status_names_where_the_grok_plugin_is_installed(tmp_path, monkeypatch):
     after = subprocess.run(status, capture_output=True, text=True, env=os.environ, check=False)
 
     assert "GROK_PLUGIN not-installed" in before.stdout
-    assert f"GROK_PLUGIN installed {installed}" in after.stdout
+    assert f"GROK_PLUGIN installed-unverified {installed}" in after.stdout

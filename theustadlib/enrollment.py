@@ -569,6 +569,23 @@ def is_settled(state_dir: Path) -> bool:
     return (state_dir / "settled.json").is_file()
 
 
+def mark_judged(state_dir: Path) -> None:
+    """Record that a TheUstad Stop handler answered this session's current turn."""
+    _atomic_json(state_dir / "judged.json", {"judged": True})
+
+
+def clear_judged(state_dir: Path) -> None:
+    """A new turn has begun: no handler has answered it yet."""
+    try:
+        (state_dir / "judged.json").unlink()
+    except FileNotFoundError:
+        pass
+
+
+def is_judged(state_dir: Path) -> bool:
+    return (state_dir / "judged.json").is_file()
+
+
 def mark_released(state_dir: Path) -> None:
     """Record that the operator closed this session with ``close-sessions``."""
     _atomic_json(state_dir / "released.json", {"released": True})
