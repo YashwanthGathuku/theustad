@@ -19,7 +19,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import census, claudesettings, enrollment, geminisettings, groksettings
+from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
@@ -898,7 +898,7 @@ def _load_session(event: HookEvent, vendor: str):
     manifest = enrollment.load_manifest(state_dir, repo)
     if manifest is None:
         raise ValueError("protected-input baseline is missing")
-    audit = AuditChain.resume(binding.audit_path)
+    audit = AuditChain.resume(binding.audit_path, signer=signing.load_signer(repo))
     return binding, repo, state_dir, policy, manifest, audit
 
 
@@ -967,7 +967,7 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         repo, state_dir, policy, manifest
     )
 
-    audit = AuditChain(state_dir / "logs")
+    audit = AuditChain(state_dir / "logs", signer=signing.load_signer(repo))
     audit.append(
         round_number=0,
         kind="session",

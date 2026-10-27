@@ -252,7 +252,7 @@ codex exec resume --json <thread_id> <message>
   `final`.
 - Print the final root and tell the user to anchor it in a pushed Git
   commit and submission text.
-- HMAC/signing is a roadmap item, not a v2 completion requirement.
+- Ed25519 signing of the chain head into a `<log>.sig` sidecar is optional and needs a configured key (see README, "Signed audit logs"). HMAC and remote attestation are not provided.
 
 ### 4.7 `theustad.py`
 

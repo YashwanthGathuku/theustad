@@ -452,8 +452,52 @@ log independently:
 python verify_chain.py /absolute/path/to/audit_YYYYmmdd_HHMMSS.jsonl
 ```
 
-Anchor the printed SHA-256 root outside the log, such as in a pushed commit or
-release record. TheUstad does not claim signing, HMAC, or remote attestation.
+The hash chain alone shows that no record was edited in place. It cannot show
+that records were cut off the end of a log, or that a whole log was not
+rewritten from scratch, because both still recompute. Signing closes those two
+gaps.
+
+### Signed audit logs
+
+When a signing key is configured, TheUstad signs the chain head (the last
+record's `seq`, `hash` and `ts`) with Ed25519 after every append. It writes the
+signature to a `<log>.sig` file beside the log. Checking a signed log needs
+only the public key:
+
+```bash
+python verify_chain.py /absolute/path/to/audit_YYYYmmdd_HHMMSS.jsonl \
+  --public-key ~/.theustad/keys/audit_signing.key.pub
+python theustad.py verify-chain --repo /path/to/repo   # uses the configured key
+```
+
+With a public key, verification fails on a missing `.sig`, on a head signed by
+any other key, and on a log whose last record is not the signed head. That
+covers tail truncation, records appended after the last signature, and a log
+rewritten under another key. Ed25519 is implemented in pure Python in both
+`theustadlib/chain.py` and `verify_chain.py`, as two separate implementations,
+so neither the writer nor the verifier needs a package or an external tool.
+
+- **Where the key lives:** `$THEUSTAD_HOME/keys/audit_signing.key` (default
+  `~/.theustad`), mode 0600 in a 0700 directory, with the public key beside it
+  as `audit_signing.key.pub`. Set `THEUSTAD_SIGNING_KEY` to use a key file
+  elsewhere. TheUstad refuses a key that lives inside the supervised
+  repository, and it fails closed if the named key cannot be read.
+- **How it is created:** `theustad enroll` creates the key pair if none exists
+  and prints `SIGNING created ...`. `enroll --no-signing` skips this.
+  `status` reports `SIGNING on` or `SIGNING off`.
+- **With no key:** logs are written unsigned. `enroll`, `status`,
+  `verify-chain` and `verify_chain.py` all say `UNSIGNED`. An unsigned log is
+  never reported as signed.
+- **Limits:** the signature is only as trustworthy as the private key. An
+  agent running as the same OS user can read the key and sign a rewritten log.
+  For real separation, keep the key under another account, on another machine,
+  or in a CI secret the agent never sees. A crash between appending a record
+  and writing its signature leaves the log one record ahead of its signature.
+  Verification then refuses the log, which is deliberate: it fails closed.
+  Signing does not stop someone from deleting a log together with its `.sig`.
+  To prove a log existed, still anchor the printed root outside the log, for
+  example in a pushed commit or a release record. TheUstad does not claim
+  HMAC or remote attestation.
 
 ## Evidence and reproducibility
 

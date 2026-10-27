@@ -31,7 +31,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from . import census
+from . import census, signing
 from .chain import AuditChain
 from .freezer import (
     DEFAULT_PATTERNS,
@@ -498,7 +498,7 @@ def run_check(
     )
     warnings: list[str] = []
 
-    audit = AuditChain(state / "logs")
+    audit = AuditChain(state / "logs", signer=signing.load_signer(repository))
     audit.append(
         round_number=0,
         kind="session",

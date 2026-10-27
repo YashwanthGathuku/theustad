@@ -15,6 +15,8 @@ def _isolated_agent_config(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("COPILOT_HOME", str(tmp_path_factory.mktemp("copilot-home")))
     monkeypatch.setenv("GEMINI_CLI_HOME", str(tmp_path_factory.mktemp("gemini-home")))
     monkeypatch.setenv("GROK_HOME", str(tmp_path_factory.mktemp("grok-home")))
+    # A signing key named in the environment must never sign test logs.
+    monkeypatch.delenv("THEUSTAD_SIGNING_KEY", raising=False)
     system = tmp_path_factory.mktemp("gemini-system")
     monkeypatch.setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", str(system / "settings.json"))
     monkeypatch.setenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", str(system / "system-defaults.json"))

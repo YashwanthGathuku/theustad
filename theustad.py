@@ -25,6 +25,7 @@ from theustadlib import (
     groksettings,
     enrollment,
     hookadapter,
+    signing,
 )
 from theustadlib.census import (
     CENSUS_CHANGED_PROTECTED,
@@ -33,6 +34,7 @@ from theustadlib.census import (
 )
 from theustadlib.chain import AuditChain
 from theustadlib.chain import verify as verify_audit_chain
+from theustadlib.chain import load_public_key, verify_signed
 from theustadlib.claims import Claim, find_claims
 from theustadlib.freezer import (
     DEFAULT_PATTERNS,
@@ -435,6 +437,11 @@ def build_hook_parser() -> argparse.ArgumentParser:
     )
     enroll_parser.add_argument("--timeout", type=_positive, default=300.0)
     enroll_parser.add_argument(
+        "--no-signing",
+        action="store_true",
+        help="do not create an audit signing key; logs stay unsigned",
+    )
+    enroll_parser.add_argument(
         "--hook-timeout",
         type=_positive,
         help=(
@@ -513,6 +520,11 @@ def build_hook_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--repo", required=True, type=Path)
     verify_parser.add_argument("--session-id")
     verify_parser.add_argument("--vendor", default="claude")
+    verify_parser.add_argument(
+        "--public-key",
+        type=Path,
+        help="trusted Ed25519 public key; defaults to the configured signing key's .pub",
+    )
     return parser
 
 
@@ -1065,6 +1077,7 @@ def _enroll(args: argparse.Namespace) -> int:
     )
     policy_path = enrollment.save_policy(policy)
     _console_output(f"ENROLLED {repo}")
+    _report_signing(repo, create=not args.no_signing)
     _console_output(f"POLICY {policy_path}")
     _console_output(f"STATE {enrollment.repository_state_dir(repo)}")
     _console_output(f"VERIFIER {shlex.join(policy.verifier_argv)}")
@@ -1140,6 +1153,7 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(f"REQUIRE_CLAIM {str(policy.require_claim).lower()}")
     _console_output(f"CENSUS {str(policy.census).lower()}")
     _console_output(f"AUDIT_CHAINS {len(audits)}")
+    _report_signing(repo, create=False)
     settings_path, installed, disabled = _installed_hook_state()
     if settings_path is None:
         _console_output("CLAUDE_HOOKS unknown (no home directory; set CLAUDE_CONFIG_DIR)")
@@ -1283,6 +1297,28 @@ def _close_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_signing(repo: Path, *, create: bool) -> None:
+    """Say whether new audit logs will be signed, creating the key if asked."""
+    key = signing.key_path()
+    if signing._inside(key, repo):
+        _console_output(f"SIGNING error: key {key} is inside the repository", stream=sys.stderr)
+        return
+    created = False
+    if create:
+        key, created = signing.ensure_key()
+    if not key.exists():
+        _console_output(f"SIGNING off ({signing.UNSIGNED_WARNING})")
+        return
+    try:
+        signer = signing.load_signer(repo)
+    except ValueError as error:
+        _console_output(f"SIGNING error: {error}", stream=sys.stderr)
+        return
+    state = "created" if created else "on"
+    _console_output(f"SIGNING {state} ed25519 key {signer.key_id} {key}")
+    _console_output(f"SIGNING_PUBLIC_KEY {signing.public_key_path()}")
+
+
 def _verify_hook_chains(args: argparse.Namespace) -> int:
     repo = args.repo.resolve(strict=False)
     if args.session_id:
@@ -1296,16 +1332,32 @@ def _verify_hook_chains(args: argparse.Namespace) -> int:
     if not paths:
         _console_output(f"THEUSTAD_ERROR no hook audit chains for {repo}", stream=sys.stderr)
         return 2
+    try:
+        public_key = (
+            load_public_key(args.public_key)
+            if args.public_key
+            else signing.trusted_public_key()
+        )
+    except ValueError as error:
+        _console_output(f"THEUSTAD_ERROR {error}", stream=sys.stderr)
+        return 2
+    if public_key is None:
+        _console_output(f"WARNING {signing.UNSIGNED_WARNING}", stream=sys.stderr)
     failures = 0
     for path in paths:
         try:
-            count, root = verify_audit_chain(path)
+            if public_key is None:
+                count, root = verify_audit_chain(path)
+                suffix = " (UNSIGNED: hash chain only)"
+            else:
+                count, root, head = verify_signed(path, public_key)
+                suffix = f" (SIGNED head seq {head['seq']}, key {head['key_id']})"
         except (OSError, ValueError) as error:
             # One unreadable chain must not hide the verdict on every other.
             failures += 1
             _console_output(f"BROKEN {path}: {error}", stream=sys.stderr)
             continue
-        _console_output(f"VALID {path}: {count} records, root {root}")
+        _console_output(f"VALID {path}: {count} records, root {root}{suffix}")
     return 2 if failures else 0
 
 

@@ -31,7 +31,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from . import census
+from . import census, signing
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
@@ -275,7 +275,7 @@ class Guard:
 
     def _baseline(self) -> tuple[Manifest, AuditChain, dict[str, str] | None]:
         manifest = freeze(self.repo, self.patterns, self.state_dir)
-        self.audit = AuditChain(self.log_dir)
+        self.audit = AuditChain(self.log_dir, signer=signing.load_signer(self.repo))
         self.output(f"PROTECTED {len(manifest.entries)} paths")
         if not count_files(manifest):
             # An empty manifest silently voids the whole anti-tampering
