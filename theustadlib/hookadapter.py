@@ -547,6 +547,10 @@ def _stop_key(payload: dict[str, Any]) -> str | None:
 
 
 def _alive(pid: int) -> bool:
+    if os.name != "posix":
+        # os.kill there terminates the process; hook mode is POSIX-only, and
+        # a claimant taken for alive only means waiting, then holding.
+        return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

@@ -400,6 +400,7 @@ def test_a_claim_with_no_verdict_in_time_holds_the_stop(
     assert calls == []
 
 
+@posix_only
 def test_the_claude_hooks_take_over_a_stop_whose_plugin_handler_died(
     tmp_path, monkeypatch, capsys
 ):
