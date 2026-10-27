@@ -109,13 +109,13 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install pytest -r requirements.txt   # your install step
-      - uses: YashwanthGathuku/theustad@<full-commit-sha>
-        with:
-          python: python
+      # TheUstad PR check step: available to beta users, who get its setup
+      # instructions with their access. Join the waitlist at <WAITLIST_URL>.
 ```
 
-Replace `<full-commit-sha>` with a commit of this repository, so a pull
-request cannot change the checker either. Replace the install step with
+The PR check is available to beta users, who get setup instructions with
+their access (<WAITLIST_URL>); the setup pins the checker to a full commit, so
+a pull request cannot change it. Replace the install step with
 yours.
 
 **Step 2 (optional).** Commit a policy, `.theustad.json`, to your default

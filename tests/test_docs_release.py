@@ -64,6 +64,7 @@ def test_docs_give_no_public_install_path():
         "grok plugin install YashwanthGathuku/theustad",
         "marketplace add YashwanthGathuku/theustad",
         "MIT License",
+        "uses: YashwanthGathuku/theustad@",
     )
     for path in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]:
         text = path.read_text(encoding="utf-8")

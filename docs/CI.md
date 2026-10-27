@@ -53,16 +53,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install pytest -r requirements.txt   # your own install step
-      - uses: YashwanthGathuku/theustad@<full-commit-sha>
-        with:
-          python: python
+      # TheUstad PR check step: available to beta users, who get its setup
+      # instructions with their access. Join the waitlist at <WAITLIST_URL>.
 ```
 
-TheUstad is in private beta, so the action reference above works only with
-beta access; beta users get the commit to pin with their access. Join the
-waitlist at <WAITLIST_URL>.
+The PR check is available to beta users, who get setup instructions with
+their access (<WAITLIST_URL>).
 
-Pin the action to a full commit SHA. The action's own code then comes from
+The setup pins the action to a full commit SHA. The action's own code then comes from
 TheUstad's repository at that commit, so a pull request cannot edit the
 checker.
 
@@ -84,8 +82,9 @@ Outputs: `verdict`, `audit-log`, and `result` (the path of the JSON result).
 Upload the audit log as an artifact if you want to keep it:
 
 ```yaml
-      - uses: YashwanthGathuku/theustad@<full-commit-sha>
-        id: theustad
+      # TheUstad PR check step: available to beta users, who get its setup
+      # instructions with their access. Join the waitlist at <WAITLIST_URL>.
+      # Give that step `id: theustad`, then:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
