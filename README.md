@@ -1,14 +1,17 @@
 # TheUstad
 
-[![Tests](https://github.com/YashwanthGathuku/theustad/actions/workflows/tests.yml/badge.svg)](https://github.com/YashwanthGathuku/theustad/actions/workflows/tests.yml)
-
 > **Codex says "done." TheUstad checks whether that is true.**
+
+**Private beta.** TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access.
+TheUstad is closed source. The audit-log verifier will be public as
+`theustad-verify`, so anyone can check a TheUstad audit chain without access
+to TheUstad itself.
 
 **New here?** [Getting started](docs/GETTING_STARTED.md) takes you from
 installing TheUstad to every way of using it, step by step: the pull request
 check, hooks for Claude Code, Codex, Copilot, Gemini and Grok, the plugins,
 the wrapper for any agent CLI, the Python API, and your other projects.
-[See it work](docs/EXAMPLES.md) installs the plugin in Claude Code, Codex and
+[See it work](docs/EXAMPLES.md) uses the plugin in Claude Code, Codex and
 Grok Build, runs the same two requests in each, and checks the result; it
 also shows what checks Antigravity's work today.
 
@@ -83,13 +86,13 @@ and recovery mechanics; it does not select a project's verification framework.
 
 ## Quick start
 
-Run these commands from Linux, macOS, or WSL 2. Clone the canonical repository
-and create the trusted environment outside the repository that TheUstad will
-verify:
+TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access.
+
+Run these commands from Linux, macOS, or WSL 2, in the directory of the beta
+package your access gives you, and create the trusted environment outside the
+repository that TheUstad will verify:
 
 ```bash
-git clone https://github.com/YashwanthGathuku/theustad.git
-cd theustad
 python3 -m venv "$HOME/.local/share/theustad/plugin-venv"
 THEUSTAD_PYTHON="$HOME/.local/share/theustad/plugin-venv/bin/python"
 "$THEUSTAD_PYTHON" -m pip install --upgrade pip pytest
@@ -151,9 +154,8 @@ python theustad.py --repo /absolute/path/to/project \
 
 That drives Codex. `--agent claude`, `copilot`, `gemini` or `grok` drives
 those CLIs instead, and `--agent custom --cmd "..."` any other; see the
-[wrapper guide](docs/GENERIC.md). `pip install
-"git+https://github.com/YashwanthGathuku/theustad.git"` installs the same CLI
-as `theustad`, and the [Python API](docs/API.md) beside it.
+[wrapper guide](docs/GENERIC.md). The beta package installs the same CLI as
+`theustad`, and the [Python API](docs/API.md) beside it.
 
 Only exit code `0` with `FINAL VERIFIED` is successful completion. See the
 [real-project reproduction guide](docs/demo/README.md) for ordinary Codex,
@@ -185,10 +187,9 @@ runs the fixed enrolled verifier, and returns failure evidence with exit code
 2 so Claude continues working.
 
 ```bash
-# Install the hooks once, either as the Claude Code plugin ...
-claude plugin marketplace add YashwanthGathuku/theustad
-claude plugin install theustad@theustad
-# ... or into ~/.claude/settings.json from a clone that stays put:
+# Install the hooks once, either as the Claude Code plugin
+# (theustad@theustad, with the commands from your beta access) ...
+# ... or into ~/.claude/settings.json from a beta install that stays put:
 python theustad.py install-hooks
 
 # Then enroll each repository it should protect:
@@ -488,11 +489,10 @@ behavior exercised by the complete WSL run. The B3/B4 original audit root is:
 d16ed29de2e6408f5ed1a520759caa1cdd40236f5006cc2f001ba9c7caf96aab
 ```
 
-The AGPL release update added a license regression check; the native Windows
+A later release update added a packaging regression check; the native Windows
 suite then recorded `189 passed, 4 skipped`. A fresh Codex process loaded
-`$theustad:doctor` from the refreshed cache-busted package and independently
-reported `AGPL-3.0-or-later`. The exact package version and captured Codex task
-ID are recorded in
+`$theustad:doctor` from the refreshed cache-busted package. The exact package
+version and captured Codex task ID are recorded in
 [`agpl_release_validation.txt`](docs/evidence/theustad-1.0/agpl_release_validation.txt).
 The earlier `$theustad:audit` chain-validation proof remains captured in
 [`plugin_codex_audit.txt`](docs/evidence/theustad-1.0/plugin_codex_audit.txt).
@@ -541,15 +541,19 @@ address the bootstrap case where the host never invokes TheUstad. Retry
 exhaustion is recorded and surfaced as `FINAL RETRY_EXHAUSTED`; it is never
 renamed `VERIFIED`.
 
-## License and attribution
+## Availability
 
-TheUstad is licensed under the [MIT License](LICENSE). Preserve the copyright
-notice and the attribution in [NOTICE](NOTICE) when redistributing copies.
+TheUstad is closed-source software in private beta; it is not open source.
+Join the waitlist at <WAITLIST_URL>; beta users get install instructions with
+their access. The audit-log verifier will be published separately as
+`theustad-verify`, so an audit chain can be checked by anyone.
+
+TheUstad 1.0 - originally developed by Yashwanth Gathuku.
 
     TheUstad 1.0 - originally developed by Yashwanth Gathuku
 
 ## OpenAI Build Week
 
-TheUstad was prepared for OpenAI Build Week with Codex and GPT-5.6. The public
+TheUstad was prepared for OpenAI Build Week with Codex and GPT-5.6. The
 repository, plugin, CLI, narrated demo, and reproducible evidence all use the
 same TheUstad identity and enforcement core.

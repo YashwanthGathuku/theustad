@@ -21,29 +21,27 @@ because they require POSIX process-group termination.
 
 ## Fresh install
 
-Install the plugin from GitHub, and create a trusted environment outside any
-target repository:
+TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access.
+
+Install the plugin with the commands that come with your beta access, and
+create a trusted environment outside any target repository:
 
 ```bash
-codex plugin marketplace add YashwanthGathuku/theustad
-codex plugin add theustad@theustad
 python3 -m venv "$HOME/.local/share/theustad/plugin-venv"
 "$HOME/.local/share/theustad/plugin-venv/bin/python" -m pip install --upgrade pip pytest
 ```
 
-Add `--ref <branch, tag or commit>` to the first command to install a
-particular version. `codex plugin list --json` then shows `theustad@theustad`
+`codex plugin list --json` then shows `theustad@theustad`
 with `installed` and `enabled` set to `true`; before `plugin add` it lists
 nothing, because it shows installed plugins only. Restart Codex after
 installing or updating the plugin.
 
-### From a clone
+### From the beta package
 
-Or clone TheUstad and install it into your personal marketplace:
+Or install it into your personal marketplace from the beta package's
+directory:
 
 ```bash
-git clone https://github.com/YashwanthGathuku/theustad.git
-cd theustad
 python3 -m venv "$HOME/.local/share/theustad/plugin-venv"
 THEUSTAD_PYTHON="$HOME/.local/share/theustad/plugin-venv/bin/python"
 "$THEUSTAD_PYTHON" -m pip install --upgrade pip pytest
@@ -121,7 +119,7 @@ toolchain before running `$theustad:doctor` or `$theustad:run`.
 
 ## Upgrade or remove
 
-Update a plugin installed from GitHub, then restart Codex:
+Update the plugin, then restart Codex:
 
 ```bash
 codex plugin marketplace upgrade theustad

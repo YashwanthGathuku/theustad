@@ -58,6 +58,10 @@ jobs:
           python: python
 ```
 
+TheUstad is in private beta, so the action reference above works only with
+beta access; beta users get the commit to pin with their access. Join the
+waitlist at <WAITLIST_URL>.
+
 Pin the action to a full commit SHA. The action's own code then comes from
 TheUstad's repository at that commit, so a pull request cannot edit the
 checker.

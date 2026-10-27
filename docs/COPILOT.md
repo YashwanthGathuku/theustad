@@ -17,8 +17,10 @@ recorded from copilot 1.0.95 and is tested against that binary (see
 
 ## 1. Install the hooks
 
+TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access.
+
 ```bash
-git clone https://github.com/YashwanthGathuku/theustad.git ~/theustad
+# ~/theustad is your TheUstad beta install; its instructions come with beta access
 python3 ~/theustad/theustad.py install-hooks --agent copilot
 ```
 
@@ -27,9 +29,9 @@ This writes TheUstad's own hooks file, `~/.copilot/hooks/theustad.json`, or
 every `.json` file in that directory as user-level hooks, so nothing else of
 yours is edited, and a user hook needs no folder trust.
 
-The handlers use the absolute path of the interpreter and of this clone, and
+The handlers use the absolute path of the interpreter and of this install, and
 run Python with `-E -s` so no `PYTHON*` variable decides what TheUstad
-imports. Keep the clone where it is, or run `install-hooks --agent copilot`
+imports. Keep the install where it is, or run `install-hooks --agent copilot`
 again from the new location. `uninstall-hooks --agent copilot` removes the file.
 
 ## 2. Enroll a repository

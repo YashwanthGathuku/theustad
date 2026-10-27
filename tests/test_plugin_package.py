@@ -141,11 +141,12 @@ def test_readme_license_section_states_only_the_current_license():
     """
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    heading = "## License and attribution"
+    heading = "## Availability"
     assert heading in readme
     section = readme.split(heading, 1)[1].split("\n## ", 1)[0]
 
-    assert "[MIT License](LICENSE)" in section
+    assert "closed-source software in private beta" in section
+    assert "theustad-verify" in section
     assert "TheUstad 1.0 - originally developed by Yashwanth Gathuku" in section
     for retired in ("AGPL", "Affero", "GNU General Public License", "section 13"):
         assert retired not in section
@@ -456,7 +457,7 @@ def test_readme_documents_complete_plugin_workflow_and_platform_boundary():
         "Claude Code hook (experimental)",
         "docs/demo/README.md",
         "docs/PLUGIN_GUIDE.md",
-        "[MIT License](LICENSE)",
+        "theustad-verify",
     ):
         assert required in readme
 
@@ -477,7 +478,7 @@ def test_readme_leads_with_verified_problem_and_single_core_architecture():
         "allowlisted copy",
         "TheUstad succeeds when completion becomes falsifiable and reproducible",
         "explicit custom verifier",
-        "[MIT License](LICENSE)",
+        "theustad-verify",
     ):
         assert required in readme
 

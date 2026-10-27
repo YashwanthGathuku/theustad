@@ -2,26 +2,21 @@
 
 One small project with a bug, the same two requests in each agent, and how to
 check what TheUstad did. Claude Code, Codex and Grok Build install TheUstad
-the same way, as a plugin from this repository. Antigravity has no TheUstad
+the same way, as a plugin. TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access. Antigravity has no TheUstad
 plugin yet; [section 5](#5-antigravity) shows what checks its work today.
 
 | Agent | Install | Is it on? | After a session |
 |---|---|---|---|
-| Claude Code | `claude plugin marketplace add YashwanthGathuku/theustad`<br>`claude plugin install theustad@theustad` | `/theustad:status` | `theustad verify-chain --repo . --vendor claude` |
-| Codex | `codex plugin marketplace add YashwanthGathuku/theustad`<br>`codex plugin add theustad@theustad` | `$theustad:doctor ...` | `$theustad:audit ...` |
-| Grok Build | `grok plugin install YashwanthGathuku/theustad --trust` | `grok inspect` | `theustad verify-chain --repo . --vendor grok` |
+| Claude Code | plugin `theustad@theustad`, from your beta access | `/theustad:status` | `theustad verify-chain --repo . --vendor claude` |
+| Codex | plugin `theustad@theustad`, from your beta access | `$theustad:doctor ...` | `$theustad:audit ...` |
+| Grok Build | plugin `theustad`, installed with `--trust`, from your beta access | `grok inspect` | `theustad verify-chain --repo . --vendor grok` |
 | Antigravity | no plugin yet | | `theustad ci --base main` |
 
 ## 1. Once: TheUstad and a trial project
 
 Install TheUstad outside any project (the guide's
-[section 1](GETTING_STARTED.md#1-install-theustad)):
-
-```bash
-python3 -m venv ~/.local/share/theustad/venv
-~/.local/share/theustad/venv/bin/pip install "git+https://github.com/YashwanthGathuku/theustad.git"
-mkdir -p ~/.local/bin && ln -sf ~/.local/share/theustad/venv/bin/theustad ~/.local/bin/theustad
-```
+[section 1](GETTING_STARTED.md#1-install-theustad)), as your beta access
+instructions describe, so that `theustad --help` runs.
 
 Make a project with a bug and the test that catches it:
 
@@ -58,15 +53,11 @@ Before moving to the next agent, put the bug back:
 
 ## 2. Claude Code
 
-**Install** the plugin:
-
-```bash
-claude plugin marketplace add YashwanthGathuku/theustad
-claude plugin install theustad@theustad
-```
+**Install** the plugin with the commands that come with your beta access.
 
 `theustad status --repo ~/theustad-trial` now shows
-`CLAUDE_PLUGIN installed ...`.
+`CLAUDE_PLUGIN installed ...` (`installed-unverified` until Claude Code's
+`enabledPlugins` names it).
 
 **Run** `claude` in `~/theustad-trial`, then:
 
@@ -101,11 +92,10 @@ It prints `VALID`, the number of records, and the root, which matches the
 The Codex plugin runs your task in a separate child Codex session that
 TheUstad controls, and reports the verdict.
 
-**Install** the plugin, and a Python with pytest for it to verify with:
+**Install** the plugin with the commands that come with your beta access,
+and a Python with pytest for it to verify with:
 
 ```bash
-codex plugin marketplace add YashwanthGathuku/theustad
-codex plugin add theustad@theustad
 python3 -m venv ~/.local/share/theustad/plugin-venv
 ~/.local/share/theustad/plugin-venv/bin/pip install -q pytest
 codex login status
@@ -152,16 +142,16 @@ Code, add its hooks too: `theustad install-hooks --agent codex`, then run
 
 ## 4. Grok Build
 
-**Install** the plugin. `--trust` lets Grok run its hooks; without it Grok
-installs nothing:
+**Install** the plugin with the `grok plugin install ... --trust` command
+that comes with your beta access. `--trust` lets Grok run its hooks; without
+it Grok installs nothing. Then:
 
 ```bash
-grok plugin install YashwanthGathuku/theustad --trust
 grok inspect
 ```
 
 `grok inspect` lists `inline  plugin: theustad` under Hooks, and
-`theustad status --repo ~/theustad-trial` shows `GROK_PLUGIN installed ...`.
+`theustad status --repo ~/theustad-trial` shows `GROK_PLUGIN installed-unverified ...`.
 
 **Run** `grok` in `~/theustad-trial`, or one prompt at a time:
 

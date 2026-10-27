@@ -7,11 +7,8 @@ the same code.
 
 ## Install
 
-Into the environment your program runs in:
-
-```bash
-pip install "git+https://github.com/YashwanthGathuku/theustad.git"
-```
+TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access. Install the beta package into the environment your program runs
+in, as those instructions describe.
 
 TheUstad uses only the Python standard library. The verifier runs in the
 project under test, with that project's own test tools.

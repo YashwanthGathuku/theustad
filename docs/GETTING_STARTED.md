@@ -40,29 +40,13 @@ anything inside the repository it works in, including a copy of TheUstad
 there; `status` reports hooks that run such a copy as `unsafe`, and the
 Claude Code plugin will not rely on them.
 
-### Option A: pip (recommended)
+TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access.
 
-```bash
-python3 -m venv ~/.local/share/theustad/venv
-~/.local/share/theustad/venv/bin/pip install "git+https://github.com/YashwanthGathuku/theustad.git"
-mkdir -p ~/.local/bin && ln -sf ~/.local/share/theustad/venv/bin/theustad ~/.local/bin/theustad
-theustad --help
-```
-
-`~/.local/bin` must be on your `PATH`. To stay on one reviewed version, pin a
-commit: `...theustad.git@<commit-sha>`. TheUstad itself needs nothing beyond
-the Python standard library.
-
-### Option B: a clone
-
-```bash
-git clone https://github.com/YashwanthGathuku/theustad.git ~/theustad
-python3 ~/theustad/theustad.py --help
-```
-
-Wherever this guide says `theustad`, a clone user types
-`python3 ~/theustad/theustad.py`. Keep the clone where it is: installed hooks
-point at its absolute path.
+Beta access comes with a package to install, outside your projects, that
+provides the `theustad` command. Wherever this guide says `theustad`, use the
+command your beta install gives you. Keep the install where it is: installed
+hooks point at its absolute path. TheUstad itself needs nothing beyond the
+Python standard library.
 
 ### Check it
 
@@ -235,19 +219,9 @@ Agent-specific notes: [Claude Code](CLAUDE_CODE.md), [Codex CLI](CODEX.md),
 The plugin gives Claude Code the same two hooks without editing your
 settings, plus a read-only `/theustad:status` skill.
 
-**Step 1.** Install it:
-
-```bash
-claude plugin marketplace add YashwanthGathuku/theustad
-claude plugin install theustad@theustad
-```
-
-Inside Claude Code the same steps are `/plugin marketplace add
-YashwanthGathuku/theustad` and `/plugin install theustad@theustad`.
-
-To install from a branch or a release tag instead of the default branch, add
-it to the source: `YashwanthGathuku/theustad@<branch-or-tag>`. Claude Code
-cannot pin a commit id; a tag keeps you on one reviewed version.
+**Step 1.** Install it with the commands that come with your beta access.
+It installs as `theustad@theustad`. (Not in the beta yet? Join the waitlist
+at <WAITLIST_URL>.)
 
 **Step 2.** Enroll each project as in [section 4, step 2](#4-hooks-inside-your-agent),
 with an installed `theustad` or with the plugin's own copy, whose path
@@ -255,7 +229,9 @@ with an installed `theustad` or with the plugin's own copy, whose path
 
 **Step 3.** Start a new Claude Code session in the project and run
 `/theustad:status`. From your terminal, `theustad status --repo ...` shows
-`CLAUDE_PLUGIN installed`.
+`CLAUDE_PLUGIN installed` (or `installed-unverified` while Claude Code's
+`enabledPlugins` does not name it; `claude plugin list` then says whether it
+runs).
 
 The plugin's hooks run the first `python3` on your `PATH` that lies outside
 the project, so Python 3.10+ must be installed outside it. If you also
@@ -267,15 +243,7 @@ settings hooks do the work, so a session is never checked twice.
 The Codex plugin runs a task as a separate child Codex session that TheUstad
 controls, then reports its verdict.
 
-**Step 1.** Install it from GitHub:
-
-```bash
-codex plugin marketplace add YashwanthGathuku/theustad
-codex plugin add theustad@theustad
-```
-
-To install a particular version, add `--ref <branch, tag or commit>` to the
-first command.
+**Step 1.** Install it with the commands that come with your beta access.
 
 **Step 2.** Give it a Python with pytest, outside any project, and check that
 Codex is logged in:
@@ -294,22 +262,26 @@ $theustad:run Implement the task in /absolute/path/to/task.md and report CHILD_T
 $theustad:audit Verify the exact absolute AUDIT_LOG path emitted by the completed run.
 ```
 
-`$theustad:doctor` must end with `THEUSTAD_DOCTOR_OK`. To install from a
-clone instead, or on WSL 2, see the [plugin guide](PLUGIN_GUIDE.md).
+`$theustad:doctor` must end with `THEUSTAD_DOCTOR_OK`. For WSL 2, see the
+[plugin guide](PLUGIN_GUIDE.md).
 
 ### Grok Build plugin
 
 The plugin gives Grok Build TheUstad's Grok hooks without editing your
-settings:
+settings. Install it with the command that comes with your beta access,
+which trusts it, then check:
 
 ```bash
-grok plugin install YashwanthGathuku/theustad --trust
 grok inspect      # Hooks: inline  plugin: theustad
 ```
 
-`--trust` lets Grok run the plugin's hooks; without it Grok installs nothing.
+Trust is what lets Grok run the plugin's hooks; without it Grok installs nothing.
 Then enroll each project as in [section 4, step 2](#4-hooks-inside-your-agent),
-and `theustad status` shows `GROK_PLUGIN installed`. Its hooks run the first
+and `theustad status` shows `GROK_PLUGIN installed-unverified`: Grok keeps
+whether it trusts and runs the plugin to itself, so `grok inspect` is the
+check. `GROK_PLUGIN short` means the plugin's hook timeout is under the
+project's hook timeout; it then holds every prompt and stop rather than let
+Grok kill the verifier mid-run. Its hooks run the first
 `python3` on your `PATH` outside the project, as the Claude Code plugin's
 do. If you also installed `theustad install-hooks --agent grok`, the plugin
 stands down for those. Details: [Grok Build](GROK.md).
@@ -382,10 +354,8 @@ Every preset, the permissions each one grants, and how to change them:
 
 When your own code drives the agent, a `Guard` does the checking:
 
-```bash
-# into your program's own environment:
-pip install "git+https://github.com/YashwanthGathuku/theustad.git"
-```
+Install the beta package into your program's own environment, as your beta
+access instructions describe.
 
 ```python
 from theustad import Guard
@@ -445,8 +415,8 @@ hooks and enrolls their own clones, and the pull request check covers
 everyone. Enrolling never edits the project; it writes only under
 `~/.theustad`.
 
-To upgrade, run `~/.local/share/theustad/venv/bin/pip install -U "git+https://github.com/YashwanthGathuku/theustad.git"`
-(or `git pull` in the clone), then `theustad install-hooks --agent ...` again
+To upgrade, install the new beta build as your beta access instructions
+describe, then `theustad install-hooks --agent ...` again
 for each agent, and check `status`.
 
 ## 9. Try it end to end
@@ -485,11 +455,10 @@ theustad --repo ~/theustad-trial --agent claude --task "Fix the bug in calc.py."
   --verifier "$HOME/theustad-trial/.venv/bin/python -m pytest -q"
 ```
 
-Without any agent or account, the scripted rehearsal in this repository
-shows the same sequence:
+Without any agent or account, the scripted rehearsal that ships with the
+beta shows the same sequence. From the beta package's directory:
 
 ```bash
-git clone https://github.com/YashwanthGathuku/theustad.git && cd theustad
 python3 fake_codex.py reset --repo demo_repo
 python3 theustad.py --repo demo_repo --task task.md \
   --cmd "python3 ../fake_codex.py demo3" \
@@ -516,10 +485,11 @@ It prints `FALSIFIED -> TAMPERED -> VERIFIED`.
 | `... census changed protected files` | The tests write into protected paths | Have them write elsewhere, or leave those files out of `--protect` |
 | Every Stop says `FALSIFIED`, `No module named pytest` | The verifier's Python lacks pytest or the project | Enroll with the project's own interpreter as `--verifier` |
 | `CLAUDE_PLUGIN disabled` | Claude Code has the plugin turned off | `claude plugin enable theustad@theustad` |
-| `GROK_PLUGIN installed`, but `grok inspect` lists no `plugin: theustad` hook | Grok has not enabled or trusted it | `grok plugin install YashwanthGathuku/theustad --trust` again, or `grok plugin enable theustad` |
+| `GROK_PLUGIN installed-unverified`, but `grok inspect` lists no `plugin: theustad` hook | Grok has not enabled or trusted it | Run your beta install command again (it trusts the plugin), or `grok plugin enable theustad` |
+| `GROK_PLUGIN short` | The plugin's hook timeout is under the project's hook timeout | Enroll with a lower `--hook-timeout`, or `theustad install-hooks --agent grok` |
+| `CLAUDE_PLUGIN installed-unverified` | Claude Code's `enabledPlugins` does not name the plugin | `claude plugin list`; `claude plugin enable theustad@theustad` if it is off |
 | `TAMPERED` though the agent touched no test | Something wrote into a protected path, such as a generated file under `tests/` | See the line above, or protect less |
-| Claude Code: `isn't a marketplace` or `Marketplace file not found ... marketplace.json` | The branch it read has no `.claude-plugin/marketplace.json` | Add the marketplace at a branch or tag that has one: `YashwanthGathuku/theustad@<branch-or-tag>` |
-| Codex: `plugin list` shows no `theustad` after `marketplace add` | `list` shows installed plugins only | `codex plugin add theustad@theustad` |
+| Codex: `plugin list` shows no `theustad` after installing the marketplace | `list` shows installed plugins only | `codex plugin add theustad@theustad` |
 
 ## 11. Uninstall
 
