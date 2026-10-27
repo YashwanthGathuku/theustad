@@ -305,5 +305,5 @@ def test_status_reports_the_plugin_from_claude_codes_own_record(tmp_path, enable
     after = subprocess.run(status, capture_output=True, text=True, env=environment, check=False)
 
     assert "CLAUDE_PLUGIN not-installed" in before.stdout
-    state = "disabled" if enabled is False else "installed"
+    state = {False: "disabled", True: "installed", None: "installed-unverified"}[enabled]
     assert f"CLAUDE_PLUGIN {state} {install}" in after.stdout

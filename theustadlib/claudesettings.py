@@ -68,11 +68,16 @@ def user_settings_path(environ: Mapping[str, str] | None = None) -> Path:
     return home / ".claude" / "settings.json"
 
 
+# The key Claude Code records TheUstad's plugin under: name@marketplace.
+PLUGIN_KEY = "theustad@theustad"
+
+
 def plugin_installs(
     environ: Mapping[str, str] | None = None,
-) -> list[tuple[Path, bool]]:
+) -> list[tuple[Path, bool | None]]:
     """TheUstad's Claude Code plugin installs, from Claude Code's own record,
-    each with whether user settings leave it enabled."""
+    each with whether user settings enable it: True or False where
+    ``enabledPlugins`` says so, None where it does not say."""
     settings_path = user_settings_path(environ)
     try:
         record = json.loads(
@@ -91,14 +96,15 @@ def plugin_installs(
     plugins = record.get("plugins") if isinstance(record, dict) else None
     found = []
     for key, installs in plugins.items() if isinstance(plugins, dict) else ():
-        if not isinstance(key, str) or key.split("@")[0] != "theustad":
+        if not isinstance(key, str) or key != PLUGIN_KEY:
             continue
         for install in installs if isinstance(installs, list) else ():
             path = install.get("installPath") if isinstance(install, dict) else None
             if isinstance(path, str) and (
                 Path(path) / ".claude-plugin" / "plugin.json"
             ).is_file():
-                found.append((Path(path), enabled.get(key) is not False))
+                state = enabled.get(key)
+                found.append((Path(path), state if isinstance(state, bool) else None))
     return found
 
 

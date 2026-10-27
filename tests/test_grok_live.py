@@ -272,7 +272,7 @@ def test_the_grok_plugin_alone_baselines_at_the_prompt_and_sends_grok_back(world
     assert guard.is_file()
     assert _verdicts(environment["THEUSTAD_HOME"]) == ["TAMPERED", "VERIFIED"]
     status = _theustad(environment, "status", "--repo", str(repo)).stdout
-    assert "GROK_PLUGIN installed" in status and "GROK_HOOKS not-installed" in status
+    assert "GROK_PLUGIN installed-unverified" in status and "GROK_HOOKS not-installed" in status
     chain = _theustad(environment, "verify-chain", "--repo", str(repo), "--vendor", "grok")
     assert chain.returncode == 0 and "VALID" in chain.stdout
 

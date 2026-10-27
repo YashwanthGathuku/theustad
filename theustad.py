@@ -828,31 +828,58 @@ def _claude_plugin_status() -> str:
         found = claudesettings.plugin_installs()
     except ValueError:
         return "CLAUDE_PLUGIN unknown (no home directory; set CLAUDE_CONFIG_DIR)"
+    except TypeError:
+        return "CLAUDE_PLUGIN unknown (Claude Code's plugin record is malformed)"
     if not found:
         return "CLAUDE_PLUGIN not-installed"
-    enabled = [path for path, on in found if on]
-    if not enabled:
+    enabled = [path for path, on in found if on is True]
+    if enabled:
         return (
-            f"CLAUDE_PLUGIN disabled {found[0][0]} "
-            "(claude plugin enable theustad@theustad)"
+            f"CLAUDE_PLUGIN installed {enabled[0]} (it stands down where "
+            "CLAUDE_HOOKS are installed)"
+        )
+    unknown = [path for path, on in found if on is None]
+    if unknown:
+        return (
+            f"CLAUDE_PLUGIN installed-unverified {unknown[0]} (settings.json "
+            f"enabledPlugins does not name {claudesettings.PLUGIN_KEY}; "
+            "`claude plugin list` shows whether Claude Code runs it)"
         )
     return (
-        f"CLAUDE_PLUGIN installed {enabled[0]} (it stands down where CLAUDE_HOOKS "
-        "are installed)"
+        f"CLAUDE_PLUGIN disabled {found[0][0]} "
+        f"(claude plugin enable {claudesettings.PLUGIN_KEY})"
     )
 
 
-def _grok_plugin_status() -> str:
-    """The GROK_PLUGIN status line: where TheUstad's Grok plugin is installed."""
+def _grok_plugin_status(hook_timeout: float | None = None) -> str:
+    """The GROK_PLUGIN status line: where TheUstad's Grok plugin is installed.
+
+    Grok keeps whether it trusts and runs a plugin to itself, so an install
+    is never reported as more than ``installed-unverified``.
+    """
     try:
         found = groksettings.plugin_paths()
     except ValueError:
         return "GROK_PLUGIN unknown (no home directory; set GROK_HOME)"
+    except TypeError:
+        return "GROK_PLUGIN unknown (Grok Build's plugin registry is malformed)"
     if not found:
         return "GROK_PLUGIN not-installed"
+    timeout = groksettings.manifest_timeout(found[0])
+    if hook_timeout is not None and (timeout is None or timeout < hook_timeout):
+        return (
+            f"GROK_PLUGIN short {found[0]} (its manifest gives the hooks "
+            f"{timeout:g} s, under this repository's hook_timeout of "
+            f"{hook_timeout:g} s; it holds every prompt and stop here. Lower "
+            "the hook timeout with `theustad.py enroll`, or install the Grok "
+            "hooks with `install-hooks --agent grok`)"
+            if timeout is not None
+            else f"GROK_PLUGIN short {found[0]} (its manifest declares no hooks)"
+        )
     return (
-        f"GROK_PLUGIN installed {found[0]} (it stands down where GROK_HOOKS "
-        "are installed; `grok inspect` shows whether Grok trusts and runs it)"
+        f"GROK_PLUGIN installed-unverified {found[0]} (it stands down where "
+        "GROK_HOOKS are installed; `grok inspect` shows whether Grok trusts "
+        "and runs it)"
     )
 
 
@@ -1142,7 +1169,7 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(_copilot_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_gemini_hook_status(policy.repo, policy.hook_timeout)[0])
     _console_output(_grok_hook_status(policy.repo, policy.hook_timeout)[0])
-    _console_output(_grok_plugin_status())
+    _console_output(_grok_plugin_status(policy.hook_timeout))
     # Grok holds a prompt back without a word in prompt mode, so the reason
     # has to be findable here.
     unclosed = enrollment.held_sessions(groksettings.VENDOR, policy.repo)
