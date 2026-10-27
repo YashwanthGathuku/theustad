@@ -463,3 +463,33 @@ def test_the_cli_routes_grok_hooks(tmp_path):
     assert blocked.returncode == 2
     assert "TAMPERED" in blocked.stderr
     assert (repo / "tests" / "test_guard.py").is_file()
+
+
+def test_grok_1_0_70_session_end_is_not_a_hook_theustad_reads(tmp_path):
+    # Recorded from grok 1.0.70, which sends SessionEnd for every open
+    # session as it quits, a /clear's earlier one included, and never at
+    # the /clear itself.  TheUstad installs no SessionEnd handler: the
+    # closing Stop that follows it is what marks a session closed.
+    repo = _seed_repo(tmp_path)
+
+    with pytest.raises(ValueError, match="unsupported Grok hook event"):
+        hookadapter.parse_grok(_payload("session_end.json", repo))
+    assert "SessionEnd" not in groksettings.HOOK_EVENTS
+
+
+def test_a_grok_clear_after_a_verified_turn_and_a_tamper_takes_no_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    # grok 1.0.70: the turn before the /clear reached VERIFIED, then a
+    # protected test was weakened before the /clear's first prompt.  The
+    # earlier session is still open, so the new id is held, not baselined
+    # over the weakened tree.
+    repo = _enroll(tmp_path, monkeypatch)
+    _verified_turn(monkeypatch, capsys, repo, "first")
+    (repo / "tests" / "test_guard.py").write_text("def test_guard():\n    pass\n")
+
+    code, _, err = _prompt(monkeypatch, capsys, repo, "after-clear")
+
+    assert code == hookadapter.BLOCK
+    assert "no new baseline was created" in err
+    assert enrollment.load_binding("grok", "after-clear") is None

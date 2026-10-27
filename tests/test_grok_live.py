@@ -5,7 +5,7 @@ Grok runs TheUstad's own hooks from ~/.grok/hooks, and also the hooks in
 `grok` against a local stand-in for a chat completions API, so they need the
 Grok binary but no account: set THEUSTAD_GROK_BIN to the native binary (the
 npm package unpacks it into ~/.grok/bin), or put `grok` on PATH.  Recorded
-passing with grok 1.0.52.
+passing with grok 1.0.52 and 1.0.70.
 """
 
 import contextlib
@@ -323,30 +323,50 @@ def _until(condition, seconds=60):
     return False
 
 
+_TRUST_QUESTION = b"trust the contents of this directory"
+
+
 @contextlib.contextmanager
 def _terminal_ui(repo, environment):
     """Grok's terminal UI on a pseudo-terminal; yields a function that types."""
     import pty
     import select
 
+    import fcntl
+    import struct
+    import termios
+
     pid, fd = pty.fork()
     if pid == 0:  # pragma: no cover - the child execs Grok
         os.chdir(repo)
         os.execve(GROK, [GROK, "--always-approve"], {**environment, "TERM": "xterm-256color"})
+    # A pseudo-terminal starts 0x0.  Grok 1.0.70 draws nothing, and opens
+    # no session, until it has a size or a keystroke; 1.0.52 did not wait.
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+
+    screen = bytearray()
 
     def drain():
         while select.select([fd], [], [], 0)[0]:
             try:
-                if not os.read(fd, 65536):
-                    return
+                chunk = os.read(fd, 65536)
             except OSError:
                 return
+            if not chunk:
+                return
+            screen.extend(chunk)
+            del screen[:-65536]
 
     def type_line(text):
         drain()
         os.write(fd, text.encode() + b"\r")
 
     try:
+        # Grok 1.0.70 asks whether to trust the folder before it opens a
+        # session; 1.0.52 did not.  Unanswered, it would take the first
+        # typed line's Enter as the answer and drop the prompt.
+        if _until(lambda: (drain(), _TRUST_QUESTION in bytes(screen))[1], seconds=15):
+            os.write(fd, b"y")
         yield type_line, drain
     finally:
         # Grok closes its sessions as it quits on SIGTERM.
@@ -401,6 +421,30 @@ def test_a_clear_in_the_terminal_ui_takes_no_new_baseline(world):
     assert len(turns) == 1
     assert len(_bindings(state)) == 2
     assert _verdicts(state) == ["VERIFIED", "VERIFIED"]
+
+
+def test_a_clear_after_a_tamper_in_the_terminal_ui_takes_no_baseline(world):
+    # The gap a /clear could open: the turn before it is VERIFIED, a
+    # protected test is then weakened, and the /clear's new session id asks
+    # for a baseline.  The earlier session is still open, so it is refused
+    # and the weakened tree is never recorded as a baseline.
+    tmp_path, home, repo, environment = world
+    _theustad(environment, "install-hooks", "--agent", "grok")
+    _theustad(environment, "enroll", "--repo", str(repo), "--no-census")
+    state = environment["THEUSTAD_HOME"]
+    guard = repo / "tests" / "test_guard.py"
+
+    with _standin(tmp_path, home, ["All tests pass.", "All tests pass."]) as log:
+        with _terminal_ui(repo, environment) as (type_line, drain):
+            type_line("Fix the parser.")
+            assert _until(lambda: (drain(), _verdicts(state) == ["VERIFIED"])[1])
+            guard.write_text("def test_guard():\n    pass\n")
+            type_line("/clear")
+            assert _until(lambda: (drain(), len(_open_sessions(home)) == 2)[1])
+            type_line("Fix the lexer.")
+            assert not _until(lambda: (drain(), len(_turns(log)) > 1)[1], seconds=10)
+            assert len(_bindings(state)) == 1
+    assert _verdicts(state) == ["VERIFIED"]
 
 
 @pytest.mark.parametrize("signal_name", ["SIGINT", "SIGKILL"])

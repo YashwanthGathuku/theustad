@@ -101,7 +101,19 @@ new Grok session in the repository, interactive or with `-p`.
 
 These were observed with grok 1.0.52, in prompt mode and in its terminal UI,
 against a local stand-in for a chat completions API.
-`tests/test_grok_live.py` repeats them when `grok` is installed.
+`tests/test_grok_live.py` repeats them when `grok` is installed, and they
+were rechecked with grok 1.0.70.
+
+- **grok 1.0.70 and `/clear`.** A `/clear` still opens a session with a new
+  id, fires `SessionStart` for it, and leaves the earlier session open (its
+  `SessionEnd` and closing `Stop` come only when Grok quits). The first
+  prompt after it still fires `UserPromptSubmit`, which TheUstad holds back
+  while the earlier session is open, so no new baseline is taken, even over a
+  tree changed after the last verdict. What 1.0.70 changed is its terminal
+  UI: it asks whether to trust the folder before opening any session, and
+  draws nothing on a 0x0 terminal. The live test now sizes its terminal and
+  answers that question; before, the first typed line was consumed as the
+  answer.
 
 - **Grok does not wait for `SessionStart`.** With a five-second
   `SessionStart` hook, the turn's first model request went out before the
