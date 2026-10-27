@@ -277,9 +277,10 @@ def test_the_grok_plugin_alone_baselines_at_the_prompt_and_sends_grok_back(world
     assert chain.returncode == 0 and "VALID" in chain.stdout
 
 
-def test_with_the_claude_hooks_too_only_the_grok_plugin_verifies(world):
-    # Grok runs Claude Code's settings hooks as well; they stand down for a
-    # session the plugin took, instead of sending Grok to install-hooks.
+def test_with_the_claude_hooks_too_each_stop_is_verified_once(world):
+    # Grok runs Claude Code's settings hooks as well, before the plugin's.
+    # For a session the plugin took, whichever runs first judges each stop
+    # and the other stands down: one verdict per stop, and no install-hooks.
     tmp_path, home, repo, environment = world
     _theustad(environment, "install-hooks")
     _install_plugin(tmp_path, environment)

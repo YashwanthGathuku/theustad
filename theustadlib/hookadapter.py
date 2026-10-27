@@ -7,7 +7,9 @@ module, while verifier policy and snapshots remain outside the target repo.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shlex
 import sys
 import time
@@ -527,19 +529,102 @@ def _grok_ended(payload: dict[str, Any]) -> None:
         pass  # Grok ignores this Stop's answer; nothing here may block it
 
 
-def _grok_judged(payload: dict[str, Any]) -> None:
-    """Mark the turn a Grok Stop handler has just answered as judged."""
-    if payload.get("hookEventName") != "stop":
-        return
-    session_id = payload.get("sessionId")
-    if not isinstance(session_id, str) or not session_id:
-        return
+# How often a handler that finds a Stop fire already claimed looks again.
+_STOP_POLL_SECONDS = 0.1
+
+
+def _stop_key(payload: dict[str, Any]) -> str | None:
+    """One Grok Stop fire, the same for every handler Grok runs for it.
+
+    Grok builds the event once and hands each handler the same envelope, so
+    the session, the turn, and the fire's own timestamp name it; a blocked
+    stop fires again, with a new timestamp, for the next round.
+    """
+    parts = [payload.get(key) for key in ("sessionId", "promptId", "timestamp")]
+    if not all(isinstance(part, str) and part for part in parts):
+        return None
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
+def _alive(pid: int) -> bool:
     try:
-        binding = enrollment.load_binding(GROK_VENDOR, session_id)
-        if binding is not None:
-            enrollment.mark_judged(Path(binding.state_dir))
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _stop_wait_seconds(hook_timeout: float) -> float:
+    """How long a handler waits on another's verdict: the verifier's own
+    budget and a margin, inside the handler's 3600 s, so it answers first."""
+    return max(0.0, min(hook_timeout + 60.0, claudesettings.HANDLER_TIMEOUT - 30.0))
+
+
+def _judge_grok_stop_once(payload: dict[str, Any], judge) -> HookResponse:
+    """Judge one Grok Stop fire once, whichever of TheUstad's handlers runs it.
+
+    Grok runs the Stop handlers of ~/.grok/hooks, ~/.claude/settings.json and
+    its plugins one after another for one event, settings before plugins, and
+    delivers every block.  The first handler to claim the fire verifies it
+    and answers; another that finds the verdict recorded lets the stop
+    through, since the block it would repeat is already on its way, and
+    never runs the verifier a second time.  One that finds the claimant
+    still running waits, and if the claimant died without a verdict, takes
+    the fire over and verifies it itself.  If no verdict comes in time it
+    blocks: nothing it can vouch for was verified.
+    """
+    if payload.get("hookEventName") != "stop":
+        return judge()
+    key = _stop_key(payload)
+    session_id = payload.get("sessionId")
+    try:
+        binding = (
+            enrollment.load_binding(GROK_VENDOR, session_id)
+            if isinstance(session_id, str) and session_id
+            else None
+        )
     except (OSError, ValueError):
-        pass
+        binding = None
+    if key is None or binding is None:
+        return judge()
+    state_dir = Path(binding.state_dir)
+    policy = enrollment.find_policy(binding.repo)
+    hook_timeout = policy.hook_timeout if policy is not None else claudesettings.HANDLER_TIMEOUT
+    deadline = time.monotonic() + _stop_wait_seconds(hook_timeout)
+    while True:
+        if enrollment.claim_stop(state_dir, key):
+            try:
+                response = judge()
+            except BaseException:
+                enrollment.release_stop(state_dir, key)
+                raise
+            enrollment.record_stop(state_dir, key, response.exit_code)
+            return response
+        if enrollment.stop_recorded(state_dir, key):
+            return HookResponse(ALLOW)
+        claimant = enrollment.stop_claimant(state_dir, key)
+        if (
+            claimant is not None
+            and not _alive(claimant)
+            and not enrollment.stop_recorded(state_dir, key)
+        ):
+            enrollment.release_stop(state_dir, key)
+            continue
+        if time.monotonic() >= deadline:
+            return HookResponse(
+                BLOCK,
+                stderr=(
+                    "TheUstad: another of TheUstad's handlers claimed this Grok "
+                    "stop and gave no verdict in time, so nothing this handler "
+                    "can vouch for was verified. Keep working; the next stop "
+                    "is verified again."
+                ),
+            )
+        time.sleep(_STOP_POLL_SECONDS)
 
 
 def _grok_plugin_defers(payload: dict[str, Any]) -> bool:
@@ -560,14 +645,13 @@ def _grok_plugin_defers(payload: dict[str, Any]) -> bool:
     return policy is not None and _grok_hooks_cover(policy.repo, policy.hook_timeout)
 
 
-def _grok_session_bound(payload: dict[str, Any], repository: str) -> bool:
-    """Whether TheUstad's Grok plugin is still installed and already judged
-    this session's current turn in ``repository``.
+def _grok_plugin_session(payload: dict[str, Any], repository: str) -> bool:
+    """Whether TheUstad's Grok plugin, still installed, took this session's
+    baseline in ``repository``.
 
-    A binding alone is no such evidence: the plugin may have been removed or
-    untrusted since it took the baseline, or its Stop may have crashed before
-    answering.  Only a Stop handler that answered marks the turn judged, and
-    the next prompt clears the mark.
+    A binding alone is not enough: removed or untrusted since, the plugin no
+    longer clears the last verdict at each prompt, so nothing of this
+    session's later turns could be vouched for.
     """
     session_id = payload.get("sessionId")
     if not isinstance(session_id, str) or not session_id:
@@ -576,9 +660,7 @@ def _grok_session_bound(payload: dict[str, Any], repository: str) -> bool:
         binding = enrollment.load_binding(GROK_VENDOR, session_id)
         if binding is None or Path(binding.repo) != Path(repository):
             return False
-        if not groksettings.plugin_paths():
-            return False
-        return enrollment.is_judged(Path(binding.state_dir))
+        return bool(groksettings.plugin_paths())
     except (OSError, ValueError, TypeError):
         return False
 
@@ -637,9 +719,13 @@ def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
     session: Grok does not wait for SessionStart, so a baseline taken there
     races the agent.  TheUstad's own Grok hooks, and its Grok plugin, take
     it at UserPromptSubmit instead.  So these let Grok through where nothing
-    is enrolled, stand down where the Grok hooks are installed or where the
-    Grok plugin, still installed, already answered this turn's stop, and otherwise block the stop, saying what
-    to install, rather than let it through unverified.
+    is enrolled, and stand down where the Grok hooks are installed.  Where
+    the Grok plugin, still installed, took the session's baseline, they judge
+    the stop against it, once between them and the plugin's own Stop (see
+    ``_judge_grok_stop_once``): Grok runs these before the plugin's, so
+    waiting on the plugin's verdict here would wait on a handler that has
+    not started.  Otherwise they block the stop, saying what to install,
+    rather than let it through unverified.
     """
     if payload.get("hookEventName") != "stop" or _grok_session_end(payload):
         return HookResponse(ALLOW)
@@ -650,9 +736,12 @@ def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
     if (
         policy is None
         or _grok_hooks_cover(policy.repo, policy.hook_timeout)
-        or _grok_session_bound(payload, policy.repo)
     ):
         return HookResponse(ALLOW)
+    if _grok_plugin_session(payload, policy.repo):
+        return _judge_grok_stop_once(
+            payload, lambda: dispatch(GROK_VENDOR, payload)
+        )
     session_id = payload.get("sessionId")
     try:
         bound = isinstance(session_id, str) and bool(session_id) and (
@@ -678,8 +767,8 @@ def _grok_through_claude(payload: dict[str, Any]) -> HookResponse:
             "wait for SessionStart, so their baseline would race the agent. "
             + (
                 "TheUstad's Grok plugin took this session's baseline, but it "
-                "is no longer installed or did not answer this turn's stop "
-                "(it may have been removed, untrusted, or crashed), so this "
+                "is no longer installed (it may have been removed or "
+                "untrusted), so this "
                 "turn is unverified. "
                 if bound
                 else ""
@@ -816,7 +905,7 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         # The turn it starts may edit the tree, so the last clean verdict no
         # longer vouches for it.
         enrollment.clear_settled(Path(existing.state_dir))
-        enrollment.clear_judged(Path(existing.state_dir))
+        enrollment.clear_stops(Path(existing.state_dir))
         return HookResponse(ALLOW)
     if existing is not None:
         loaded = _load_session(event, vendor)
@@ -1486,9 +1575,13 @@ def main(argv: Sequence[str]) -> int:
         if vendor == GROK_VENDOR and _grok_session_end(payload):
             _grok_ended(payload)
             return ALLOW
-        response = dispatch(vendor, payload, expected_event=expected_event)
         if vendor == GROK_VENDOR:
-            _grok_judged(payload)
+            response = _judge_grok_stop_once(
+                payload,
+                lambda: dispatch(vendor, payload, expected_event=expected_event),
+            )
+        else:
+            response = dispatch(vendor, payload, expected_event=expected_event)
         # Emitting is inside the guard too: a BrokenPipeError or an
         # unserializable payload here would otherwise escape as exit 1.
         exit_code = _emit(

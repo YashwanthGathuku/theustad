@@ -12,6 +12,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -187,12 +189,12 @@ def _plugin_turn(monkeypatch, capsys, repo, stop=True, session_id=SESSION):
         assert answered[0] == hookadapter.ALLOW, answered
 
 
-def test_the_claude_hooks_stand_down_for_a_turn_the_grok_plugin_judged(
+def test_the_claude_hooks_stand_down_for_a_stop_the_grok_plugin_judged(
     tmp_path, monkeypatch, capsys
 ):
     # Grok also runs Claude Code's settings hooks.  Without the Grok hooks
     # installed they hold every stop, unless TheUstad's plugin, still
-    # installed, already answered this turn's stop.
+    # installed, took the baseline: then one of the two judges each stop.
     repo = _enroll(tmp_path, monkeypatch)
     monkeypatch.setattr(hookadapter, "run_verifier", _passing)
     _install_grok_plugin()
@@ -244,23 +246,191 @@ def test_the_claude_hooks_verify_again_once_the_plugin_is_removed_mid_session(
     claude = _main(monkeypatch, capsys, ["claude", "Stop"], _payload("stop.json", repo))
 
     assert claude[0] == hookadapter.BLOCK
-    assert "no longer installed or did not answer" in claude[2]
+    assert "no longer installed" in claude[2]
 
 
-def test_the_claude_hooks_hold_a_turn_whose_plugin_stop_crashed(
+def _counting(calls, result=_passing):
+    def run(*args):
+        calls.append(args)
+        return result(*args)
+    return run
+
+
+def _tampered(*_args):
+    return VerificationResult(
+        argv=(sys.executable, "-c", "pass"), exit_code=1, output="1 failed\n",
+        tail=("1 failed",), timed_out=False, warning=None,
+    )
+
+
+def _stop_state(repo):
+    binding = enrollment.load_binding(hookadapter.GROK_VENDOR, SESSION)
+    stop = _payload("stop.json", repo)
+    return Path(binding.state_dir), hookadapter._stop_key(stop), stop
+
+
+def test_settings_hook_first_judges_once_and_the_plugin_stands_down(
     tmp_path, monkeypatch, capsys
 ):
-    # A second prompt starts a new turn; the plugin's Stop for it never ran.
+    # Grok runs ~/.claude/settings.json's Stop before the plugin's.
+    repo = _enroll(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(hookadapter, "run_verifier", _counting(calls, _tampered))
+    _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo, stop=False)
+    stop = _payload("stop.json", repo)
+
+    claude = _main(monkeypatch, capsys, ["claude", "Stop"], stop)
+    plugin = _main(monkeypatch, capsys, [groksettings.PLUGIN_VENDOR, "Stop"], stop)
+
+    assert claude[0] == hookadapter.BLOCK
+    assert plugin == (hookadapter.ALLOW, "", "")
+    assert len(calls) == 1
+
+
+def test_plugin_first_judges_once_and_the_settings_hook_stands_down(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(hookadapter, "run_verifier", _counting(calls, _tampered))
+    _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo, stop=False)
+    stop = _payload("stop.json", repo)
+
+    plugin = _main(monkeypatch, capsys, [groksettings.PLUGIN_VENDOR, "Stop"], stop)
+    claude = _main(monkeypatch, capsys, ["claude", "Stop"], stop)
+
+    assert plugin[0] == hookadapter.BLOCK
+    assert claude == (hookadapter.ALLOW, "", "")
+    assert len(calls) == 1
+
+
+def test_the_next_fire_of_a_held_stop_is_judged_again(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(hookadapter, "run_verifier", _counting(calls))
+    _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo, stop=False)
+
+    _main(monkeypatch, capsys, ["claude", "Stop"], _payload("stop.json", repo))
+    _main(monkeypatch, capsys, ["claude", "Stop"],
+          _payload("stop.json", repo, timestamp="2026-10-13T02:29:00+00:00"))
+
+    assert len(calls) == 2
+
+
+def test_a_concurrent_handler_waits_for_the_claimants_verdict(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(hookadapter, "run_verifier", _counting(calls))
+    _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo, stop=False)
+    state_dir, key, stop = _stop_state(repo)
+    assert enrollment.claim_stop(state_dir, key)  # held by a live process
+    timer = threading.Timer(0.5, enrollment.record_stop, (state_dir, key, 2))
+    timer.start()
+    try:
+        claude = _main(monkeypatch, capsys, ["claude", "Stop"], stop)
+    finally:
+        timer.join()
+
+    assert claude == (hookadapter.ALLOW, "", "")
+    assert calls == []
+
+
+def test_two_handlers_at_once_judge_one_stop_once(tmp_path, monkeypatch):
+    # Grok runs them in turn; this holds should they ever run alongside.
+    repo = _enroll(tmp_path, monkeypatch)
+    stop = _payload("stop.json", repo)
+    state_dir = tmp_path / "state"
+    calls = []
+    barrier = threading.Barrier(2)
+    results = []
+
+    def judge():
+        calls.append(1)
+        time.sleep(0.3)
+        return hookadapter.HookResponse(hookadapter.BLOCK, stderr="held")
+
+    class Binding:
+        pass
+
+    binding = Binding()
+    binding.state_dir = str(state_dir)
+    binding.repo = str(repo)
+    monkeypatch.setattr(enrollment, "load_binding", lambda *_a: binding)
+
+    def run():
+        barrier.wait()
+        results.append(hookadapter._judge_grok_stop_once(stop, judge))
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(calls) == 1
+    assert sorted(response.exit_code for response in results) == [
+        hookadapter.ALLOW, hookadapter.BLOCK,
+    ]
+
+
+def test_a_claim_with_no_verdict_in_time_holds_the_stop(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(hookadapter, "run_verifier", _counting(calls))
+    monkeypatch.setattr(hookadapter, "_stop_wait_seconds", lambda _timeout: 0.3)
+    _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo, stop=False)
+    state_dir, key, stop = _stop_state(repo)
+    assert enrollment.claim_stop(state_dir, key)  # live, and never answers
+
+    claude = _main(monkeypatch, capsys, ["claude", "Stop"], stop)
+
+    assert claude[0] == hookadapter.BLOCK
+    assert "no verdict in time" in claude[2]
+    assert calls == []
+
+
+def test_the_claude_hooks_take_over_a_stop_whose_plugin_handler_died(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _enroll(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(hookadapter, "run_verifier", _counting(calls))
+    _install_grok_plugin()
+    _plugin_turn(monkeypatch, capsys, repo, stop=False)
+    state_dir, key, stop = _stop_state(repo)
+    dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                          capture_output=True, text=True, check=True)
+    enrollment.claim_stop(state_dir, key)
+    (state_dir / "stops" / f"{key}.claim").write_text(dead.stdout.strip())
+
+    claude = _main(monkeypatch, capsys, ["claude", "Stop"], stop)
+
+    assert claude[0] == hookadapter.ALLOW
+    assert len(calls) == 1
+
+
+def test_a_new_prompt_clears_the_last_turns_claims(tmp_path, monkeypatch, capsys):
     repo = _enroll(tmp_path, monkeypatch)
     monkeypatch.setattr(hookadapter, "run_verifier", _passing)
     _install_grok_plugin()
     _plugin_turn(monkeypatch, capsys, repo)
+    state_dir, key, _stop = _stop_state(repo)
+    assert enrollment.stop_recorded(state_dir, key)
+
     _plugin_turn(monkeypatch, capsys, repo, stop=False)
 
-    claude = _main(monkeypatch, capsys, ["claude", "Stop"], _payload("stop.json", repo))
-
-    assert claude[0] == hookadapter.BLOCK
-    assert "did not answer" in claude[2]
+    assert not enrollment.stop_recorded(state_dir, key)
 
 
 def test_the_manifest_timeout_is_what_grok_applies():

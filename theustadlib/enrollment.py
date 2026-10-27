@@ -569,21 +569,67 @@ def is_settled(state_dir: Path) -> bool:
     return (state_dir / "settled.json").is_file()
 
 
-def mark_judged(state_dir: Path) -> None:
-    """Record that a TheUstad Stop handler answered this session's current turn."""
-    _atomic_json(state_dir / "judged.json", {"judged": True})
+# One Grok Stop fire reaches TheUstad twice when its Grok plugin and Claude
+# Code's settings hooks are both installed: Grok runs every source's Stop
+# handlers, one after another, for the same event.  The first handler to
+# claim the fire judges it; the other leaves it to that verdict.
+def _stop_path(state_dir: Path, key: str, suffix: str) -> Path:
+    if not key or not all(character in "0123456789abcdef" for character in key):
+        raise ValueError("stop key must be a hex digest")
+    return state_dir / "stops" / f"{key}.{suffix}"
 
 
-def clear_judged(state_dir: Path) -> None:
-    """A new turn has begun: no handler has answered it yet."""
+def claim_stop(state_dir: Path, key: str) -> bool:
+    """Claim the Stop fire ``key`` for this process; False if already held."""
+    path = _stop_path(state_dir, key, "claim")
+    _secure_directory(path.parent)
     try:
-        (state_dir / "judged.json").unlink()
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        output.write(str(os.getpid()))
+    return True
+
+
+def stop_claimant(state_dir: Path, key: str) -> int | None:
+    """The process holding ``key``, or None while it is still writing its pid."""
+    try:
+        text = _stop_path(state_dir, key, "claim").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def release_stop(state_dir: Path, key: str) -> None:
+    try:
+        _stop_path(state_dir, key, "claim").unlink()
     except FileNotFoundError:
         pass
 
 
-def is_judged(state_dir: Path) -> bool:
-    return (state_dir / "judged.json").is_file()
+def record_stop(state_dir: Path, key: str, exit_code: int) -> None:
+    """Record that the claimant judged ``key`` and answered Grok."""
+    _atomic_json(_stop_path(state_dir, key, "json"), {"exit_code": exit_code})
+
+
+def stop_recorded(state_dir: Path, key: str) -> bool:
+    return _stop_path(state_dir, key, "json").is_file()
+
+
+def clear_stops(state_dir: Path) -> None:
+    """A new turn has begun: no earlier fire's claim speaks for it."""
+    directory = state_dir / "stops"
+    if not directory.is_dir():
+        return
+    for entry in directory.iterdir():
+        try:
+            entry.unlink()
+        except (FileNotFoundError, IsADirectoryError, PermissionError):
+            pass
 
 
 def mark_released(state_dir: Path) -> None:
