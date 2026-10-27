@@ -33,6 +33,29 @@ DEFAULT_PATTERNS = (
     "usercustomize.py",
 )
 
+# A pattern that starts with ``**/``, like ``**/conftest.py``, does not reach
+# inside a virtual environment kept in the project.  pytest never recurses
+# into a directory holding one of these files, whatever ``norecursedirs``
+# says, so it loads no conftest.py from there, and installing a package into
+# the environment is not tampering.
+_ENVIRONMENT_MARKERS = ("pyvenv.cfg", "conda-meta/history")
+# An agent can write a pyvenv.cfg anywhere, though, and pytest still loads
+# conftest.py from the directories it starts in, their parents and their
+# ``test*`` subdirectories.  So an environment counts only at or below a
+# directory pytest's default ``norecursedirs`` names: pytest is not started
+# inside one.  ``*.egg`` is left out: ``test.egg`` would be one of those
+# subdirectories.
+_UNSEARCHED_DIRECTORIES = (
+    ".*",
+    "venv",
+    "node_modules",
+    "build",
+    "dist",
+    "CVS",
+    "_darcs",
+    "{arch}",
+)
+
 
 @dataclass(frozen=True)
 class ManifestEntry:
@@ -86,8 +109,12 @@ def _normalize_patterns(patterns: Iterable[str]) -> tuple[str, ...]:
     return tuple(pattern.replace("\\", "/").removeprefix("./") for pattern in patterns)
 
 
-def _matches(path: str, patterns: tuple[str, ...]) -> bool:
+def _matches(
+    path: str, patterns: tuple[str, ...], in_environment: bool = False
+) -> bool:
     for pattern in patterns:
+        if in_environment and pattern.startswith("**/"):
+            continue
         if fnmatchcase(path, pattern):
             return True
         if pattern.endswith("/**") and path == pattern[:-3].rstrip("/"):
@@ -95,23 +122,76 @@ def _matches(path: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
-def _iter_entries(repo: Path):
-    stack = [repo]
+def _unsearched(relative: str) -> bool:
+    """Whether pytest's default ``norecursedirs`` names a directory on the path."""
+    return any(
+        fnmatchcase(part, pattern)
+        for part in relative.split("/")
+        for pattern in _UNSEARCHED_DIRECTORIES
+    )
+
+
+def _held(paths: Iterable[str]) -> frozenset[str]:
+    """Each path and every directory above it.
+
+    A directory the baseline protects anything in is never an environment:
+    a pyvenv.cfg written beside a protected file does not unprotect it.
+    """
+    held: set[str] = set()
+    for path in paths:
+        parts = path.split("/")
+        held.update("/".join(parts[:depth]) for depth in range(1, len(parts) + 1))
+    return frozenset(held)
+
+
+def _is_environment(path: Path, relative: str, held: frozenset[str]) -> bool:
+    if relative in held or not _unsearched(relative):
+        return False
+    for marker in _ENVIRONMENT_MARKERS:
+        try:
+            if stat.S_ISREG((path / marker).lstat().st_mode):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _in_environment(path: str, environments: frozenset[str]) -> bool:
+    parts = path.split("/")
+    return any("/".join(parts[:depth]) in environments for depth in range(1, len(parts)))
+
+
+def _iter_entries(repo: Path, held: frozenset[str] = frozenset()):
+    """Yield every entry below ``repo``, and whether it is inside an environment."""
+    stack = [(repo, False)]
     while stack:
-        directory = stack.pop()
+        directory, in_environment = stack.pop()
         with os.scandir(directory) as entries:
             for entry in entries:
                 path = Path(entry.path)
                 relative = path.relative_to(repo).as_posix()
                 if entry.is_symlink():
-                    yield relative, path, "symlink", entry.stat(follow_symlinks=False)
+                    file_type = "symlink"
                 elif entry.is_dir(follow_symlinks=False):
-                    yield relative, path, "directory", entry.stat(follow_symlinks=False)
-                    stack.append(path)
+                    file_type = "directory"
                 elif entry.is_file(follow_symlinks=False):
-                    yield relative, path, "file", entry.stat(follow_symlinks=False)
+                    file_type = "file"
                 else:
-                    yield relative, path, "other", entry.stat(follow_symlinks=False)
+                    file_type = "other"
+                yield (
+                    relative,
+                    path,
+                    file_type,
+                    entry.stat(follow_symlinks=False),
+                    in_environment,
+                )
+                if file_type == "directory":
+                    stack.append(
+                        (
+                            path,
+                            in_environment or _is_environment(path, relative, held),
+                        )
+                    )
 
 
 def _open_regular(path: Path):
@@ -147,10 +227,14 @@ def _hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _scan(repo: Path, patterns: tuple[str, ...]) -> dict[str, ManifestEntry]:
+def _scan(
+    repo: Path, patterns: tuple[str, ...], held: frozenset[str] = frozenset()
+) -> dict[str, ManifestEntry]:
     entries: dict[str, ManifestEntry] = {}
-    for relative, path, file_type, path_stat in _iter_entries(repo):
-        if not _matches(relative, patterns):
+    for relative, path, file_type, path_stat, in_environment in _iter_entries(
+        repo, held
+    ):
+        if not _matches(relative, patterns, in_environment):
             continue
 
         mode = stat.S_IMODE(path_stat.st_mode)
@@ -203,8 +287,10 @@ def freeze(
     entries: dict[str, ManifestEntry] = {}
 
     try:
-        for relative, path, file_type, path_stat in _iter_entries(repository):
-            if not _matches(relative, normalized_patterns):
+        for relative, path, file_type, path_stat, in_environment in _iter_entries(
+            repository
+        ):
+            if not _matches(relative, normalized_patterns, in_environment):
                 continue
             if file_type == "symlink":
                 raise ValueError(f"protected path is a symlink: {relative}")
@@ -275,6 +361,25 @@ def _tree_entries(repo: Path, commit: str) -> list[tuple[str, str, str, str]]:
     return entries
 
 
+def _tree_environments(
+    entries: list[tuple[str, str, str, str]], held: frozenset[str] = frozenset()
+) -> frozenset[str]:
+    """The environments a commit records, by the rule the disk is read with."""
+    environments = set()
+    for mode, object_type, _, relative in entries:
+        if object_type != "blob" or mode not in _GIT_FILE_MODES:
+            continue
+        for marker in _ENVIRONMENT_MARKERS:
+            directory = relative.removesuffix(f"/{marker}")
+            if (
+                directory != relative
+                and directory not in held
+                and _unsearched(directory)
+            ):
+                environments.add(directory)
+    return frozenset(environments)
+
+
 def _read_blobs(repo: Path, object_ids: list[str]) -> dict[str, bytes]:
     """Read blobs in one ``git cat-file --batch`` call."""
     if not object_ids:
@@ -325,13 +430,19 @@ def freeze_commit(
     normalized_patterns = _normalize_patterns(patterns)
     protected = []
     directories: set[str] = set()
-    for mode, object_type, object_id, relative in _tree_entries(repository, commit):
+    tree = _tree_entries(repository, commit)
+    environments = _tree_environments(tree)
+    for mode, object_type, object_id, relative in tree:
         parts = relative.split("/")
         for depth in range(1, len(parts)):
             parent = "/".join(parts[:depth])
-            if _matches(parent, normalized_patterns):
+            if _matches(
+                parent, normalized_patterns, _in_environment(parent, environments)
+            ):
                 directories.add(parent)
-        if not _matches(relative, normalized_patterns):
+        if not _matches(
+            relative, normalized_patterns, _in_environment(relative, environments)
+        ):
             continue
         if mode == "120000":
             raise ValueError(f"protected path is a symlink at {commit}: {relative}")
@@ -394,7 +505,7 @@ def _executable(mode: int) -> bool:
 def check(repo: str | os.PathLike[str], manifest: Manifest) -> Tampering:
     """Compare current protected paths with a frozen manifest."""
     repository = _resolve_manifest_repo(repo, manifest)
-    current = _scan(repository, manifest.patterns)
+    current = _scan(repository, manifest.patterns, _held(manifest.entries))
     baseline_paths = set(manifest.entries)
     current_paths = set(current)
 

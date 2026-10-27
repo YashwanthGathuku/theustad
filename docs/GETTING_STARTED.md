@@ -396,6 +396,11 @@ For each project:
    A pattern's `*` also matches `/`, so `*_test.go` covers every directory,
    and `src/*.test.*` every test file under `src/`.
 
+   - **Python:** keep the virtual environment in `.venv/` or `venv/`. pytest
+     loads no conftest.py from it, so the defaults leave it out, and a
+     package the agent installs or upgrades there is not tampering. Under
+     another name, such as `env/`, the conftest.py files packages ship are
+     protected, and installing a package that ships one counts as tampering.
    - **JavaScript:** protect test files beside the code by the folder they
      live in (`src/`, `lib/`, ...), never as a bare `*.test.*`. That would
      also match the test files inside `node_modules`, and a package the agent

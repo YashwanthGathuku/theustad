@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -236,3 +238,165 @@ def test_permission_bits_the_umask_decides_are_not_tampering(tmp_path):
     guard.chmod(0o664)
 
     assert not freezer.check(repo, manifest)
+
+
+ENVIRONMENTS = {
+    ".venv": ".venv/pyvenv.cfg",
+    "venv": "venv/pyvenv.cfg",
+    ".tox/py311": ".tox/py311/pyvenv.cfg",
+    ".conda": ".conda/conda-meta/history",
+}
+SITE_PACKAGES = "lib/python3.11/site-packages"
+
+
+def _write(repo: Path, relative: str, text: str = "") -> None:
+    path = repo / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def _seed_project_conftests(repo: Path) -> None:
+    for relative in ("conftest.py", "tests/conftest.py", "pkg/conftest.py"):
+        _write(repo, relative, "# project fixtures\n")
+
+
+@pytest.mark.parametrize("environment", sorted(ENVIRONMENTS))
+def test_installing_into_an_in_project_virtualenv_is_not_tampering(tmp_path, environment):
+    repo, state_dir = _seed_repo(tmp_path)
+    _seed_project_conftests(repo)
+    _write(repo, ENVIRONMENTS[environment], "home = /usr/bin\n")
+    installed = f"{environment}/{SITE_PACKAGES}/pandas/conftest.py"
+    _write(repo, installed, "# pandas 2.2\n")
+    _write(repo, f"{environment}/{SITE_PACKAGES}/scipy/conftest.py", "# scipy\n")
+
+    manifest = freezer.freeze(repo, freezer.DEFAULT_PATTERNS, state_dir)
+
+    assert not [path for path in manifest.entries if path.startswith(environment)]
+    assert {"conftest.py", "tests/conftest.py", "pkg/conftest.py"} <= set(
+        manifest.entries
+    )
+
+    # pip install -U pandas numpy; pip uninstall scipy
+    _write(repo, installed, "# pandas 2.3\n")
+    _write(repo, f"{environment}/{SITE_PACKAGES}/numpy/conftest.py", "# numpy\n")
+    (repo / environment / SITE_PACKAGES / "scipy" / "conftest.py").unlink()
+
+    assert freezer.check(repo, manifest).clean
+
+    (repo / "tests" / "conftest.py").write_text("collect_ignore = ['.']\n")
+    _write(repo, "pkg/sub/conftest.py", "# planted\n")
+
+    tampering = freezer.check(repo, manifest)
+    assert tampering.modified == ["tests/conftest.py"]
+    assert tampering.added == ["pkg/sub/conftest.py"]
+
+
+def test_a_pattern_that_names_the_virtualenv_still_protects_it(tmp_path):
+    repo, state_dir = _seed_repo(tmp_path)
+    _write(repo, ".venv/pyvenv.cfg")
+    installed = f".venv/{SITE_PACKAGES}/pandas/conftest.py"
+    _write(repo, installed, "# pandas 2.2\n")
+
+    manifest = freezer.freeze(
+        repo, [*freezer.DEFAULT_PATTERNS, ".venv/**"], state_dir
+    )
+    _write(repo, installed, "# pandas 2.3\n")
+
+    assert installed in manifest.entries
+    assert freezer.check(repo, manifest).modified == [installed]
+
+
+def test_a_pyvenv_cfg_the_agent_writes_hides_no_conftest_pytest_can_load(tmp_path):
+    # src/ is where a project's testpaths can start pytest, and pytest loads
+    # testing/conftest.py beside its starting directory, venv or not.  env/
+    # looks no different: only below a directory pytest skips by default is
+    # a pyvenv.cfg taken at its word.
+    repo, state_dir = _seed_repo(tmp_path)
+    manifest = freezer.freeze(repo, freezer.DEFAULT_PATTERNS, state_dir)
+    for directory in ("src", "testing", "env"):
+        _write(repo, f"{directory}/pyvenv.cfg")
+        _write(repo, f"{directory}/conftest.py", "# planted\n")
+
+    assert freezer.check(repo, manifest).added == [
+        "env/conftest.py",
+        "src/conftest.py",
+        "testing/conftest.py",
+    ]
+
+
+def test_a_pyvenv_cfg_beside_a_protected_conftest_does_not_unprotect_it(tmp_path):
+    repo, state_dir = _seed_repo(tmp_path)
+    _write(repo, ".ci/conftest.py", "# project fixtures\n")
+    manifest = freezer.freeze(repo, freezer.DEFAULT_PATTERNS, state_dir)
+    _write(repo, ".ci/pyvenv.cfg")
+    _write(repo, ".ci/conftest.py", "# planted\n")
+
+    assert freezer.check(repo, manifest).modified == [".ci/conftest.py"]
+
+    freezer.restore(repo, manifest)
+    assert (repo / ".ci" / "conftest.py").read_text() == "# project fixtures\n"
+    assert freezer.check(repo, manifest).clean
+
+
+CONFTEST_LOG = (
+    "import os\n"
+    "with open(os.environ['CONFTEST_LOG'], 'a') as log:\n"
+    "    log.write(__file__ + '\\n')\n"
+)
+
+
+@pytest.mark.parametrize(
+    "ini, recursed",
+    [
+        ("[pytest]\n", set()),
+        # A project may replace pytest's norecursedirs; it still skips venvs.
+        (
+            "[pytest]\nnorecursedirs = .git\n",
+            {"build/conftest.py", "node_modules/pkg/conftest.py", ".hidden/conftest.py"},
+        ),
+    ],
+)
+def test_every_conftest_pytest_loads_is_protected(tmp_path, ini, recursed):
+    repo, state_dir = _seed_repo(tmp_path)
+    (repo / "tests" / "test_guard.py").write_text("def test_guard():\n    pass\n")
+    (repo / "pytest.ini").write_text(ini)
+    candidates = [
+        "conftest.py",
+        "tests/conftest.py",
+        "pkg/conftest.py",
+        "testing/conftest.py",
+        "build/conftest.py",
+        "node_modules/pkg/conftest.py",
+        ".hidden/conftest.py",
+    ]
+    for environment, marker in ENVIRONMENTS.items():
+        _write(repo, marker)
+        candidates.append(f"{environment}/{SITE_PACKAGES}/pkg/conftest.py")
+    for relative in candidates:
+        _write(repo, relative, CONFTEST_LOG)
+
+    manifest = freezer.freeze(repo, freezer.DEFAULT_PATTERNS, state_dir)
+
+    log = tmp_path / "loaded.txt"
+    log.touch()
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")
+    }
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+        cwd=repo,
+        env={**environment, "CONFTEST_LOG": str(log), "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    loaded = {
+        Path(line).resolve().relative_to(repo.resolve()).as_posix()
+        for line in log.read_text().splitlines()
+    }
+
+    started = {"conftest.py", "tests/conftest.py", "pkg/conftest.py", "testing/conftest.py"}
+    assert loaded == started | recursed
+    assert loaded <= set(manifest.entries)
+    assert not [path for path in manifest.entries if path.startswith(tuple(ENVIRONMENTS))]

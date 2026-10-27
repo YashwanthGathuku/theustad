@@ -96,6 +96,18 @@ from theustadlib.freezer import DEFAULT_PATTERNS
 Guard(repo, patterns=[*DEFAULT_PATTERNS, "fixtures/**"])
 ```
 
+A pattern that starts with `**/`, like `**/conftest.py`, skips a virtual
+environment kept in the project, in `.venv/`, `venv/`, `.tox/` or another
+directory pytest does not search by default (`build`, `dist`,
+`node_modules`, or any name starting with `.`). A virtual environment is a
+directory holding `pyvenv.cfg`, or a conda environment's
+`conda-meta/history`. pytest loads no conftest.py from one, so installing or
+upgrading a package there is not tampering. Elsewhere, such as in `env/`,
+the conftest.py files packages ship stay protected: a `pyvenv.cfg` in `src/`
+or `testing/` could be the agent's, beside a conftest.py pytest loads anyway.
+To protect an environment too, name it:
+`patterns=[*DEFAULT_PATTERNS, ".venv/**"]`.
+
 ## `guard.check(reply, *, agent_exit_code=0, agent_timed_out=False)`
 
 Judges the project as the agent left it, and its final message, and returns

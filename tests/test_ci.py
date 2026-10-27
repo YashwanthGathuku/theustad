@@ -432,6 +432,37 @@ def test_commit_snapshot_matches_a_clean_checkout(repo, tmp_path):
     assert check(repo, manifest).clean
 
 
+VENV_CONFTEST = ".venv/lib/python3.11/site-packages/pandas/conftest.py"
+
+
+def test_a_virtualenv_a_step_creates_in_the_checkout_is_left_alone(repo, tmp_path):
+    honest_fix(repo)
+    commit_all(repo, "fix")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (repo / VENV_CONFTEST).parent.mkdir(parents=True)
+    (repo / VENV_CONFTEST).write_text("# pandas\n", encoding="utf-8")
+
+    result, lines = run(repo, tmp_path)
+
+    assert result.verdict is ci.CIVerdict.VERIFIED
+    assert not any(line.startswith("RESTORED") for line in lines)
+    assert (repo / VENV_CONFTEST).read_text(encoding="utf-8") == "# pandas\n"
+
+
+def test_a_committed_pyvenv_cfg_hides_only_a_virtualenv(repo):
+    base = git(repo, "rev-parse", "main")
+    for directory in (".venv", "src"):
+        (repo / directory).mkdir()
+        (repo / directory / "pyvenv.cfg").write_text("", encoding="utf-8")
+        (repo / directory / "conftest.py").write_text("# added\n", encoding="utf-8")
+    commit_all(repo, "a virtualenv, and a pyvenv.cfg beside a conftest pytest loads")
+
+    changes = ci.protected_changes(repo, base, "HEAD", ci.CI_PATTERNS)
+
+    assert changes.added == ("src/conftest.py",)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="git symlinks need POSIX")
 def test_commit_snapshot_refuses_a_protected_symlink(repo, tmp_path):
     os.symlink("test_parser.py", repo / "tests" / "test_alias.py")
