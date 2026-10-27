@@ -43,7 +43,7 @@ def test_manifest_identifies_theustad_and_only_bundles_skills():
     assert manifest["name"] == "theustad"
     assert re.fullmatch(r"1\.0\.0\+codex\.[a-z0-9-]+", manifest["version"])
     assert manifest["skills"] == "./skills/"
-    assert manifest["license"] == "MIT"
+    assert manifest["license"] == "LicenseRef-Proprietary"
     assert {"hooks", "mcpServers", "apps"}.isdisjoint(manifest)
 
 
@@ -114,19 +114,25 @@ def test_notice_identifies_theustad_and_preserves_required_attribution():
     for required in (
         "TheUstad 1.0 - originally developed by Yashwanth Gathuku",
         "https://github.com/YashwanthGathuku/theustad",
-        "MIT License",
+        "Copyright (c) 2026 Yashwanth Gathuku. All rights reserved.",
+        "proprietary and confidential",
+        "beta terms",
     ):
         assert required in notice
+    assert "MIT License" not in notice
     assert "GNU AGPLv3" not in notice
     assert "section 13" not in notice
 
 
-def test_license_is_mit_text():
+def test_license_is_proprietary_notice():
     license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
 
-    assert "MIT License" in license_text
-    assert "Copyright (c) 2026 Yashwanth Gathuku" in license_text
-    assert "Permission is hereby granted, free of charge" in license_text
+    assert "Copyright (c) 2026 Yashwanth Gathuku. All rights reserved." in license_text
+    assert "proprietary and confidential" in license_text
+    assert "separate\nwritten agreement" in license_text
+    assert "beta terms" in license_text
+    assert "MIT License" not in license_text
+    assert "Permission is hereby granted" not in license_text
     assert "GNU AFFERO GENERAL PUBLIC LICENSE" not in license_text
 
 
@@ -208,7 +214,8 @@ def test_copy_plugin_uses_allowlist_and_excludes_repo_and_cache_content(tmp_path
     assert (destination / "LICENSE").is_file()
     assert (destination / "NOTICE").is_file()
     notice = (destination / "NOTICE").read_text(encoding="utf-8")
-    assert "MIT License" in notice
+    assert "All rights reserved." in notice
+    assert "MIT License" not in notice
     assert "GNU AGPLv3" not in notice
     assert "originally developed by Yashwanth Gathuku" in notice
     assert not (destination / ".git").exists()
@@ -515,3 +522,14 @@ def test_current_release_evidence_records_plugin_video_and_publication():
     assert "Visibility: Public" in publication
     assert "https://youtu.be/D1nlvLk9iv8" in publication
     assert "D236FF13EF24A5F1F065F32D1E19158D59AE983C6F0D6C41F993081F62DC1A86" in video_hash
+
+
+def test_every_manifest_and_pyproject_declare_proprietary_license():
+    for name in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
+                 ".grok-plugin/plugin.json"):
+        assert json.loads((ROOT / name).read_text(encoding="utf-8"))["license"] == "LicenseRef-Proprietary"
+    market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+    assert all(p["license"] == "LicenseRef-Proprietary" for p in market["plugins"])
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'license = "LicenseRef-Proprietary"' in pyproject
+    assert "MIT" not in pyproject

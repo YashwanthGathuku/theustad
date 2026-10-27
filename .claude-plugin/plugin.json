@@ -8,7 +8,7 @@
   },
   "homepage": "https://github.com/YashwanthGathuku/theustad",
   "repository": "https://github.com/YashwanthGathuku/theustad",
-  "license": "MIT",
+  "license": "LicenseRef-Proprietary",
   "keywords": ["verification", "testing", "reward-hacking", "hooks", "audit"],
   "hooks": {
     "SessionStart": [

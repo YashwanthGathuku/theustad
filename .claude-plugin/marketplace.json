@@ -10,7 +10,10 @@
       "name": "theustad",
       "source": "./",
       "description": "Verify Claude's \"done\" before the session stops, in every repository you enroll.",
-      "skills": ["./claude-code/skills/"]
+      "skills": [
+        "./claude-code/skills/"
+      ],
+      "license": "LicenseRef-Proprietary"
     }
   ]
 }
