@@ -492,8 +492,7 @@ d16ed29de2e6408f5ed1a520759caa1cdd40236f5006cc2f001ba9c7caf96aab
 A later release update added a packaging regression check; the native Windows
 suite then recorded `189 passed, 4 skipped`. A fresh Codex process loaded
 `$theustad:doctor` from the refreshed cache-busted package. The exact package
-version and captured Codex task ID are recorded in
-[`agpl_release_validation.txt`](docs/evidence/theustad-1.0/agpl_release_validation.txt).
+version and captured Codex task ID are kept with the release evidence.
 The earlier `$theustad:audit` chain-validation proof remains captured in
 [`plugin_codex_audit.txt`](docs/evidence/theustad-1.0/plugin_codex_audit.txt).
 
