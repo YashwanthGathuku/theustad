@@ -149,6 +149,9 @@ stand down:
 - **Cost.** One extra baseline run per session.
 - **Coverage.** Canaries are in the wrapper and the Python API only. Hook
   mode and the PR check have the pin but not yet the canaries.
+- **Platform.** The secret travels through an inherited POSIX pipe, so on
+  native Windows the canaries stand down with a warning. The pin works
+  everywhere.
 - **Same-user boundary.** This is unchanged, as documented in SPEC.
 
 ## What I would do next

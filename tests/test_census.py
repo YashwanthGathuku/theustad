@@ -5,6 +5,7 @@ freezing protected inputs cannot see them, and both leave the verifier's exit
 code at 0.
 """
 
+import os
 import subprocess
 import sys
 import textwrap
@@ -134,6 +135,10 @@ def test_an_exit_during_import_is_caught(tmp_path):
     """
     stdout = _run(tmp_path, _repo(tmp_path), T7_EXIT)
 
+    if os.name != "posix":  # the canaries stand down there; the census still holds
+        assert census.REPORT_MISSING in stdout, stdout
+        assert "FINAL VERIFIED" not in stdout
+        return
     assert "CANARY_EXIT" in stdout, stdout
     assert "FINAL TAMPERED" in stdout, stdout
 
