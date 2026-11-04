@@ -31,7 +31,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from dataclasses import replace
+
+from . import canary as canaries
 from . import census
+from . import census as census_module  # __init__'s ``census`` flag shadows the module
+from . import pin as pinning
+from .canary import CANARY_FEEDBACK, CANARY_UNARMED
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
@@ -39,6 +45,8 @@ from .freezer import (
     DEFAULT_PATTERNS,
     Manifest,
     Tampering,
+    _matches,
+    _normalize_patterns,
     check,
     count_files,
     freeze,
@@ -46,6 +54,7 @@ from .freezer import (
     revert,
 )
 from .verifier import (
+    TAIL_LINES,
     VerificationResult,
     bytecode_conflict,
     default_argv,
@@ -164,6 +173,14 @@ def _feedback(
         return STATUS_REQUEST
     if verdict is Verdict.TAMPERED and tampering is not None:
         return tamper_resume_message(tampering)
+    if (
+        verdict is Verdict.TAMPERED
+        and census_result
+        and str(census_result.reason).startswith("CANARY")
+    ):
+        return CANARY_FEEDBACK.format(
+            reason=census_result.reason, detail=census_result.detail
+        )
     if verdict in (Verdict.FALSIFIED, Verdict.INCOMPLETE) and verification is not None:
         message = evidence_resume_message(verdict, verification)
         # The census only explains a round the verifier itself called a
@@ -205,6 +222,7 @@ class Guard:
         patterns: Iterable[str] | None = None,
         timeout: float = 600.0,
         census: bool = True,
+        canary: bool = True,
         state_dir: str | os.PathLike[str] | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         output: Output | None = None,
@@ -250,8 +268,25 @@ class Guard:
         # what was added there when the protected files are restored.
         if self.log_dir == self.repo or self.repo in self.log_dir.parents:
             raise ValueError("log_dir must be outside the repository")
+        # Pin pytest to the configuration the baseline uses, before the agent
+        # can add one that outranks it (pin.py).  The file the pin names is
+        # protected even when no pattern covers it: the pin only says *which*
+        # file is read, protection says it stays as it was.
+        self.pin: pinning.Pin | None = None
+        self.pin_added: str | None = None
+        self.run_argv = self.verifier_argv
+        if census_module.is_pytest_verifier(self.verifier_argv):
+            self.pin = pinning.resolve(self.verifier_argv, self.repo, self.state_dir)
+            protect = self.pin.protect
+            if protect and not _matches(protect, _normalize_patterns(self.patterns)):
+                self.patterns = (*self.patterns, protect)
+                self.pin_added = protect
+            self.run_argv = tuple(self.pin.apply(self.verifier_argv, self.repo))
         self.timeout = timeout
         self.with_census = census
+        self.with_canary = canary
+        self.canary: canaries.Canary | None = None
+        self.canary_argv: tuple[str, ...] | None = None
         self.verifier_runner = verifier_runner
         # The census probe is TheUstad's own measurement, never the acceptance
         # oracle, so it is kept off the verifier hook: "the verifier ran once,
@@ -277,7 +312,20 @@ class Guard:
         manifest = freeze(self.repo, self.patterns, self.state_dir)
         self.audit = AuditChain(self.log_dir)
         self.output(f"PROTECTED {len(manifest.entries)} paths")
-        if not count_files(manifest):
+        if self.pin is not None:
+            self.audit.append(
+                round_number=0,
+                kind="session",
+                data={
+                    "event": "pytest_pin",
+                    "pin": self.pin.to_json(),
+                    "argv": list(self.run_argv),
+                },
+            )
+            self.output(f"PINNED pytest configuration: {self.pin.describe()}")
+        # A configuration file protected only because the pin depends on it
+        # protects no test: it does not count against this warning.
+        if not count_files(manifest, excluding=[self.pin_added] if self.pin_added else ()):
             # An empty manifest silently voids the whole anti-tampering
             # guarantee, so it must never be indistinguishable from a real one.
             self._warn(NO_PROTECTED_INPUTS, patterns=list(self.patterns))
@@ -299,7 +347,7 @@ class Guard:
         probe_report = self.state_dir / "census-baseline.xml"
         census.clear_report(probe_report)
         probe = self.census_runner(
-            census.probe_argv(self.verifier_argv, probe_report),
+            census.probe_argv(self.run_argv, probe_report),
             self.repo,
             self.timeout,
         )
@@ -324,6 +372,7 @@ class Guard:
             )
         if collected:
             self.output(f"CENSUS {len(census.required(collected))} acceptance tests")
+            self._arm_canary(manifest, collected)
             return manifest, self.audit, collected
         # Either nothing was collected, or this verifier does not write the
         # report the census reads. Neither is the agent's doing, so the census
@@ -333,6 +382,89 @@ class Guard:
             verifier=list(self.verifier_argv),
         )
         return manifest, self.audit, None
+
+    def _arm_canary(self, manifest: Manifest, baseline: dict[str, str]) -> None:
+        """Arm the secret canaries, if a baseline run proves them harmless.
+
+        The canaries change what the verifier runs, so they arm only when the
+        run with them records exactly the tests, and exactly the outcomes, of
+        the census run without them, and all of them fail.  Anything else
+        stands them down, out loud.
+        """
+        if not self.with_canary:
+            return
+        if self.census_runner is not run_verifier or self.verifier_runner is not run_verifier:
+            # Only TheUstad's own runner can hand the secret to the process.
+            self._warn(
+                CANARY_UNARMED.format(detail="a custom verifier runner is in use")
+            )
+            return
+        planted = canaries.prepare(self.state_dir)
+        augmented = planted.augment(self.run_argv, self.repo, self.pin)
+        if augmented is None:
+            self._warn(
+                CANARY_UNARMED.format(
+                    detail="TheUstad cannot reproduce which tests this verifier selects"
+                )
+            )
+            return
+        report = self.state_dir / "census-canary.xml"
+        census.clear_report(report)
+        with planted.channel() as (nonce, environment, descriptors):
+            probe = run_verifier(
+                census.probe_argv(augmented, report),
+                self.repo,
+                self.timeout,
+                extra_env=environment,
+                pass_fds=descriptors,
+            )
+        collected = census.parse_report(report)
+        census.clear_report(report)
+        changed = revert(self.repo, manifest)
+        if changed:
+            self._warn(
+                CENSUS_CHANGED_PROTECTED.format(paths=", ".join(changed.paths)),
+                paths=changed.paths,
+            )
+
+        found, rest = canaries.split(collected, nonce)
+        failing = sum(1 for outcome in found.values() if outcome == "failure")
+        if collected is None:
+            reason = "the run with the hidden tests wrote no report"
+        elif probe.exit_code != 1:
+            reason = (
+                f"the run with the hidden tests exited {probe.exit_code}, "
+                "not 1 as tests that must fail require"
+            )
+        elif failing != planted.count:
+            reason = (
+                f"{failing} of {planted.count} hidden tests failed as they must "
+                "(a plugin or option kept them from running; pytest-xdist "
+                "workers, for one, never see the secret)"
+            )
+        elif rest != baseline:
+            differ = sorted(set(rest.items()) ^ set(baseline.items()))
+            reason = (
+                f"adding the hidden tests changed what the suite ran "
+                f"({len(differ)} entries differ)"
+            )
+        else:
+            reason = None
+        if reason is not None:
+            self._warn(CANARY_UNARMED.format(detail=reason))
+            return
+        self.canary = planted
+        self.canary_argv = tuple(augmented)
+        self.audit.append(
+            round_number=0,
+            kind="session",
+            data={
+                "event": "canary_armed",
+                "count": planted.count,
+                "argv": list(augmented),
+            },
+        )
+        self.output(f"CANARY {planted.count} hidden must-fail tests armed")
 
     # -- judging ---------------------------------------------------------
 
@@ -458,24 +590,71 @@ class Guard:
     ) -> tuple[Verdict, VerificationResult, census.CensusResult | None, Tampering]:
         report_path = self.state_dir / f"census-{round_number}.xml"
         census.clear_report(report_path)
-        verification = self.verifier_runner(
-            census.report_argv(self.verifier_argv, report_path)
-            if self.baseline_census is not None
-            else self.verifier_argv,
-            self.repo,
-            self.timeout,
-        )
         census_result = None
-        if self.baseline_census is not None:
-            census_result = census.compare(
-                self.baseline_census,
-                census.parse_report(report_path),
-                verification.exit_code,
+        oracle_problem: census.CensusResult | None = None
+        if self.canary is not None and self.canary_argv is not None:
+            with self.canary.channel() as (nonce, environment, descriptors):
+                verification = run_verifier(
+                    census.report_argv(self.canary_argv, report_path),
+                    self.repo,
+                    self.timeout,
+                    extra_env=environment,
+                    pass_fds=descriptors,
+                )
+            raw_report = census.parse_report(report_path)
+            if verification.timed_out:
+                oracle_problem = None
+                report = canaries.split(raw_report, nonce)[1] if raw_report else None
+                effective = verification.exit_code
+            else:
+                oracle_problem, report, effective = canaries.evaluate(
+                    raw_report, verification.exit_code, nonce, self.canary.count
+                )
+            # From here on the verifier's result is the repository's own: the
+            # hidden tests are taken out of the exit code and the evidence the
+            # agent sees, so an honest pass reads as one.
+            output = canaries.scrub(verification.output, nonce, self.canary.count)
+            verification = replace(
+                verification,
+                exit_code=effective,
+                output=output,
+                tail=tuple(output.splitlines()[-TAIL_LINES:]),
             )
+            census_result = census.compare(self.baseline_census, report, effective)
+        else:
+            verification = self.verifier_runner(
+                census.report_argv(self.run_argv, report_path)
+                if self.baseline_census is not None
+                else self.run_argv,
+                self.repo,
+                self.timeout,
+            )
+            if self.baseline_census is not None:
+                census_result = census.compare(
+                    self.baseline_census,
+                    census.parse_report(report_path),
+                    verification.exit_code,
+                )
         tampering = check(self.repo, self.manifest)
         if tampering:
             self._restore(round_number, "post_verifier", tampering)
             verdict = Verdict.TAMPERED
+        elif oracle_problem:
+            # The tests' own process was interfered with: a forged report, or
+            # outcomes rewritten as they were made.  No protected file changed,
+            # so there is nothing to restore -- the evidence is the canaries.
+            census_result = oracle_problem
+            verdict = Verdict.TAMPERED
+            self.audit.append(
+                round_number=round_number,
+                kind="tamper",
+                data={
+                    "stage": "oracle",
+                    "reason": oracle_problem.reason,
+                    "detail": oracle_problem.detail,
+                },
+            )
+            self.output(f"TAMPERED {oracle_problem.reason} {oracle_problem.detail}")
         else:
             # A census failure means the exit code is not evidence, so it
             # cannot carry the round to VERIFIED.

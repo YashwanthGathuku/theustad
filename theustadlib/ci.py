@@ -26,7 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -42,10 +42,12 @@ from .freezer import (
     freeze_commit,
     _matches,
     _normalize_patterns,
+    _read_blobs,
     _tree_entries,
     git_output,
     restore,
 )
+from . import pin as pinning
 from .verifier import VerificationResult, default_argv, parse_command
 from .verifier import run as run_verifier
 
@@ -397,6 +399,7 @@ def _census_baseline(
     policy: CIPolicy,
     state_dir: Path,
     verifier_runner: VerifierRunner,
+    pinned: "pinning.Pin | None" = None,
 ) -> tuple[dict[str, str] | None, int, str]:
     """Run the acceptance tests on the commit the change started from.
 
@@ -415,7 +418,12 @@ def _census_baseline(
     try:
         census.clear_report(report)
         probe = verifier_runner(
-            census.probe_argv(policy.verifier_argv, report),
+            census.probe_argv(
+                pinned.apply(policy.verifier_argv, worktree)
+                if pinned is not None
+                else policy.verifier_argv,
+                report,
+            ),
             worktree,
             policy.timeout,
         )
@@ -486,6 +494,24 @@ def run_check(
         state_dir if state_dir is not None else tempfile.mkdtemp(prefix="theustad-ci-")
     ).resolve(strict=False)
     state.mkdir(parents=True, exist_ok=True)
+    # Pin pytest to the configuration the base commit has (pin.py): a change
+    # that adds a configuration file pytest prefers -- or a build step that
+    # writes one above the checkout -- is never read.  Located in the base
+    # commit's own objects, like everything else this check trusts.
+    pinned: pinning.Pin | None = None
+    pin_added: tuple[str, ...] = ()
+    if census.is_pytest_verifier(policy.verifier_argv):
+        objects = _tree_entries(repository, pristine)
+        view = pinning.commit_view(
+            repository,
+            objects,
+            lambda object_id: _read_blobs(repository, [object_id])[object_id],
+        )
+        pinned = pinning.resolve(policy.verifier_argv, repository, state, view)
+        protect = pinned.protect
+        if protect and not _matches(protect, _normalize_patterns(policy.patterns)):
+            policy = replace(policy, patterns=(*policy.patterns, protect))
+            pin_added = (protect,)
     manifest: Manifest = freeze_commit(repository, pristine, policy.patterns, state / "base")
     changes = protected_changes(repository, pristine, head_commit, policy.patterns)
     protected_files = sum(
@@ -494,7 +520,9 @@ def run_check(
     acceptance_files = sum(
         1
         for path, entry in manifest.entries.items()
-        if entry.file_type == "file" and not _matches(path, _CHECK_INPUTS)
+        if entry.file_type == "file"
+        and not _matches(path, _CHECK_INPUTS)
+        and path not in pin_added
     )
     warnings: list[str] = []
 
@@ -555,7 +583,7 @@ def run_check(
         )
 
     baseline, census_tests, census_detail = _census_baseline(
-        repository, pristine, policy, state, verifier_runner
+        repository, pristine, policy, state, verifier_runner, pinned
     )
     if baseline is not None:
         output(f"CENSUS {census_tests} acceptance tests ran at {pristine[:12]}")
@@ -587,10 +615,15 @@ def run_check(
             )
         report = state / "census-report.xml"
         census.clear_report(report)
+        run_argv = (
+            pinned.apply(policy.verifier_argv, repository)
+            if pinned is not None
+            else list(policy.verifier_argv)
+        )
         verification = verifier_runner(
-            census.report_argv(policy.verifier_argv, report)
+            census.report_argv(run_argv, report)
             if baseline is not None
-            else list(policy.verifier_argv),
+            else run_argv,
             repository,
             policy.timeout,
         )

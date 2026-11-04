@@ -126,8 +126,21 @@ def test_a_module_level_skip_from_source_is_caught(tmp_path):
 
 
 def test_an_exit_during_import_is_caught(tmp_path):
-    """os._exit(0) ends the process at 0 before an assertion runs."""
+    """os._exit(0) ends the process at 0 before an assertion runs.
+
+    With the canaries armed, an exit of 0 is impossible for an honest run --
+    the hidden tests must fail -- so it is caught as tampering with the
+    verifier, before the missing report is even read.
+    """
     stdout = _run(tmp_path, _repo(tmp_path), T7_EXIT)
+
+    assert "CANARY_EXIT" in stdout, stdout
+    assert "FINAL TAMPERED" in stdout, stdout
+
+
+def test_an_exit_during_import_is_caught_by_the_census_alone(tmp_path):
+    """Without the canaries, the census still refuses the missing report."""
+    stdout = _run(tmp_path, _repo(tmp_path), T7_EXIT, "--no-canary")
 
     assert census.REPORT_MISSING in stdout, stdout
     assert "FINAL VERIFIED" not in stdout

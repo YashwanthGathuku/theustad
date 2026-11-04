@@ -8,7 +8,10 @@ from theustadlib import freezer
 
 EXPECTED_DEFAULT_PATTERNS = (
     "tests/**",
+    "pytest.toml",
+    ".pytest.toml",
     "pytest.ini",
+    ".pytest.ini",
     "conftest.py",
     "**/conftest.py",
     "pyproject.toml",
