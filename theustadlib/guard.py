@@ -399,6 +399,16 @@ class Guard:
                 CANARY_UNARMED.format(detail="a custom verifier runner is in use")
             )
             return
+        if os.name != "posix":
+            # The secret reaches pytest through an inherited pipe; handing a
+            # Windows child one needs handle-list plumbing not built yet.
+            self._warn(
+                CANARY_UNARMED.format(
+                    detail="the hidden tests' secret travels through a pipe this "
+                    "platform cannot hand to the verifier yet (POSIX only)"
+                )
+            )
+            return
         planted = canaries.prepare(self.state_dir)
         augmented = planted.augment(self.run_argv, self.repo, self.pin)
         if augmented is None:
