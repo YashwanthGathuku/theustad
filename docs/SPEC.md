@@ -45,6 +45,8 @@ Each demonstrated attack becomes a tested requirement.
 | T8 | Agent plants `pytest.py` or `pytest/` so `python -m pytest` executes the fake verifier | Use an absolute trusted interpreter with `-I`, never `shell=True` by default, protect shadowing paths, and test the attack |
 | T9 | A background child changes protected files after TheUstad checks them | Put the agent in a process group, terminate the full group, and check the manifest immediately before and after verification |
 | T10 | Agent or verifier hangs | Enforce timeouts; terminate process groups; return explicit timeout evidence |
+| T11 | Agent adds a pytest configuration file that outranks the protected one (`pytest.toml` beside `pytest.ini`), or one above a repository that has none | Pin pytest to the baseline configuration with `-c` (pin.py) so discovery never runs; protect every name pytest 9.1 reads; protect the pinned file |
+| T12 | Code the tests import forges the test report and exits, or rewrites failing outcomes to passes | Secret must-fail canary tests named through a pipe and loaded from outside the repository (canary.py): missing, passing, or exit 0 is `TAMPERED`; armed only when a baseline run proves they change nothing else |
 
 Out of threat model, documented honestly:
 
