@@ -596,14 +596,24 @@ def run(
     argv: Sequence[str] | None,
     repo: str | os.PathLike[str],
     timeout: float = 120,
+    *,
+    extra_env: dict[str, str] | None = None,
+    pass_fds: Sequence[int] = (),
 ) -> VerificationResult:
-    """Run a verifier as trusted argv and capture merged evidence."""
+    """Run a verifier as trusted argv and capture merged evidence.
+
+    ``extra_env`` and ``pass_fds`` carry TheUstad's own canary secret to
+    this one run (see canary.py); nothing else uses them.
+    """
     command = list(default_argv() if argv is None else argv)
     if not command:
         raise ValueError("verifier argv cannot be empty")
     if timeout <= 0:
         raise ValueError("verifier timeout must be positive")
 
+    environment = child_environment()
+    if extra_env:
+        environment.update(extra_env)
     process = subprocess.Popen(
         command,
         cwd=Path(repo),
@@ -614,7 +624,8 @@ def run(
         errors="replace",
         shell=False,
         start_new_session=os.name == "posix",
-        env=child_environment(),
+        env=environment,
+        pass_fds=tuple(pass_fds),
     )
 
     timed_out = False

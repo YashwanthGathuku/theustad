@@ -14,7 +14,14 @@ from typing import Iterable
 
 DEFAULT_PATTERNS = (
     "tests/**",
+    # Every name pytest 9.1 reads configuration from.  Protection is the
+    # second line here; the first is pin.py, which stops pytest searching
+    # for configuration at all, so a name added by a later pytest is covered
+    # too.
+    "pytest.toml",
+    ".pytest.toml",
     "pytest.ini",
+    ".pytest.ini",
     "conftest.py",
     "**/conftest.py",
     "pyproject.toml",

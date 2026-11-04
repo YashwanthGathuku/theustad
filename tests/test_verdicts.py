@@ -324,6 +324,8 @@ def test_manifest_checks_immediately_follow_agent_and_verifier(
     _run_theustad(theustad, protected_repo, session, ordered_verifier)
 
     assert order == [
+        # The pytest pin, recorded at baseline before the agent runs.
+        "session_log",
         "agent_return",
         "manifest_check",
         "session_log",

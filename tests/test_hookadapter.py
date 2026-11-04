@@ -368,7 +368,10 @@ def test_reenrollment_cannot_change_policy_mid_session(tmp_path, monkeypatch):
     # still decides which tests run, whatever a later enrollment says.
     baseline = tuple(default_argv())
     assert observed["argv"][: len(baseline)] == baseline
-    extra = observed["argv"][len(baseline) :]
+    extra = list(observed["argv"][len(baseline) :])
+    # TheUstad's own pytest pin (pin.py) may come first: -c and the file.
+    if extra[:1] == ["-c"]:
+        extra = extra[2:]
     assert all(item.startswith("--junit-xml=") for item in extra), extra
     assert all(not item.endswith(str(repo)) for item in extra)
 

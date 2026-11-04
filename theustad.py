@@ -119,6 +119,7 @@ class TheUstadRunner:
         max_retries: int,
         timeout: float,
         with_census: bool = True,
+        with_canary: bool = True,
         verifier_runner: VerifierRunner = run_verifier,
         census_runner: VerifierRunner | None = None,
         claim_finder: ClaimFinder = find_claims,
@@ -146,6 +147,7 @@ class TheUstadRunner:
         self.max_retries = max_retries
         self.timeout = timeout
         self.with_census = with_census
+        self.with_canary = with_canary
         self.verifier_runner = verifier_runner
         # The census probe is TheUstad's own measurement, never the acceptance
         # oracle, so it is kept off the verifier hook: "the verifier ran once,
@@ -186,6 +188,7 @@ class TheUstadRunner:
             patterns=self.patterns,
             timeout=self.timeout,
             census=self.with_census,
+            canary=self.with_canary,
             state_dir=self.state_dir,
             log_dir=self.log_dir,
             output=self.output,
@@ -391,6 +394,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-census",
         action="store_true",
         help="skip the pytest test census (one extra verifier run at baseline)",
+    )
+    parser.add_argument(
+        "--no-canary",
+        action="store_true",
+        help=(
+            "skip the hidden must-fail canary tests that catch a forged or "
+            "rewritten test report (one extra verifier run at baseline)"
+        ),
     )
     return parser
 
@@ -1533,6 +1544,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_retries=args.max_retries,
             timeout=args.timeout,
             with_census=not args.no_census,
+            with_canary=not getattr(args, "no_canary", False),
         )
         return runner.run().exit_code
     except Exception as error:

@@ -20,10 +20,21 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
+from . import pin as pinning
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
-from .freezer import Manifest, Tampering, check, count_files, freeze, restore, revert
+from .freezer import (
+    Manifest,
+    Tampering,
+    _matches,
+    _normalize_patterns,
+    check,
+    count_files,
+    freeze,
+    restore,
+    revert,
+)
 from .verifier import VerificationResult, run as run_verifier
 
 
@@ -958,7 +969,20 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         raise ValueError(
             "unbound session state already exists; refusing to replace its baseline"
         ) from error
-    manifest = freeze(repo, policy.patterns, state_dir)
+    # Pin pytest to the configuration the repository has now, before the
+    # agent can add one that outranks it (pin.py).  Stop reads the pin back:
+    # it runs in another process, after the agent, when a fresh search could
+    # already find the agent's file.
+    patterns = tuple(policy.patterns)
+    pin_added: tuple[str, ...] = ()
+    if census.is_pytest_verifier(policy.verifier_argv):
+        pinned = pinning.resolve(policy.verifier_argv, repo, state_dir)
+        protect = pinned.protect
+        if protect and not _matches(protect, _normalize_patterns(patterns)):
+            patterns = (*patterns, protect)
+            pin_added = (protect,)
+        pinning.save(state_dir, pinned)
+    manifest = freeze(repo, patterns, state_dir)
     enrollment.save_manifest(state_dir, manifest)
     enrollment.save_session_policy(state_dir, policy)
     enrollment.reset_blocks(state_dir)
@@ -994,7 +1018,9 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     # so they have to be said out loud while the session can still be fixed.
     warnings: list[str] = []
     # The agent settings TheUstad always protects hold no test.
-    if not count_files(manifest, excluding=enrollment.HOST_SETTINGS_PATTERNS):
+    if not count_files(
+        manifest, excluding=(*enrollment.HOST_SETTINGS_PATTERNS, *pin_added)
+    ):
         audit.append(
             round_number=0,
             kind="warning",
@@ -1026,6 +1052,16 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     return HookResponse(ALLOW)
 
 
+def _pinned_argv(
+    state_dir: Path, policy: enrollment.Policy, repo: Path
+) -> list[str]:
+    """The session's verifier, held to the configuration SessionStart pinned."""
+    pinned = pinning.load(state_dir)
+    if pinned is None:
+        return list(policy.verifier_argv)
+    return pinned.apply(policy.verifier_argv, repo)
+
+
 def _take_census_baseline(
     repo: Path, state_dir: Path, policy: enrollment.Policy, manifest: Manifest
 ) -> tuple[dict[str, Any], Tampering | None]:
@@ -1050,7 +1086,7 @@ def _take_census_baseline(
     census.clear_report(report)
     try:
         probe = run_verifier(
-            census.probe_argv(policy.verifier_argv, report),
+            census.probe_argv(_pinned_argv(state_dir, policy, repo), report),
             repo,
             policy.timeout,
         )
@@ -1286,10 +1322,11 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
     verifier_error: Exception | None = None
     census_result: census.CensusResult | None = None
     try:
+        pinned_argv = _pinned_argv(state_dir, policy, repo)
         verification = run_verifier(
-            census.report_argv(policy.verifier_argv, report)
+            census.report_argv(pinned_argv, report)
             if baseline is not None
-            else policy.verifier_argv,
+            else pinned_argv,
             repo,
             policy.timeout,
         )
