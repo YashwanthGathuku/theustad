@@ -9,6 +9,11 @@ meant to edit and which protection therefore cannot see:
 * ``os._exit(0)`` on import, which ends the process with status 0 before a
   single assertion runs.
 
+The census reads a report written inside the process under test, so it
+catches these only while that report is honest.  Code that writes a passing
+report before exiting, or rewrites outcomes as they are made, gets past it;
+the canary tests (canary.py) are what catch those.
+
 The census records which tests the acceptance suite collected *before* the
 agent started, then requires the verification run to account for every one
 of them in a structured report written outside the repository.
