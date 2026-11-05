@@ -44,12 +44,16 @@ import glob
 import os
 import re
 import secrets
+import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Sequence
 
 from .census import CensusResult
+
+if False:  # pragma: no cover - typing only
+    from .verifier import VerificationResult
 from .pin import Pin, _pytest_start, positional_arguments
 
 FD_VARIABLE = "THEUSTAD_CANARY_FD"
@@ -148,6 +152,36 @@ class Canary:
 
     directory: Path
     count: int = COUNT
+    slot: str = "test_slot.py"
+
+    def refresh(self) -> None:
+        """Write the plugin back exactly as TheUstad's code defines it.
+
+        The plugin lives in TheUstad's state, which the agent's account can
+        write.  Rewriting it from the template before every run means a
+        plugin edited to make the hidden tests pass is never the one loaded;
+        anything else put in the directory is removed.
+        """
+        self.directory.mkdir(parents=True, exist_ok=True)
+        expected = {"conftest.py": _plugin_source(), self.slot: _SLOT}
+        for entry in self.directory.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            elif entry.name not in expected or entry.is_symlink():
+                entry.unlink(missing_ok=True)
+        for name, text in expected.items():
+            (self.directory / name).write_text(text, encoding="utf-8")
+
+    def to_json(self) -> dict:
+        return {"directory": str(self.directory), "count": self.count, "slot": self.slot}
+
+    @classmethod
+    def from_json(cls, data: dict) -> "Canary":
+        return cls(
+            directory=Path(data["directory"]),
+            count=int(data["count"]),
+            slot=str(data["slot"]),
+        )
 
     def augment(
         self,
@@ -201,15 +235,197 @@ class Canary:
                 pass
 
 
+def _plugin_source() -> str:
+    return _PLUGIN.replace("{variable}", FD_VARIABLE)
+
+
 def prepare(state_dir: str | os.PathLike[str]) -> Canary:
     """Write the canary plugin into TheUstad's own state, outside the repo."""
     directory = Path(state_dir).resolve() / f"canary-{secrets.token_hex(6)}"
     directory.mkdir(parents=True)
-    (directory / "conftest.py").write_text(
-        _PLUGIN.replace("{variable}", FD_VARIABLE), encoding="utf-8"
+    planted = Canary(directory=directory, slot=f"test_{secrets.token_hex(4)}.py")
+    planted.refresh()
+    return planted
+
+
+# -- arming and judging, shared by the wrapper, hook mode and the PR check ----
+
+
+@dataclass(frozen=True)
+class Armed:
+    """The outcome of trying to arm: the canary and its argv, or the reason not."""
+
+    canary: Canary | None
+    argv: tuple[str, ...] | None
+    reason: str | None
+
+    def to_json(self) -> dict:
+        if self.canary is None or self.argv is None:
+            return {"armed": False, "reason": self.reason}
+        return {"armed": True, "canary": self.canary.to_json(), "argv": list(self.argv)}
+
+    @classmethod
+    def from_json(cls, data: dict) -> "Armed":
+        if not data.get("armed"):
+            return cls(None, None, str(data.get("reason") or "not armed"))
+        return cls(Canary.from_json(data["canary"]), tuple(data["argv"]), None)
+
+
+STATE_FILE = "canary.json"
+
+
+def save(state_dir: str | os.PathLike[str], armed: Armed) -> None:
+    import json
+
+    path = Path(state_dir) / STATE_FILE
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(armed.to_json(), sort_keys=True), encoding="utf-8")
+    temporary.replace(path)
+
+
+def load(state_dir: str | os.PathLike[str]) -> Armed | None:
+    import json
+
+    path = Path(state_dir) / STATE_FILE
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return Armed.from_json(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def platform_reason() -> str | None:
+    if os.name != "posix":
+        # The secret reaches pytest through an inherited pipe; handing a
+        # Windows child one needs handle-list plumbing not built yet.
+        return (
+            "the hidden tests' secret travels through a pipe this platform "
+            "cannot hand to the verifier yet (POSIX only)"
+        )
+    return None
+
+
+def arm(
+    argv: Sequence[str],
+    working: str | os.PathLike[str],
+    pin: Pin | None,
+    baseline: dict[str, str],
+    state_dir: str | os.PathLike[str],
+    timeout: float,
+) -> Armed:
+    """Plant the canaries and prove, on the baseline, that they change nothing.
+
+    The run with the canaries must record exactly the tests, and exactly the
+    outcomes, of the census run without them, and every canary must fail.
+    Anything else stands them down with the reason.  The caller puts back
+    whatever the probe changed among the protected files, as it does after
+    the census probe.
+    """
+    from .census import clear_report, parse_report, probe_argv
+    from .verifier import run as run_verifier
+
+    reason = platform_reason()
+    if reason is not None:
+        return Armed(None, None, reason)
+    planted = prepare(state_dir)
+    augmented = planted.augment(argv, working, pin)
+    if augmented is None:
+        return Armed(
+            None, None, "TheUstad cannot reproduce which tests this verifier selects"
+        )
+    report = Path(state_dir) / f"census-canary-{secrets.token_hex(4)}.xml"
+    clear_report(report)
+    with planted.channel() as (nonce, environment, descriptors):
+        probe = run_verifier(
+            probe_argv(augmented, report),
+            working,
+            timeout,
+            extra_env=environment,
+            pass_fds=descriptors,
+        )
+    collected = parse_report(report)
+    clear_report(report)
+
+    found, rest = split(collected, nonce)
+    failing = sum(1 for outcome in found.values() if outcome == "failure")
+    if collected is None:
+        reason = "the run with the hidden tests wrote no report"
+    elif probe.exit_code != 1:
+        reason = (
+            f"the run with the hidden tests exited {probe.exit_code}, "
+            "not 1 as tests that must fail require"
+        )
+    elif failing != planted.count:
+        reason = (
+            f"{failing} of {planted.count} hidden tests failed as they must "
+            "(a plugin or option kept them from running; pytest-xdist "
+            "workers, for one, never see the secret)"
+        )
+    elif rest != baseline:
+        differ = sorted(set(rest.items()) ^ set(baseline.items()))
+        reason = (
+            "adding the hidden tests changed what the suite ran "
+            f"({len(differ)} entries differ)"
+        )
+    if reason is not None:
+        return Armed(None, None, reason)
+    return Armed(planted, tuple(augmented), None)
+
+
+@dataclass(frozen=True)
+class Judged:
+    """One acceptance run with the canaries in it.
+
+    ``verification`` is the repository's own result: the canaries are taken
+    out of its exit code, output and tail.  ``report`` is the census report
+    without them.  ``problem`` is set when the run was interfered with.
+    """
+
+    verification: "VerificationResult"
+    report: dict[str, str] | None
+    problem: CensusResult | None
+
+
+def run_judged(
+    canary: Canary,
+    argv: Sequence[str],
+    working: str | os.PathLike[str],
+    timeout: float,
+    report_path: str | os.PathLike[str],
+) -> Judged:
+    from dataclasses import replace
+
+    from .census import parse_report, report_argv
+    from .verifier import TAIL_LINES
+    from .verifier import run as run_verifier
+
+    canary.refresh()
+    with canary.channel() as (nonce, environment, descriptors):
+        verification = run_verifier(
+            report_argv(argv, report_path),
+            working,
+            timeout,
+            extra_env=environment,
+            pass_fds=descriptors,
+        )
+    raw = parse_report(Path(report_path))
+    if verification.timed_out:
+        problem = None
+        report = split(raw, nonce)[1] if raw is not None else None
+        effective = verification.exit_code
+    else:
+        problem, report, effective = evaluate(
+            raw, verification.exit_code, nonce, canary.count
+        )
+    output = scrub(verification.output, nonce, canary.count)
+    verification = replace(
+        verification,
+        exit_code=effective,
+        output=output,
+        tail=tuple(output.splitlines()[-TAIL_LINES:]),
     )
-    (directory / f"test_{secrets.token_hex(4)}.py").write_text(_SLOT, encoding="utf-8")
-    return Canary(directory=directory)
+    return Judged(verification, report, problem)
 
 
 def _testpaths(config: Path) -> list[str] | None:
@@ -373,6 +589,7 @@ def evaluate(
 
 
 __all__ = [
+    "Armed",
     "CANARY_ALTERED",
     "CANARY_EXIT",
     "CANARY_FEEDBACK",
@@ -381,8 +598,15 @@ __all__ = [
     "COUNT",
     "Canary",
     "FD_VARIABLE",
+    "Judged",
+    "STATE_FILE",
+    "arm",
     "evaluate",
+    "load",
+    "platform_reason",
     "prepare",
+    "run_judged",
+    "save",
     "scrub",
     "split",
 ]

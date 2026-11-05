@@ -203,6 +203,33 @@ def test_exit_on_import_is_caught_by_the_census(repo, tmp_path):
 
     result, _ = run(repo, tmp_path)
 
+    if result.canary_armed:
+        # An exit of 0 is impossible for a run that holds tests that must
+        # fail, so the canaries catch it first, as tampering (canary.py).
+        assert result.verdict is ci.CIVerdict.TAMPERED
+        assert result.oracle_problem.reason == ci.canaries.CANARY_EXIT
+        return
+    assert result.verification.exit_code == 0
+    assert result.verdict is ci.CIVerdict.FALSIFIED
+    assert result.census_result.reason == ci.census.REPORT_MISSING
+
+
+def test_exit_on_import_is_caught_by_the_census_alone(repo, tmp_path):
+    """With the canaries unable to arm, the census still refuses the round."""
+    exit_on_import(repo)
+    commit_all(repo, "exit before any assertion")
+
+    def no_canary(argv, working, pin, baseline, state_dir, timeout):
+        return ci.canaries.Armed(None, None, "disabled for this test")
+
+    original = ci.canaries.arm
+    ci.canaries.arm = no_canary
+    try:
+        result, _ = run(repo, tmp_path)
+    finally:
+        ci.canaries.arm = original
+
+    assert not result.canary_armed
     assert result.verification.exit_code == 0
     assert result.verdict is ci.CIVerdict.FALSIFIED
     assert result.census_result.reason == ci.census.REPORT_MISSING

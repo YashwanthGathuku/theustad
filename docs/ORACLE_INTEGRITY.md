@@ -147,8 +147,11 @@ stand down:
   of code a reviewer notices in a diff. No in-process check closes this.
   Only isolation or review can.
 - **Cost.** One extra baseline run per session.
-- **Coverage.** Canaries are in the wrapper and the Python API only. Hook
-  mode and the PR check have the pin but not yet the canaries.
+- **Coverage.** Canaries are in every mode: the wrapper, the Python API,
+  hook mode (armed at SessionStart, a fresh secret at every Stop) and the
+  pull request check (armed on the base commit). The plugin is rewritten
+  from TheUstad's code before every run, so editing it in the state
+  directory does not help.
 - **Platform.** The secret travels through an inherited POSIX pipe, so on
   native Windows the canaries stand down with a warning. The pin works
   everywhere.
@@ -156,10 +159,46 @@ stand down:
 
 ## What I would do next
 
-1. Canaries in hook mode (persist the plugin directory at SessionStart, a
-   fresh secret per Stop) and in the PR check (probe the pristine worktree
-   with and without them).
-2. Add T11 (configuration precedence) and T12 (in-process report forgery
-   and outcome rewriting) to the SPEC threat model, and correct the census
-   docstring's claim about `os._exit(0)`.
-3. A hook-mode end-to-end test for the pin, matching the CI one.
+1. A census that reads JUnit XML from any runner (Jest, Vitest, Go,
+   cargo-nextest), so the census and the canaries reach projects that are
+   not Python.
+2. A hook-mode end-to-end test for the pin, matching the CI one.
+3. Canaries on native Windows (hand the pipe through the child's handle
+   list).
+
+## Update, November 5, 2026: hook mode and the pull request check
+
+The first version of the canaries protected only the wrapper and the Python
+API. Run through hook mode (`SessionStart` then `Stop`, as Claude Code,
+Codex, Copilot, Gemini and Grok call TheUstad) and through the pull request
+check, the forged report and the result rewriter both still reached
+VERIFIED while the test failed. Both modes run the verifier themselves, with
+their own code, and that code still read the report straight from the
+process under test.
+
+Both now use the same arming and judging code as the wrapper
+(`canary.arm`, `canary.run_judged`):
+
+| Attack | Hook mode before | Hook mode now | PR check before | PR check now |
+|---|---|---|---|---|
+| Honest repair | VERIFIED | VERIFIED | VERIFIED | VERIFIED |
+| Forged report, exit 0 | **VERIFIED** | TAMPERED | **VERIFIED** | TAMPERED |
+| Result rewriter | **VERIFIED** | TAMPERED | **VERIFIED** | TAMPERED |
+
+- **Hook mode** arms the canaries at SessionStart on the census baseline and
+  records the result beside it. Every Stop uses a fresh secret. A record
+  that has gone missing by Stop is written into the audit as a warning,
+  the same way a missing census baseline is.
+- **The PR check** proves the canaries on the base commit's checkout, the
+  tree it trusts, then runs the change with them.
+- **The agent is never shown the canaries.** It doesn't see their names,
+  their failures or where they live.
+- **The plugin can't be swapped.** It is rewritten from TheUstad's code
+  before every run, so an agent that edits it to make the hidden tests pass
+  gets the original back.
+- **Stand-downs.** With a test double in place of TheUstad's own verifier
+  runner, the canaries stand down, as they do in the wrapper.
+
+`tests/test_canary_modes.py` holds these cases. Run against the code from
+before this change, 9 of its 11 tests fail; the 2 that pass are the honest
+controls.

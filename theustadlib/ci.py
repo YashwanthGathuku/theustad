@@ -50,6 +50,7 @@ from .freezer import (
     git_output,
     restore,
 )
+from . import canary as canaries
 from . import pin as pinning
 from .verifier import VerificationResult, default_argv, parse_command
 from .verifier import run as run_verifier
@@ -129,6 +130,9 @@ class CIResult:
     warnings: list[str] = field(default_factory=list)
     audit_log: Path | None = None
     audit_root: str | None = None
+    #: Interference with the test run itself, caught by the canaries.
+    oracle_problem: census.CensusResult | None = None
+    canary_armed: bool = False
 
     def to_json(self) -> dict[str, Any]:
         verification = self.verification
@@ -171,6 +175,11 @@ class CIResult:
             "verifier_time_tampering": None
             if self.verifier_time_tampering is None
             else _tamper_lists(self.verifier_time_tampering),
+            "canary": {
+                "armed": self.canary_armed,
+                "reason": self.oracle_problem.reason if self.oracle_problem else None,
+                "detail": self.oracle_problem.detail if self.oracle_problem else "",
+            },
             "warnings": list(self.warnings),
             "audit": {
                 "log": str(self.audit_log) if self.audit_log else None,
@@ -407,7 +416,8 @@ def _census_baseline(
     state_dir: Path,
     verifier_runner: VerifierRunner,
     pinned: "pinning.Pin | None" = None,
-) -> tuple[dict[str, str] | None, int, str]:
+    canary_dir: Path | None = None,
+) -> tuple[dict[str, str] | None, int, str, "canaries.Armed | None"]:
     """Run the acceptance tests on the commit the change started from.
 
     The baseline must not come from the change's tree: a module-level skip the
@@ -415,39 +425,54 @@ def _census_baseline(
     missing.
     """
     if not policy.census:
-        return None, 0, "disabled"
+        return None, 0, "disabled", None
     if not census.is_pytest_verifier(policy.verifier_argv):
-        return None, 0, "the verifier is not a recognisable pytest command"
+        return None, 0, "the verifier is not a recognisable pytest command", None
 
     worktree = state_dir / f"pristine-{uuid.uuid4().hex[:12]}"
     report = state_dir / "census-baseline.xml"
     _checkout_pristine(repo, pristine, worktree)
+    armed: canaries.Armed | None = None
     try:
         census.clear_report(report)
+        base_argv = (
+            pinned.apply(policy.verifier_argv, worktree)
+            if pinned is not None
+            else list(policy.verifier_argv)
+        )
         probe = verifier_runner(
-            census.probe_argv(
-                pinned.apply(policy.verifier_argv, worktree)
-                if pinned is not None
-                else policy.verifier_argv,
-                report,
-            ),
+            census.probe_argv(base_argv, report),
             worktree,
             policy.timeout,
         )
         collected = census.parse_report(report)
         census.clear_report(report)
+        if (
+            canary_dir is not None
+            and collected
+            and census.required(collected)
+            and not census.incomplete_run(probe)
+        ):
+            # The canaries (canary.py) are proven harmless on the base commit,
+            # the tree this check trusts, while it is still checked out.
+            if verifier_runner is not run_verifier:
+                armed = canaries.Armed(None, None, "a custom verifier runner is in use")
+            else:
+                armed = canaries.arm(
+                    base_argv, worktree, pinned, collected, canary_dir, policy.timeout
+                )
     finally:
         shutil.rmtree(worktree, ignore_errors=True)
 
     incomplete = census.incomplete_run(probe)
     if incomplete:
-        return None, 0, f"{incomplete} on the base commit"
+        return None, 0, f"{incomplete} on the base commit", None
     if not collected:
-        return None, 0, "the base commit's test run wrote no report"
+        return None, 0, "the base commit's test run wrote no report", None
     carrying = census.required(collected)
     if not carrying:
-        return None, 0, "the base commit's test run recorded no test that ran"
-    return collected, len(carrying), ""
+        return None, 0, "the base commit's test run recorded no test that ran", None
+    return collected, len(carrying), "", armed
 
 
 def _decide(
@@ -455,8 +480,9 @@ def _decide(
     verification: VerificationResult,
     verifier_time: Tampering,
     census_result: census.CensusResult | None,
+    oracle_problem: census.CensusResult | None = None,
 ) -> CIVerdict:
-    if changes.tampered or verifier_time:
+    if changes.tampered or verifier_time or oracle_problem:
         return CIVerdict.TAMPERED
     if verification.timed_out:
         return CIVerdict.VERIFIER_TIMEOUT
@@ -589,11 +615,36 @@ def run_check(
             },
         )
 
-    baseline, census_tests, census_detail = _census_baseline(
-        repository, pristine, policy, state, verifier_runner, pinned
+    # The canary plugin must live outside the checkout under test.
+    canary_dir = state / "canary"
+    if canary_dir.resolve() == repository or repository in canary_dir.resolve().parents:
+        canary_dir = Path(tempfile.mkdtemp(prefix="theustad-canary-"))
+    canary_dir.mkdir(parents=True, exist_ok=True)
+    baseline, census_tests, census_detail, armed = _census_baseline(
+        repository, pristine, policy, state, verifier_runner, pinned, canary_dir
     )
+    canary_argv: list[str] | None = None
     if baseline is not None:
         output(f"CENSUS {census_tests} acceptance tests ran at {pristine[:12]}")
+        if armed is not None and armed.canary is not None:
+            run_base = (
+                pinned.apply(policy.verifier_argv, repository)
+                if pinned is not None
+                else list(policy.verifier_argv)
+            )
+            canary_argv = armed.canary.augment(run_base, repository, pinned)
+            if canary_argv is None:
+                armed = canaries.Armed(
+                    None, None, "TheUstad cannot reproduce which tests this verifier selects"
+                )
+        if canary_argv is not None:
+            output(f"CANARY {armed.canary.count} hidden must-fail tests armed")
+        else:
+            warning = canaries.CANARY_UNARMED.format(
+                detail=armed.reason if armed is not None else "not armed"
+            )
+            warnings.append(warning)
+            output(warning)
     elif policy.census:
         warning = census.CENSUS_UNSUPERVISED.format(detail=census_detail)
         warnings.append(warning)
@@ -611,6 +662,7 @@ def run_check(
 
     verification: VerificationResult | None = None
     census_result: census.CensusResult | None = None
+    oracle_problem: census.CensusResult | None = None
     try:
         restored = check(repository, manifest)
         if restored:
@@ -627,13 +679,21 @@ def run_check(
             if pinned is not None
             else list(policy.verifier_argv)
         )
-        verification = verifier_runner(
-            census.report_argv(run_argv, report)
-            if baseline is not None
-            else run_argv,
-            repository,
-            policy.timeout,
-        )
+        judged_report: dict[str, str] | None = None
+        if canary_argv is not None and armed is not None and armed.canary is not None:
+            judged = canaries.run_judged(
+                armed.canary, canary_argv, repository, policy.timeout, report
+            )
+            verification, oracle_problem = judged.verification, judged.problem
+            judged_report = judged.report
+        else:
+            verification = verifier_runner(
+                census.report_argv(run_argv, report)
+                if baseline is not None
+                else run_argv,
+                repository,
+                policy.timeout,
+            )
         verifier_time = check(repository, manifest)
         if verifier_time:
             output(
@@ -649,11 +709,24 @@ def run_check(
                 kind="tamper",
                 data={"stage": "verifier", **_tamper_lists(verifier_time)},
             )
-        if baseline is not None:
+        if baseline is not None and oracle_problem is None:
             census_result = census.compare(
-                baseline, census.parse_report(report), verification.exit_code
+                baseline,
+                judged_report if canary_argv is not None else census.parse_report(report),
+                verification.exit_code,
             )
-            census.clear_report(report)
+        census.clear_report(report)
+        if oracle_problem is not None:
+            output(f"TAMPERED_DURING_VERIFY {oracle_problem.reason}: {oracle_problem.detail}")
+            audit.append(
+                round_number=1,
+                kind="tamper",
+                data={
+                    "stage": "oracle",
+                    "reason": oracle_problem.reason,
+                    "detail": oracle_problem.detail,
+                },
+            )
     finally:
         if put_back is not None:
             restore(repository, put_back)
@@ -667,7 +740,7 @@ def run_check(
     if census_result:
         output(f"CENSUS_FAILED {census_result.reason}: {census_result.detail}")
 
-    verdict = _decide(changes, verification, verifier_time, census_result)
+    verdict = _decide(changes, verification, verifier_time, census_result, oracle_problem)
     audit.append(
         round_number=1,
         kind="verdict",
@@ -709,6 +782,8 @@ def run_check(
         warnings=warnings,
         audit_log=audit.path,
         audit_root=root,
+        oracle_problem=oracle_problem,
+        canary_armed=canary_argv is not None,
     )
 
 

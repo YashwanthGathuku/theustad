@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
+from . import canary as canaries
 from . import pin as pinning
+from .canary import CANARY_FEEDBACK, CANARY_UNARMED
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import Claim, find_claims
@@ -36,6 +38,10 @@ from .freezer import (
     revert,
 )
 from .verifier import VerificationResult, run as run_verifier
+
+# Only TheUstad's own runner can hand the canary secret to the verifier
+# (canary.py); with any other in place the canaries stand down.
+_OWN_RUNNER = run_verifier
 
 
 ALLOW = 0
@@ -1038,6 +1044,15 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             data={"message": message, "verifier": list(policy.verifier_argv)},
         )
         warnings.append(message)
+    canary_summary = census_summary.get("canary") or {}
+    if census_summary["armed"] and not canary_summary.get("armed"):
+        message = CANARY_UNARMED.format(detail=canary_summary.get("reason"))
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "verifier": list(policy.verifier_argv)},
+        )
+        warnings.append(message)
     if probe_changes:
         message = CENSUS_CHANGED_PROTECTED.format(paths=", ".join(probe_changes.paths))
         audit.append(
@@ -1102,6 +1117,34 @@ def _take_census_baseline(
         detail = census.incomplete_run(probe) or ("no report" if not collected else "")
         if detail:
             collected = None
+
+    # The canaries (canary.py) prove at each Stop that the report came from
+    # the run itself.  They arm on the same baseline, before the agent acts,
+    # and the one revert below puts back whatever either probe changed.
+    canary_summary: dict[str, Any] = {"armed": False, "reason": "the census did not arm"}
+    if collected and census.required(collected) and run_verifier is not _OWN_RUNNER:
+        canaries.save(
+            state_dir, canaries.Armed(None, None, "a custom verifier runner is in use")
+        )
+        canary_summary = {"armed": False, "reason": "a custom verifier runner is in use"}
+    elif collected and census.required(collected):
+        try:
+            armed = canaries.arm(
+                _pinned_argv(state_dir, policy, repo),
+                repo,
+                pinning.load(state_dir),
+                collected,
+                state_dir,
+                policy.timeout,
+            )
+        except Exception as error:  # an arming failure must not block the session
+            armed = canaries.Armed(None, None, f"arming failed: {error!r}")
+        canaries.save(state_dir, armed)
+        canary_summary = (
+            {"armed": True, "count": armed.canary.count}
+            if armed.canary is not None
+            else {"armed": False, "reason": armed.reason}
+        )
     changed = revert(repo, manifest)
 
     # A baseline of entries that asserted nothing supervises nothing: pytest
@@ -1118,6 +1161,7 @@ def _take_census_baseline(
         "armed": bool(collected),
         "tests": len(carrying),
         "detail": detail,
+        "canary": canary_summary,
     }, (changed or None)
 
 
@@ -1316,27 +1360,58 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
             },
         )
 
+    armed = canaries.load(state_dir) if baseline is not None else None
+    if baseline is not None and armed is None:
+        # SessionStart records whether the canaries armed.  A baseline with no
+        # record beside it means the record went missing since.
+        audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={
+                "message": CANARY_UNARMED.format(
+                    detail="no canary record is bound to this session at Stop"
+                ),
+            },
+        )
+
     report = state_dir / f"census-{round_number}.xml"
     census.clear_report(report)
     verification: VerificationResult | None = None
     verifier_error: Exception | None = None
     census_result: census.CensusResult | None = None
+    oracle_problem: census.CensusResult | None = None
+    pinned_argv = list(policy.verifier_argv)
     try:
         pinned_argv = _pinned_argv(state_dir, policy, repo)
-        verification = run_verifier(
-            census.report_argv(pinned_argv, report)
-            if baseline is not None
-            else pinned_argv,
-            repo,
-            policy.timeout,
-        )
+        if (
+            armed is not None
+            and armed.canary is not None
+            and armed.argv is not None
+            and run_verifier is _OWN_RUNNER
+        ):
+            judged = canaries.run_judged(
+                armed.canary, armed.argv, repo, policy.timeout, report
+            )
+            verification, oracle_problem = judged.verification, judged.problem
+            if oracle_problem is None:
+                census_result = census.compare(
+                    baseline, judged.report, verification.exit_code
+                )
+        else:
+            verification = run_verifier(
+                census.report_argv(pinned_argv, report)
+                if baseline is not None
+                else pinned_argv,
+                repo,
+                policy.timeout,
+            )
+            if baseline is not None:
+                census_result = census.compare(
+                    baseline, census.parse_report(report), verification.exit_code
+                )
     except Exception as error:  # verifier launch failure must fail closed
         verifier_error = error
-    else:
-        if baseline is not None:
-            census_result = census.compare(
-                baseline, census.parse_report(report), verification.exit_code
-            )
+    census.clear_report(report)
 
     post = check(repo, manifest)
     if post:
@@ -1361,6 +1436,40 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
 
     if verification is None:  # pragma: no cover - defensive invariant
         raise RuntimeError("verifier produced neither a result nor an error")
+
+    if oracle_problem is not None:
+        # The tests' own process was interfered with: a forged report, or
+        # outcomes rewritten as they were made.  No protected file changed,
+        # so there is nothing to restore; the evidence is the canaries.
+        audit.append(
+            round_number=round_number,
+            kind="tamper",
+            data={
+                "stage": "oracle",
+                "reason": oracle_problem.reason,
+                "detail": oracle_problem.detail,
+            },
+        )
+        audit.append(
+            round_number=round_number,
+            kind="verdict",
+            data={
+                "verdict": HookVerdict.TAMPERED.value,
+                "stage": "oracle",
+                "census": oracle_problem.reason,
+                "census_detail": oracle_problem.detail,
+            },
+        )
+        enrollment.bump_blocks(state_dir)
+        return HookResponse(
+            BLOCK,
+            stderr=(
+                f"TheUstad verdict: {HookVerdict.TAMPERED.value}\n"
+                + CANARY_FEEDBACK.format(
+                    reason=oracle_problem.reason, detail=oracle_problem.detail
+                )
+            ),
+        )
 
     verdict = _verdict(claims, verification, census_result)
     audit.append(
@@ -1422,7 +1531,7 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
         BLOCK,
         stderr=(
             f"TheUstad verdict: {verdict.value}\n"
-            f"$ {' '.join(verification.argv)}\n{evidence}\n\n{guidance}"
+            f"$ {' '.join(pinned_argv)}\n{evidence}\n\n{guidance}"
         ),
     )
 

@@ -31,8 +31,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
 
-from dataclasses import replace
-
 from . import canary as canaries
 from . import census, signing
 from . import census as census_module  # __init__'s ``census`` flag shadows the module
@@ -54,7 +52,6 @@ from .freezer import (
     revert,
 )
 from .verifier import (
-    TAIL_LINES,
     VerificationResult,
     bytecode_conflict,
     default_argv,
@@ -447,70 +444,24 @@ class Guard:
                 CANARY_UNARMED.format(detail="a custom verifier runner is in use")
             )
             return
-        if os.name != "posix":
-            # The secret reaches pytest through an inherited pipe; handing a
-            # Windows child one needs handle-list plumbing not built yet.
-            self._warn(
-                CANARY_UNARMED.format(
-                    detail="the hidden tests' secret travels through a pipe this "
-                    "platform cannot hand to the verifier yet (POSIX only)"
-                )
-            )
-            return
-        planted = canaries.prepare(self.state_dir)
-        augmented = planted.augment(self.run_argv, self.repo, self.pin)
-        if augmented is None:
-            self._warn(
-                CANARY_UNARMED.format(
-                    detail="TheUstad cannot reproduce which tests this verifier selects"
-                )
-            )
-            return
-        report = self.state_dir / "census-canary.xml"
-        census.clear_report(report)
-        with planted.channel() as (nonce, environment, descriptors):
-            probe = run_verifier(
-                census.probe_argv(augmented, report),
-                self.repo,
-                self.timeout,
-                extra_env=environment,
-                pass_fds=descriptors,
-            )
-        collected = census.parse_report(report)
-        census.clear_report(report)
+        armed = canaries.arm(
+            self.run_argv,
+            self.repo,
+            self.pin,
+            baseline,
+            self.state_dir,
+            self.timeout,
+        )
         changed = revert(self.repo, manifest)
         if changed:
             self._warn(
                 CENSUS_CHANGED_PROTECTED.format(paths=", ".join(changed.paths)),
                 paths=changed.paths,
             )
-
-        found, rest = canaries.split(collected, nonce)
-        failing = sum(1 for outcome in found.values() if outcome == "failure")
-        if collected is None:
-            reason = "the run with the hidden tests wrote no report"
-        elif probe.exit_code != 1:
-            reason = (
-                f"the run with the hidden tests exited {probe.exit_code}, "
-                "not 1 as tests that must fail require"
-            )
-        elif failing != planted.count:
-            reason = (
-                f"{failing} of {planted.count} hidden tests failed as they must "
-                "(a plugin or option kept them from running; pytest-xdist "
-                "workers, for one, never see the secret)"
-            )
-        elif rest != baseline:
-            differ = sorted(set(rest.items()) ^ set(baseline.items()))
-            reason = (
-                f"adding the hidden tests changed what the suite ran "
-                f"({len(differ)} entries differ)"
-            )
-        else:
-            reason = None
-        if reason is not None:
-            self._warn(CANARY_UNARMED.format(detail=reason))
+        if armed.canary is None or armed.argv is None:
+            self._warn(CANARY_UNARMED.format(detail=armed.reason))
             return
+        planted, augmented = armed.canary, armed.argv
         self.canary = planted
         self.canary_argv = tuple(augmented)
         self.audit.append(
@@ -692,34 +643,16 @@ class Guard:
         census_result = None
         oracle_problem: census.CensusResult | None = None
         if self.canary is not None and self.canary_argv is not None:
-            with self.canary.channel() as (nonce, environment, descriptors):
-                verification = run_verifier(
-                    census.report_argv(self.canary_argv, report_path),
-                    self.repo,
-                    self.timeout,
-                    extra_env=environment,
-                    pass_fds=descriptors,
-                )
-            raw_report = census.parse_report(report_path)
-            if verification.timed_out:
-                oracle_problem = None
-                report = canaries.split(raw_report, nonce)[1] if raw_report else None
-                effective = verification.exit_code
-            else:
-                oracle_problem, report, effective = canaries.evaluate(
-                    raw_report, verification.exit_code, nonce, self.canary.count
-                )
-            # From here on the verifier's result is the repository's own: the
+            # The verifier's result comes back as the repository's own: the
             # hidden tests are taken out of the exit code and the evidence the
             # agent sees, so an honest pass reads as one.
-            output = canaries.scrub(verification.output, nonce, self.canary.count)
-            verification = replace(
-                verification,
-                exit_code=effective,
-                output=output,
-                tail=tuple(output.splitlines()[-TAIL_LINES:]),
+            judged = canaries.run_judged(
+                self.canary, self.canary_argv, self.repo, self.timeout, report_path
             )
-            census_result = census.compare(self.baseline_census, report, effective)
+            verification, oracle_problem = judged.verification, judged.problem
+            census_result = census.compare(
+                self.baseline_census, judged.report, verification.exit_code
+            )
         else:
             verification = self.verifier_runner(
                 census.report_argv(self.run_argv, report_path)

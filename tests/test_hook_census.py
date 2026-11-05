@@ -50,6 +50,15 @@ def _repo(tmp_path: Path) -> Path:
     return repo
 
 
+
+def _caught(stderr: str) -> bool:
+    """A green exit with no tests behind it, caught by the census or, where
+    the canaries armed (POSIX), by them first: an exit of 0 is impossible for
+    a run that contains tests that must fail."""
+    by_census = "FALSIFIED" in stderr and "does not show the acceptance tests running" in stderr
+    by_canary = "TAMPERED" in stderr and "hidden tests" in stderr
+    return by_census or (os.name == "posix" and by_canary)
+
 class _Session:
     """Drive one enrolled repository through SessionStart and Stop."""
 
@@ -137,8 +146,11 @@ def test_a_green_exit_without_the_tests_is_not_verified(tmp_path, label, source)
     response = session.stop(source)
 
     assert response.returncode == 2, f"{label} reached a passing Stop"
-    assert "FALSIFIED" in response.stderr
-    assert "does not show the acceptance tests running" in response.stderr
+    if label == "module-level skip":  # the run itself is honest: the census decides
+        assert "FALSIFIED" in response.stderr
+        assert "does not show the acceptance tests running" in response.stderr
+    else:
+        assert _caught(response.stderr), response.stderr
     assert session.chain_is_valid()
 
 
@@ -181,7 +193,10 @@ def test_the_baseline_is_recorded_in_the_audit_at_session_start(tmp_path):
         if record["data"].get("event") == "session_start"
     )
 
+    canary = start["data"]["census"].pop("canary")
     assert start["data"]["census"] == {"armed": True, "tests": 2, "detail": ""}
+    # The canaries arm on the same baseline (canary.py), POSIX only.
+    assert canary == ({"armed": True, "count": 3} if os.name == "posix" else canary)
 
 
 def test_the_finding_names_itself_in_the_audit(tmp_path):
@@ -294,7 +309,7 @@ def test_a_verified_round_does_not_leave_its_report_for_the_next_one(tmp_path):
 
     assert first.returncode == 0, first.stderr
     assert second.returncode == 2, "the attack reused the honest round's report"
-    assert "does not show the acceptance tests running" in second.stderr
+    assert _caught(second.stderr), second.stderr
 
 
 @pytest.mark.parametrize(
@@ -318,7 +333,7 @@ def test_pytest_is_supervised_however_the_verifier_spells_it(
     response = session.stop(T7_EXIT)
 
     assert response.returncode == 2, f"{label} left the verifier unsupervised"
-    assert "does not show the acceptance tests running" in response.stderr
+    assert _caught(response.stderr), response.stderr
 
 
 def test_an_unsupervised_verifier_is_said_out_loud_at_session_start(tmp_path):
