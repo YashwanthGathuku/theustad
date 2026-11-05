@@ -16,7 +16,8 @@ CHAIN_SHA256 = "276340ccfd94bd40825690c8fd9f4e50ace4e6afdbb7705438fabb2033780fcc
 
 
 def test_chain_is_the_same_file_theustad_verify_ships():
-    actual = hashlib.sha256(CHAIN.read_bytes()).hexdigest()
+    # Line endings normalised: Git checks the file out with CRLF on Windows.
+    actual = hashlib.sha256(CHAIN.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     assert actual == CHAIN_SHA256, (
         "theustadlib/chain.py changed. Make the same change in theustad-verify's "
         "theustad_verify/chain.py, then set CHAIN_SHA256 here and in its "
