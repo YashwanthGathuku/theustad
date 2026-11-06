@@ -167,6 +167,10 @@ class Policy:
     require_claim: bool = False
     hook_timeout: float | None = None
     census: bool = True
+    # At the block ceiling hook mode normally lets the stop through, loudly,
+    # as RETRY_EXHAUSTED.  A strict policy never does: the session stays
+    # blocked until the verifier passes or the owner steps in.
+    strict: bool = False
     version: int = POLICY_VERSION
 
     def __post_init__(self) -> None:
@@ -198,6 +202,8 @@ class Policy:
             )
         if not isinstance(self.require_claim, bool):
             raise ValueError("require_claim must be boolean")
+        if not isinstance(self.strict, bool):
+            raise ValueError("strict must be boolean")
         hook_timeout = self.hook_timeout
         if hook_timeout is None:
             hook_timeout = self.timeout + MIN_HOOK_MARGIN
@@ -239,6 +245,7 @@ class Policy:
             patterns = value.get("patterns", list(HOOK_PATTERNS))
             require_claim = value.get("require_claim", False)
             supervise = value.get("census", True)
+            strict = value.get("strict", False)
             if not isinstance(verifier_argv, list) or not all(
                 isinstance(item, str) for item in verifier_argv
             ):
@@ -251,6 +258,8 @@ class Policy:
                 raise ValueError("require_claim must be boolean")
             if not isinstance(supervise, bool):
                 raise ValueError("census must be boolean")
+            if not isinstance(strict, bool):
+                raise ValueError("strict must be boolean")
             return cls(
                 repo=str(value["repo"]),
                 verifier_argv=tuple(verifier_argv),
@@ -259,6 +268,7 @@ class Policy:
                 max_blocks=int(value.get("max_blocks", 5)),
                 require_claim=require_claim,
                 census=supervise,
+                strict=strict,
                 hook_timeout=(
                     float(value["hook_timeout"])
                     if value.get("hook_timeout") is not None
@@ -718,6 +728,23 @@ def terminal_verdict(state_dir: Path) -> str | None:
         return str(value["verdict"])
     except KeyError as error:
         raise ValueError("invalid terminal verdict record") from error
+
+
+LAST_VERDICT_FILE = "last_verdict.json"
+
+
+def save_last_verdict(repo: str | os.PathLike[str], record: dict[str, Any]) -> Path:
+    """Record the repository's most recent hook decision outside the repo.
+
+    The audit chain is the authority; this is the one place ``status`` can
+    read the latest outcome without walking every chain, so a released
+    RETRY_EXHAUSTED or a hook fault cannot pass unnoticed.
+    """
+    return _atomic_json(repository_state_dir(repo) / LAST_VERDICT_FILE, record)
+
+
+def load_last_verdict(repo: str | os.PathLike[str]) -> dict[str, Any] | None:
+    return _read_json(repository_state_dir(repo) / LAST_VERDICT_FILE)
 
 
 def audit_paths(repo: str | os.PathLike[str]) -> list[Path]:

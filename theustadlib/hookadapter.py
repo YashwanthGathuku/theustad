@@ -14,7 +14,7 @@ import shlex
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Sequence
@@ -1248,6 +1248,15 @@ def _grok_new_session(repo: Path) -> HookResponse | None:
     )
 
 
+# A strict policy has no release at the ceiling: every round past it is
+# judged like any other, and only a passing verifier ends the session.
+STRICT_HOLD = (
+    "\n\nTheUstad strict policy: the {blocks}-block ceiling has passed and "
+    "this repository never releases an unverified stop. The session stays "
+    "blocked until the verifier passes."
+)
+
+
 def _retry_exhausted(
     state_dir: Path, audit: AuditChain, blocks: int
 ) -> HookResponse:
@@ -1298,9 +1307,77 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
             ),
         )
 
+    _, repo, state_dir, policy, _, audit = loaded
+    start = audit.count
+    held = policy.strict and enrollment.block_count(state_dir) >= policy.max_blocks
+    response = _judge_stop(event, vendor, loaded)
+    if held and response.exit_code == BLOCK:
+        response = HookResponse(
+            BLOCK,
+            stderr=response.stderr + STRICT_HOLD.format(blocks=policy.max_blocks),
+            stdout=response.stdout,
+        )
+    _note_last_verdict(repo, vendor, event, audit, start, response)
+    return response
+
+
+def _decision_since(audit: AuditChain, start: int) -> dict[str, Any] | None:
+    """The last verdict or final record this Stop appended, if any."""
+    if audit.count <= start:
+        return None
+    decision = None
+    with Path(audit.path).open(encoding="utf-8") as log:
+        for line in log:
+            record = json.loads(line)
+            if record.get("seq", -1) >= start and record.get("kind") in (
+                "verdict",
+                "final",
+            ):
+                decision = record
+    return decision
+
+
+def _note_last_verdict(
+    repo: Path,
+    vendor: str,
+    event: HookEvent,
+    audit: AuditChain,
+    start: int,
+    response: HookResponse,
+) -> None:
+    """Keep ``status``'s view of the latest decision current.
+
+    The audit chain already holds the decision; failing to write this
+    summary must not change it, so errors here are swallowed.
+    """
+    try:
+        decision = _decision_since(audit, start)
+        if decision is None:
+            return
+        data = decision.get("data") or {}
+        enrollment.save_last_verdict(
+            repo,
+            {
+                "verdict": data.get("verdict"),
+                "final": decision.get("kind") == "final",
+                "stop_allowed": response.exit_code != BLOCK,
+                "vendor": vendor,
+                "session_id": event.session_id,
+                "round": decision.get("round"),
+                "at": decision.get("ts"),
+                "seq": decision.get("seq"),
+                "audit_path": str(audit.path),
+                "audit_root": audit.root,
+            },
+        )
+    except Exception:
+        pass
+
+
+def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     _, repo, state_dir, policy, manifest, audit = loaded
     blocks = enrollment.block_count(state_dir)
-    if blocks >= policy.max_blocks:
+    if blocks >= policy.max_blocks and not policy.strict:
         return _retry_exhausted(state_dir, audit, blocks)
     round_number = blocks + 1
 
@@ -1752,11 +1829,12 @@ def main(argv: Sequence[str]) -> int:
             streak = _fault_streak(vendor, payload, expected_event, fault=True)
         except Exception:
             streak = 0
-        exhausted = streak > HOST_LOOP_LIMIT
+        policy = _fault_policy(payload)
+        release = streak > HOST_LOOP_LIMIT and not (policy is not None and policy.strict)
         message = (
             f"TheUstad hook error: {INTERNAL_ERROR} {type(error).__name__}: {error}"
         )
-        if exhausted:
+        if release:
             message += (
                 f"\nTheUstad: {streak - 1} consecutive faults in this turn; "
                 "letting this stop through UNVERIFIED (RETRY_EXHAUSTED). "
@@ -1766,10 +1844,61 @@ def main(argv: Sequence[str]) -> int:
         event = expected_event
         if event is None and isinstance(payload, dict):
             event = payload.get("hook_event_name")
+        _note_fault(policy, payload, vendor, event, error, streak, release)
         try:
-            if exhausted:
-                print(message, file=sys.stderr)
-                return ALLOW
+            if release:
+                # Exit 0 output on stderr reaches only a verbose transcript,
+                # so the release is announced where the user sees it too.
+                return _emit(
+                    vendor,
+                    event,
+                    HookResponse(ALLOW, stderr=message, stdout={"systemMessage": message}),
+                )
             return _emit(vendor, event, HookResponse(BLOCK, stderr=message))
         except Exception:  # the stream itself is gone; the exit code still speaks
-            return ALLOW if exhausted else BLOCK
+            return ALLOW if release else BLOCK
+
+
+def _fault_policy(payload: Any) -> enrollment.Policy | None:
+    """The enrolled policy for a faulted event's directory, if it can be read."""
+    try:
+        cwd = payload.get("cwd") if isinstance(payload, dict) else None
+        if isinstance(cwd, str) and cwd:
+            return enrollment.find_policy(cwd)
+    except Exception:
+        pass
+    return None
+
+
+def _note_fault(
+    policy: enrollment.Policy | None,
+    payload: Any,
+    vendor: str,
+    event: Any,
+    error: Exception,
+    streak: int,
+    released: bool,
+) -> None:
+    """Make a hook fault visible to ``status``; never raises."""
+    if policy is None:
+        return
+    try:
+        session = payload.get("session_id") if isinstance(payload, dict) else None
+        enrollment.save_last_verdict(
+            policy.repo,
+            {
+                "verdict": (
+                    HookVerdict.RETRY_EXHAUSTED.value if released else "HOOK_FAULT"
+                ),
+                "final": released,
+                "stop_allowed": released,
+                "vendor": vendor,
+                "session_id": session if isinstance(session, str) else None,
+                "event": event if isinstance(event, str) else None,
+                "fault": f"{type(error).__name__}: {error}"[:500],
+                "fault_streak": streak,
+                "at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+    except Exception:
+        pass

@@ -471,6 +471,14 @@ def build_hook_parser() -> argparse.ArgumentParser:
     )
     enroll_parser.add_argument("--require-claim", action="store_true")
     enroll_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "never let an unverified stop through: at the block ceiling keep "
+            "blocking as RETRY_EXHAUSTED instead of releasing the session"
+        ),
+    )
+    enroll_parser.add_argument(
         "--no-census",
         action="store_true",
         help="skip the pytest test census (one extra verifier run per session)",
@@ -1085,6 +1093,7 @@ def _enroll(args: argparse.Namespace) -> int:
         max_blocks=args.max_blocks,
         require_claim=args.require_claim,
         census=not args.no_census,
+        strict=args.strict,
         hook_timeout=hook_timeout,
     )
     policy_path = enrollment.save_policy(policy)
@@ -1164,7 +1173,9 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(f"MAX_BLOCKS {policy.max_blocks}")
     _console_output(f"REQUIRE_CLAIM {str(policy.require_claim).lower()}")
     _console_output(f"CENSUS {str(policy.census).lower()}")
+    _console_output(f"STRICT {str(policy.strict).lower()}")
     _console_output(f"AUDIT_CHAINS {len(audits)}")
+    _console_output(_last_verdict_line(repo))
     _report_signing(repo, create=False)
     settings_path, installed, disabled = _installed_hook_state()
     if settings_path is None:
@@ -1207,6 +1218,29 @@ def _status(args: argparse.Namespace) -> int:
             "run close-sessions)"
         )
     return 0
+
+
+def _last_verdict_line(repo: Path) -> str:
+    """One line on the repository's most recent hook decision."""
+    try:
+        record = enrollment.load_last_verdict(repo)
+    except ValueError:
+        return "LAST_VERDICT unreadable"
+    if record is None:
+        return "LAST_VERDICT none"
+    verdict = str(record.get("verdict") or "unknown")
+    parts = [f"LAST_VERDICT {verdict}"]
+    for key in ("vendor", "session_id", "round", "at"):
+        if record.get(key) is not None:
+            parts.append(f"{key}={record[key]}")
+    parts.append(f"stop_allowed={str(bool(record.get('stop_allowed'))).lower()}")
+    if record.get("fault"):
+        parts.append(f"fault={shlex.quote(str(record['fault']))}")
+    if record.get("audit_path"):
+        parts.append(f"audit={record['audit_path']}")
+    if verdict in ("RETRY_EXHAUSTED", "HOOK_FAULT") and record.get("stop_allowed"):
+        parts.append("(UNVERIFIED: the session ended without a passing verifier)")
+    return " ".join(parts)
 
 
 def _hook_state(
