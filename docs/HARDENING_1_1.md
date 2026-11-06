@@ -11,7 +11,7 @@ Mostly done, Partial or Not done.
 |---|---|---|---|
 | F1 gap: a release after repeated hook faults | printed only to stderr, which the host hides on exit 0 | reaches the user as a system message | `hookadapter.main` |
 | F4: RETRY_EXHAUSTED must be loud | Mostly | last verdict kept outside the repo, `status` shows `LAST_VERDICT`, `enroll --strict` never releases | `enrollment.save_last_verdict`, `tests/test_last_verdict.py` |
-| F5: gate-state integrity | Partial (signing only) | every hook verdict stamped `ASSURANCE FULL` or `DEGRADED` with reasons; anchors | `assurance.py`, `tests/test_assurance.py` |
+| F5: integrity of TheUstad's own state | Partial (signing only) | every hook verdict stamped `ASSURANCE FULL` or `DEGRADED` with reasons; anchors | `assurance.py`, `tests/test_assurance.py` |
 | F6: hook-settings tampering | Not done | `TAMPERED (HOOK_CONFIG)` mid-session, warning between sessions | `hookconfig.py`, `tests/test_hook_config.py` |
 | F8: clean copy | Not done | verifier runs in a copy of the work; `SCOPE_OUTSIDE` | `pristine.py`, `tests/test_pristine.py` |
 | F8b: environment | Not done | `TAMPERED (ENV)` on a changed interpreter, package or start-up hook | `envprint.py`, `tests/test_envprint.py` |
