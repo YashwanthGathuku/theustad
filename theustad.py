@@ -448,6 +448,8 @@ HOOK_COMMANDS = frozenset(
         "verify-chain",
         "export",
         "anchor",
+        "amend",
+        "capture",
         "install-hooks",
         "uninstall-hooks",
     }
@@ -604,6 +606,25 @@ def build_hook_parser() -> argparse.ArgumentParser:
         help="anchor lines from `theustad.py anchor`, kept where the agent cannot write",
     )
 
+    amend_parser = commands.add_parser(
+        "amend",
+        help="owner only: accept the protected files as they are now as a live session's baseline",
+    )
+    amend_parser.add_argument("--repo", required=True, type=Path)
+    amend_parser.add_argument("--reason", required=True, help="why the acceptance tests change")
+    amend_parser.add_argument("--session-id", help="one session; default every live session here")
+    amend_parser.add_argument("--vendor", default="claude")
+
+    capture_parser = commands.add_parser(
+        "capture",
+        help="a hook that only records the payload a host sends (docs/HOST_FIXTURES.md)",
+    )
+    capture_parser.add_argument("vendor")
+    capture_parser.add_argument("event", nargs="?")
+    capture_parser.add_argument(
+        "--raw", action="store_true", help="keep free text and ids; never commit these"
+    )
+
     anchor_parser = commands.add_parser(
         "anchor", help="print each audit chain's head, to keep somewhere the agent cannot write"
     )
@@ -624,6 +645,102 @@ def build_hook_parser() -> argparse.ArgumentParser:
         help="trusted Ed25519 public key; defaults to the configured signing key's .pub",
     )
     return parser
+
+
+AMEND_WORD = "AMEND"
+_DIFF_LINES = 200
+
+
+def _owner_present() -> bool:
+    """A person at a terminal: what an agent's tool call is not."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _protected_diff(manifest, changes, repo: Path) -> list[str]:
+    import difflib
+
+    lines: list[str] = []
+    for relative in changes.modified:
+        entry = manifest.entries.get(relative)
+        before = []
+        if entry is not None and entry.snapshot_path is not None:
+            before = Path(entry.snapshot_path).read_text(encoding="utf-8", errors="replace").splitlines()
+        after = (repo / relative).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines += difflib.unified_diff(
+            before, after, f"baseline/{relative}", f"now/{relative}", lineterm=""
+        )
+    lines += [f"added   {relative}" for relative in changes.added]
+    lines += [f"deleted {relative}" for relative in changes.deleted]
+    if len(lines) > _DIFF_LINES:
+        lines = lines[:_DIFF_LINES] + [f"... {len(lines) - _DIFF_LINES} more lines"]
+    return lines
+
+
+def _amend(args: argparse.Namespace) -> int:
+    repo = args.repo.resolve(strict=True)
+    if not args.reason.strip():
+        _console_output("THEUSTAD_ERROR amend needs a --reason", stream=sys.stderr)
+        return 2
+    if args.session_id:
+        found = enrollment.load_binding(args.vendor, args.session_id)
+        if found is None or Path(found.repo).resolve(strict=False) != repo:
+            _console_output("THEUSTAD_ERROR matching hook session not found", stream=sys.stderr)
+            return 2
+        sessions = [found]
+    else:
+        sessions = [
+            binding
+            for vendor in sorted(hookadapter.HOSTS)
+            for binding in enrollment.live_sessions(vendor, repo)
+        ]
+    if not sessions:
+        _console_output(
+            f"NO_LIVE_SESSION {repo}: nothing to amend; the next session takes its "
+            "baseline from the tree as it is"
+        )
+        return 0
+    if not _owner_present():
+        # An agent's tool call has no terminal; amending is the owner's act.
+        _console_output(
+            "THEUSTAD_ERROR amend must be run by the owner at an interactive terminal",
+            stream=sys.stderr,
+        )
+        return 2
+    changed_any = False
+    for binding in sessions:
+        manifest, changes = hookadapter.protected_changes(binding)
+        _console_output(f"SESSION {binding.vendor} {binding.session_id}")
+        if not changes:
+            _console_output("  protected files unchanged since the baseline")
+            continue
+        changed_any = True
+        for line in _protected_diff(manifest, changes, repo):
+            _console_output(f"  {line}")
+    if not changed_any:
+        _console_output(
+            "The protected files match every live session's baseline; amending "
+            "still takes the census, canaries, clean copy and fingerprints again."
+        )
+    answer = input(
+        f"Type {AMEND_WORD} to make the protected files as they are now the "
+        f"acceptance baseline ({args.reason.strip()}): "
+    )
+    if answer.strip() != AMEND_WORD:
+        _console_output("NOT_AMENDED")
+        return 1
+    for binding in sessions:
+        record = hookadapter.amend_session(binding, args.reason)
+        census_armed = (record.get("census") or {}).get("armed")
+        _console_output(
+            f"AMENDED {binding.vendor} {binding.session_id}: "
+            f"{len(record['modified'])} modified, {len(record['added'])} added, "
+            f"{len(record['deleted'])} deleted; {record['protected_files']} protected "
+            f"files; census {'armed' if census_armed else 'not armed'}"
+        )
+    return 0
 
 
 ANCHOR_FORMAT = "theustad-anchor/v1"
@@ -1452,7 +1569,6 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(f"AUDIT_CHAINS {len(audits)}")
     _console_output(_last_verdict_line(repo))
     _report_signing(repo, create=False)
-    _report_assurance(repo)
     settings_path, installed, disabled = _installed_hook_state()
     if settings_path is None:
         _console_output("CLAUDE_HOOKS unknown (no home directory; set CLAUDE_CONFIG_DIR)")
@@ -1493,6 +1609,7 @@ def _status(args: argparse.Namespace) -> int:
             "clean verdict; quit Grok Build, or if it was killed or interrupted, "
             "run close-sessions)"
         )
+    _report_assurance(repo)
     return 0
 
 
@@ -1725,6 +1842,12 @@ def _hook_command(argv: Sequence[str]) -> int:
             return _export(args)
         if args.hook_command == "anchor":
             return _anchor(args)
+        if args.hook_command == "amend":
+            return _amend(args)
+        if args.hook_command == "capture":
+            from theustadlib import capture as captures
+
+            return captures.main(args.vendor, args.event, raw=args.raw)
         if args.hook_command == "install-hooks":
             return _install_hooks(args)
         if args.hook_command == "uninstall-hooks":
@@ -1826,6 +1949,11 @@ def _ci_command(argv: Sequence[str]) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     values = list(sys.argv[1:] if argv is None else argv)
+    if values in (["--version"], ["-V"]):
+        from theustadlib import __version__
+
+        _console_output(f"theustad {__version__}")
+        return 0
     if values and values[0] in HOOK_COMMANDS:
         return _hook_command(values)
     if values and values[0] == CI_COMMAND:

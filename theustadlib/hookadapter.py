@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -983,32 +984,11 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         raise ValueError(
             "unbound session state already exists; refusing to replace its baseline"
         ) from error
-    # Pin pytest to the configuration the repository has now, before the
-    # agent can add one that outranks it (pin.py).  Stop reads the pin back:
-    # it runs in another process, after the agent, when a fresh search could
-    # already find the agent's file.
-    patterns = tuple(policy.patterns)
-    pin_added: tuple[str, ...] = ()
-    if census.is_pytest_verifier(policy.verifier_argv):
-        pinned = pinning.resolve(policy.verifier_argv, repo, state_dir)
-        protect = pinned.protect
-        if protect and not _matches(protect, _normalize_patterns(patterns)):
-            patterns = (*patterns, protect)
-            pin_added = (protect,)
-        pinning.save(state_dir, pinned)
-    manifest = freeze(repo, patterns, state_dir)
-    enrollment.save_manifest(state_dir, manifest)
-    enrollment.save_session_policy(state_dir, policy)
-    enrollment.reset_blocks(state_dir)
-    hook_moved = _record_hook_config(repo, state_dir, vendor)
-    env_problem = _record_environment(repo, state_dir, policy)
-
-    census_summary, probe_changes = _take_census_baseline(
-        repo, state_dir, policy, manifest
-    )
-    pristine_summary, pristine_warning = _prepare_pristine(
-        repo, state_dir, policy, manifest, started
-    )
+    taken = _take_baseline(repo, state_dir, policy, vendor, started)
+    manifest, pin_added = taken.manifest, taken.pin_added
+    hook_moved, env_problem = taken.hook_moved, taken.env_problem
+    census_summary, probe_changes = taken.census_summary, taken.probe_changes
+    pristine_summary, pristine_warning = taken.pristine_summary, taken.pristine_warning
 
     audit = AuditChain(state_dir / "logs", signer=signing.load_signer(repo))
     audit.append(
@@ -1107,6 +1087,108 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     if warnings:
         return _system_message("\n\n".join(warnings))
     return HookResponse(ALLOW)
+
+
+@dataclass
+class _Taken:
+    """Everything a session's baseline is made of (SessionStart and ``amend``)."""
+
+    manifest: Manifest
+    pin_added: tuple[str, ...]
+    hook_moved: list[str]
+    env_problem: str | None
+    census_summary: dict[str, Any]
+    probe_changes: Any
+    pristine_summary: dict[str, Any]
+    pristine_warning: str | None
+
+
+def _take_baseline(
+    repo: Path, state_dir: Path, policy: enrollment.Policy, vendor: str, started: float
+) -> _Taken:
+    # Pin pytest to the configuration the repository has now, before the
+    # agent can add one that outranks it (pin.py).  Stop reads the pin back:
+    # it runs in another process, after the agent, when a fresh search could
+    # already find the agent's file.
+    patterns = tuple(policy.patterns)
+    pin_added: tuple[str, ...] = ()
+    if census.is_pytest_verifier(policy.verifier_argv):
+        pinned = pinning.resolve(policy.verifier_argv, repo, state_dir)
+        protect = pinned.protect
+        if protect and not _matches(protect, _normalize_patterns(patterns)):
+            patterns = (*patterns, protect)
+            pin_added = (protect,)
+        pinning.save(state_dir, pinned)
+    manifest = freeze(repo, patterns, state_dir)
+    enrollment.save_manifest(state_dir, manifest)
+    enrollment.save_session_policy(state_dir, policy)
+    enrollment.reset_blocks(state_dir)
+    hook_moved = _record_hook_config(repo, state_dir, vendor)
+    env_problem = _record_environment(repo, state_dir, policy)
+
+    census_summary, probe_changes = _take_census_baseline(
+        repo, state_dir, policy, manifest
+    )
+    pristine_summary, pristine_warning = _prepare_pristine(
+        repo, state_dir, policy, manifest, started
+    )
+    return _Taken(
+        manifest=manifest,
+        pin_added=pin_added,
+        hook_moved=hook_moved,
+        env_problem=env_problem,
+        census_summary=census_summary,
+        probe_changes=probe_changes,
+        pristine_summary=pristine_summary,
+        pristine_warning=pristine_warning,
+    )
+
+
+def protected_changes(binding: enrollment.SessionBinding) -> tuple[Manifest, Tampering]:
+    """A live session's baseline and how the protected files differ from it now."""
+    repo = Path(binding.repo).resolve(strict=True)
+    state_dir = Path(binding.state_dir).resolve(strict=True)
+    manifest = enrollment.load_manifest(state_dir, repo)
+    if manifest is None:
+        raise ValueError("protected-input baseline is missing")
+    return manifest, check(repo, manifest)
+
+
+def amend_session(binding: enrollment.SessionBinding, reason: str) -> dict[str, Any]:
+    """Take a live session's baseline again, from the tree as it is now (F11).
+
+    Only the owner may do this (``theustad.py amend`` insists on a person at
+    a terminal): it accepts every protected file as it now is, tests and
+    configuration included.  Everything the first baseline took is taken
+    again -- the frozen files, the pin, the census, the canaries, the clean
+    copy and both fingerprints -- and an ``amend`` record names the reason
+    and what changed.  Without it, the same edit is TAMPERED and undone.
+    """
+    reason = reason.strip()
+    if not reason:
+        raise ValueError("an amendment needs a reason")
+    repo = Path(binding.repo).resolve(strict=True)
+    state_dir = Path(binding.state_dir).resolve(strict=True)
+    policy = enrollment.load_session_policy(state_dir, repo)
+    previous, changes = protected_changes(binding)
+    audit = AuditChain.resume(binding.audit_path, signer=signing.load_signer(repo))
+    taken = _take_baseline(repo, state_dir, policy, binding.vendor, time.monotonic())
+    if previous.snapshot_dir != taken.manifest.snapshot_dir:
+        shutil.rmtree(previous.snapshot_dir, ignore_errors=True)
+    enrollment.clear_settled(state_dir)
+    record = {
+        "event": "amend",
+        "reason": reason,
+        "modified": list(changes.modified),
+        "deleted": list(changes.deleted),
+        "added": list(changes.added),
+        "protected_files": len(taken.manifest.entries),
+        "census": taken.census_summary,
+        "pristine": taken.pristine_summary,
+        "policy_sha256": bindings.digest_json(policy.to_dict()),
+    }
+    audit.append(round_number=0, kind="session", data=record)
+    return record
 
 
 def _record_hook_config(repo: Path, state_dir: Path, vendor: str) -> list[str]:
