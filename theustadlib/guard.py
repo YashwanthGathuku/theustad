@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import canary as canaries
+from . import binding as bindings
 from . import census, envprint, pristine, signing
 from . import census as census_module  # __init__'s ``census`` flag shadows the module
 from . import pin as pinning
@@ -339,6 +340,9 @@ class Guard:
         self.editable = tuple(editable)
         self.carry = tuple(carry)
         self.clean: pristine.Baseline | None = None
+        # What each verdict was reached on (binding.py).
+        self._round_tree: tuple[str | None, str | None] | None = None
+        self._last_binding: dict[str, Any] | None = None
         self.manifest, self.audit, self.baseline_census = self._baseline()
 
     # -- the baseline ----------------------------------------------------
@@ -581,6 +585,45 @@ class Guard:
         )
         self.output(f"PRISTINE verifier runs in a clean copy of {len(clean.files)} files")
 
+    def policy(self) -> dict[str, Any]:
+        """The settings this Guard judges by, as the binding hashes them."""
+        return {
+            "verifier_argv": list(self.verifier_argv),
+            "patterns": list(self.patterns),
+            "timeout": self.timeout,
+            "census": self.with_census,
+            "canary": self.with_canary,
+            "environment": self.with_environment,
+            "clean_copy": self.with_clean_copy,
+            "editable": list(self.editable),
+            "carry": list(self.carry),
+        }
+
+    def _working_tree(self) -> tuple[str | None, str | None]:
+        try:
+            if pristine.unavailable(self.repo) is None:
+                return pristine.working_tree(self.repo), "working_tree"
+        except Exception:
+            pass
+        return None, None
+
+    def _binding(self) -> dict[str, Any]:
+        tree, basis = self._round_tree if self._round_tree is not None else self._working_tree()
+        environment = self.environment
+        return bindings.make(
+            tree=tree,
+            tree_basis=basis,
+            verifier_argv=self.run_argv,
+            policy=self.policy(),
+            environment=(
+                envprint.summary_digest(environment)
+                if isinstance(environment, dict) and "prints" in environment
+                else None
+            ),
+            hook_config=None,
+            host="wrapper",
+        )
+
     def _argv_in(self, working: Path) -> tuple[str, ...]:
         """The verifier, pinned for a run whose working directory is ``working``."""
         if self.pin is None:
@@ -639,6 +682,9 @@ class Guard:
             kind="tamper",
             data=tamper_data(stage, tampering),
         )
+        # The verdict is bound to the tree the agent left, not the one restored.
+        if self._round_tree is None:
+            self._round_tree = self._working_tree()
         restore(self.repo, self.manifest)
         names = [
             path[len(EXTERNAL_PREFIX):]
@@ -679,6 +725,7 @@ class Guard:
         if self.closed:
             raise RuntimeError("this Guard is closed")
         round_number = len(self.checks) + 1
+        self._round_tree = None
         claims: tuple[Claim, ...] = ()
         verification: VerificationResult | None = None
         census_result: census.CensusResult | None = None
@@ -739,10 +786,12 @@ class Guard:
             feedback=feedback,
         )
         self.checks.append(result)
+        self._last_binding = self._binding()
         self.audit.append(
             round_number=round_number,
             kind="verdict",
             data={
+                "binding": self._last_binding,
                 "verdict": verdict.value,
                 "claims": len(claims),
                 "agent_exit_code": agent_exit_code,
@@ -774,6 +823,10 @@ class Guard:
                     self.repo, self.clean, self.manifest, self.state_dir, self.editable, self.carry
                 )
                 working = copy.directory
+                try:
+                    self._round_tree = (copy.tree_id(self.repo), "clean_copy")
+                except Exception:  # no tree rather than a wrong one
+                    self._round_tree = (None, None)
                 run_argv = self._argv_in(working)
                 if self.canary is not None:
                     augmented = self.canary.augment(run_argv, working, self.pin)
@@ -889,7 +942,11 @@ class Guard:
             self.audit.append(
                 round_number=self.checks[-1].round_number,
                 kind="final",
-                data={"verdict": verdict.value, "exit_code": exit_code},
+                data={
+                    "verdict": verdict.value,
+                    "exit_code": exit_code,
+                    "binding": self._last_binding,
+                },
             )
         self.closed = True
         return verdict, exit_code

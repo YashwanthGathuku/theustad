@@ -31,7 +31,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from . import binding as bindings
 from . import census, signing
+from . import pristine as clean_copy
 from .chain import AuditChain
 from .freezer import (
     DEFAULT_PATTERNS,
@@ -133,6 +135,8 @@ class CIResult:
     #: Interference with the test run itself, caught by the canaries.
     oracle_problem: census.CensusResult | None = None
     canary_armed: bool = False
+    #: What the verdict was reached on (binding.py).
+    binding: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         verification = self.verification
@@ -181,6 +185,7 @@ class CIResult:
                 "detail": self.oracle_problem.detail if self.oracle_problem else "",
             },
             "warnings": list(self.warnings),
+            "binding": self.binding,
             "audit": {
                 "log": str(self.audit_log) if self.audit_log else None,
                 "root": self.audit_root,
@@ -663,6 +668,8 @@ def run_check(
     verification: VerificationResult | None = None
     census_result: census.CensusResult | None = None
     oracle_problem: census.CensusResult | None = None
+    verified_tree: str | None = None
+    run_argv: list[str] = list(policy.verifier_argv)
     try:
         restored = check(repository, manifest)
         if restored:
@@ -694,6 +701,11 @@ def run_check(
                 repository,
                 policy.timeout,
             )
+        try:
+            # Taken before anything is put back: this is the tree that ran.
+            verified_tree = clean_copy.working_tree(repository)
+        except Exception:
+            verified_tree = None
         verifier_time = check(repository, manifest)
         if verifier_time:
             output(
@@ -741,10 +753,26 @@ def run_check(
         output(f"CENSUS_FAILED {census_result.reason}: {census_result.detail}")
 
     verdict = _decide(changes, verification, verifier_time, census_result, oracle_problem)
+    bound = bindings.make(
+        tree=verified_tree,
+        tree_basis="working_tree",
+        verifier_argv=run_argv,
+        policy={
+            "verifier": list(policy.verifier_argv),
+            "patterns": list(policy.patterns),
+            "census": policy.census,
+            "timeout": policy.timeout,
+            "source": policy.source,
+        },
+        environment=None,
+        hook_config=None,
+        host="ci",
+    )
     audit.append(
         round_number=1,
         kind="verdict",
         data={
+            "binding": bound,
             "verdict": verdict.value,
             "verifier_exit": verification.exit_code,
             "timed_out": verification.timed_out,
@@ -758,7 +786,9 @@ def run_check(
     )
     for warning in warnings:
         audit.append(round_number=1, kind="warning", data={"message": warning})
-    root = audit.append(round_number=1, kind="final", data={"verdict": verdict.value})
+    root = audit.append(
+        round_number=1, kind="final", data={"verdict": verdict.value, "binding": bound}
+    )
 
     output(f"FINAL {verdict.value}")
     output(f"AUDIT_LOG {audit.path}")
@@ -784,6 +814,7 @@ def run_check(
         audit_root=root,
         oracle_problem=oracle_problem,
         canary_armed=canary_argv is not None,
+        binding=bound,
     )
 
 

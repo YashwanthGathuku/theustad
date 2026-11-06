@@ -15,6 +15,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TextIO
 
+from theustadlib import binding as bindings
 from theustadlib import (
     ci,
     census,
@@ -444,6 +445,7 @@ HOOK_COMMANDS = frozenset(
         "close-sessions",
         "hook",
         "verify-chain",
+        "export",
         "install-hooks",
         "uninstall-hooks",
     }
@@ -594,7 +596,108 @@ def build_hook_parser() -> argparse.ArgumentParser:
         type=Path,
         help="trusted Ed25519 public key; defaults to the configured signing key's .pub",
     )
+
+    export_parser = commands.add_parser(
+        "export", help="export a verdict as an in-toto Statement (docs/ATTESTATION.md)"
+    )
+    export_parser.add_argument("--repo", type=Path, help="enrolled repository; its latest verdict")
+    export_parser.add_argument("--audit", type=Path, help="an audit chain file to export from")
+    export_parser.add_argument("--seq", type=int, help="the record to export; default the last verdict")
+    export_parser.add_argument("--format", choices=("intoto",), default="intoto")
+    export_parser.add_argument("--name", help="subject name; default the repository's directory name")
+    export_parser.add_argument("-o", "--output", type=Path, help="write here instead of stdout")
+    export_parser.add_argument(
+        "--public-key",
+        type=Path,
+        help="trusted Ed25519 public key; defaults to the configured signing key's .pub",
+    )
     return parser
+
+
+def _binding_problems(path: Path, repo: Path) -> list[str]:
+    """What is wrong with the bindings in one hook chain (binding.py)."""
+    entries = bindings.records(path)
+    found: list[str] = []
+    expected: str | None = None
+    for entry in entries:
+        data = entry.get("data") or {}
+        if entry.get("kind") == "session" and data.get("event") in ("session_start", "amend"):
+            expected = data.get("policy_sha256", expected)
+            continue
+        if entry.get("kind") not in ("verdict", "final") or "binding" not in data:
+            continue
+        seq = entry.get("seq")
+        for issue in bindings.problems(data["binding"]):
+            found.append(f"seq {seq}: {issue}")
+        bound = (data.get("binding") or {}).get("policy_sha256")
+        if expected is not None and bound != expected:
+            found.append(f"seq {seq}: policy differs from the one in force")
+    if expected is not None:
+        state_dir = path.parent.parent
+        try:
+            stored = enrollment.load_session_policy(state_dir, repo)
+        except (OSError, ValueError) as error:
+            found.append(f"session policy unreadable: {error}")
+        else:
+            if bindings.digest_json(stored.to_dict()) != expected:
+                found.append("stored session policy differs from the one the verdicts were bound to")
+    return found
+
+
+def _export(args: argparse.Namespace) -> int:
+    repo = args.repo.resolve(strict=False) if args.repo else None
+    if args.audit is not None:
+        path = args.audit.resolve(strict=True)
+    elif repo is not None:
+        last = enrollment.load_last_verdict(repo)
+        candidates = enrollment.audit_paths(repo)
+        if last and last.get("audit_path") and Path(last["audit_path"]) in candidates:
+            path = Path(last["audit_path"])
+        elif candidates:
+            path = max(candidates, key=lambda item: item.stat().st_mtime)
+        else:
+            _console_output(f"THEUSTAD_ERROR no audit chains for {repo}", stream=sys.stderr)
+            return 2
+    else:
+        _console_output("THEUSTAD_ERROR name --repo or --audit", stream=sys.stderr)
+        return 2
+    public_key = (
+        load_public_key(args.public_key) if args.public_key else signing.trusted_public_key()
+    )
+    signed_head = None
+    try:
+        if public_key is None:
+            verify_audit_chain(path)
+        else:
+            _, _, head = verify_signed(path, public_key)
+            signed_head = {"seq": head["seq"], "key_id": head["key_id"]}
+    except (OSError, ValueError) as error:
+        _console_output(f"BROKEN {path}: {error}", stream=sys.stderr)
+        return 2
+    decisions = bindings.decisions(bindings.records(path))
+    if args.seq is not None:
+        decisions = [entry for entry in decisions if entry.get("seq") == args.seq]
+    if not decisions:
+        _console_output(f"THEUSTAD_ERROR no verdict record to export in {path}", stream=sys.stderr)
+        return 2
+    if repo is not None:
+        policy = enrollment.load_policy(repo)
+        name = Path(policy.repo).name if policy is not None else repo.name
+    else:
+        name = "repository"
+    statement = bindings.statement(
+        decisions[-1],
+        subject_name=args.name or name,
+        audit_path=path,
+        signed_head=signed_head,
+    )
+    text = json.dumps(statement, indent=2, sort_keys=True) + "\n"
+    if args.output is not None:
+        args.output.write_text(text, encoding="utf-8")
+        _console_output(f"EXPORTED {args.output}")
+    else:
+        sys.stdout.write(text)
+    return 0
 
 
 def _hook_patterns(args: argparse.Namespace) -> tuple[str, ...]:
@@ -1461,6 +1564,13 @@ def _verify_hook_chains(args: argparse.Namespace) -> int:
             _console_output(f"BROKEN {path}: {error}", stream=sys.stderr)
             continue
         _console_output(f"VALID {path}: {count} records, root {root}{suffix}")
+        try:
+            issues = _binding_problems(path, repo)
+        except (OSError, ValueError) as error:
+            issues = [f"cannot read bindings: {error}"]
+        for issue in issues:
+            failures += 1
+            _console_output(f"BINDING {path}: {issue}", stream=sys.stderr)
     return 2 if failures else 0
 
 
@@ -1480,6 +1590,8 @@ def _hook_command(argv: Sequence[str]) -> int:
             return hookadapter.main(args.hook_argv)
         if args.hook_command == "verify-chain":
             return _verify_hook_chains(args)
+        if args.hook_command == "export":
+            return _export(args)
         if args.hook_command == "install-hooks":
             return _install_hooks(args)
         if args.hook_command == "uninstall-hooks":

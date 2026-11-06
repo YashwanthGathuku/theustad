@@ -31,6 +31,7 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,7 +48,9 @@ MAX_BYTES = 1 << 30
 LINK = "link:"
 
 
-def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
+def _git(
+    repo: Path, *args: str, data: bytes | None = None, extra: dict[str, str] | None = None
+) -> bytes:
     git = shutil.which("git")
     if git is None:
         raise RuntimeError("git is not installed or not on PATH")
@@ -58,6 +61,7 @@ def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_OPTIONAL_LOCKS="0",
     )
+    environment.update(extra or {})
     command = [
         git,
         "-c", f"core.hooksPath={os.devnull}",
@@ -179,9 +183,73 @@ class Copy:
     directory: Path
     outside: list[str] = field(default_factory=list)
     changed: list[str] = field(default_factory=list)
+    #: ``{path: (git mode, blob id)}`` for every file placed in the copy.
+    entries: dict[str, tuple[int, str]] = field(default_factory=dict)
 
     def remove(self) -> None:
         shutil.rmtree(self.directory, ignore_errors=True)
+
+    def tree_id(self, repo: Path) -> str:
+        """The git tree id of exactly what the copy held (binding.py)."""
+        return tree_id(repo, self.entries)
+
+
+def object_length(repo: Path) -> int:
+    """Hex length of the repository's object ids: 64 for SHA-256, else 40."""
+    try:
+        found = _git(repo, "rev-parse", "--show-object-format").strip()
+    except RuntimeError:
+        return 40
+    return 64 if found == b"sha256" else 40
+
+
+def _file_mode(permissions: int) -> int:
+    return 0o100755 if permissions & 0o111 else 0o100644
+
+
+def _git_entry(identity: str, permissions: int, length: int) -> tuple[int, str]:
+    """``(git mode, blob id)`` for an identity ``_describe`` produced."""
+    if identity.startswith(LINK):
+        return 0o120000, blob_id(os.fsencode(identity[len(LINK):]), length)
+    return _file_mode(permissions), identity
+
+
+def tree_id(repo: Path, entries: dict[str, tuple[int, str]]) -> str:
+    """The git tree id of ``entries``, built in a scratch index.
+
+    Neither the repository's index nor its working tree is touched; only the
+    tree objects themselves are written to its object store.
+    """
+    with tempfile.TemporaryDirectory(prefix="theustad-index-") as scratch:
+        index = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        lines = "".join(
+            f"{mode:o} {blob}\t{path}\n"
+            for path, (mode, blob) in sorted(entries.items())
+            if "\n" not in path
+        )
+        if lines:
+            _git(
+                repo,
+                "update-index",
+                "--add",
+                "--index-info",
+                data=lines.encode("utf-8"),
+                extra=index,
+            )
+        return _git(repo, "write-tree", "--missing-ok", extra=index).decode("ascii").strip()
+
+
+def working_tree(repo: Path) -> str:
+    """The git tree id of the working tree as git lists it, ignored files left out."""
+    length = object_length(repo)
+    identities, modes = _describe(repo, listing(repo), write=False)
+    return tree_id(
+        repo,
+        {
+            relative: _git_entry(identity, modes.get(relative, 0o644), length)
+            for relative, identity in identities.items()
+        },
+    )
 
 
 def blob_id(data: bytes, length: int = 40) -> str:
@@ -239,8 +307,9 @@ def build(
     destination.mkdir(parents=True)
     copy = Copy(destination)
     try:
+        length = object_length(repo)
         current_paths = listing(repo)
-        current, _ = _describe(repo, current_paths, write=False)
+        current, current_modes = _describe(repo, current_paths, write=False)
         protected = {
             entry.path: entry for entry in manifest.entries.values() if entry.file_type == "file"
         }
@@ -260,23 +329,41 @@ def build(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(entry.snapshot_path, target)
                 target.chmod(entry.mode & 0o777 or 0o644)
+                copy.entries[relative] = (
+                    _file_mode(entry.mode),
+                    blob_id(Path(entry.snapshot_path).read_bytes(), length),
+                )
                 continue
             if in_scope:
                 if after is not None:
                     _place(repo / relative, target)
+                    copy.entries[relative] = _git_entry(
+                        after, current_modes.get(relative, 0o644), length
+                    )
                 continue
             # Out of scope: the baseline stands, whatever the disk says.
             if before is None:
                 continue
+            copy.entries[relative] = _git_entry(
+                before, baseline.modes.get(relative, 0o644), length
+            )
             if before.startswith(LINK):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.symlink(before[len(LINK):], target)
             else:
                 _write_blob(repo, before, target, baseline.modes.get(relative, 0o644))
-        for relative in carried(repo, carry):
-            target = destination / relative
-            if not os.path.lexists(target):
-                _place(repo / relative, target)
+        taken = [
+            relative
+            for relative in carried(repo, carry)
+            if not os.path.lexists(destination / relative)
+        ]
+        carried_ids, carried_modes = _describe(repo, taken, write=False)
+        for relative in taken:
+            _place(repo / relative, destination / relative)
+            if relative in carried_ids:
+                copy.entries[relative] = _git_entry(
+                    carried_ids[relative], carried_modes.get(relative, 0o644), length
+                )
         for name in baseline.environments:
             source = repo / name
             if source.is_dir() and not (destination / name).exists():

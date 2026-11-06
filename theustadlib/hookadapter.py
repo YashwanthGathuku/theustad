@@ -21,6 +21,7 @@ from typing import Any, Sequence
 
 from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
 from . import canary as canaries
+from . import binding as bindings
 from . import envprint, hookconfig, pristine
 from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
@@ -895,6 +896,10 @@ def _record_tampering(
         kind="tamper",
         data=_tamper_data(stage, tampering),
     )
+    # The verdict is bound to the tree the agent left, not the one restored.
+    hold = getattr(audit, "hold_working_tree", None)
+    if hold is not None:
+        hold()
     restore(repo, manifest)
     audit.append(
         round_number=round_number,
@@ -1017,8 +1022,13 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             "verifier": list(policy.verifier_argv),
             "census": census_summary,
             "pristine": pristine_summary,
+            # verify-chain holds every verdict's binding to this (binding.py).
+            "policy_sha256": bindings.digest_json(policy.to_dict()),
         },
     )
+    model = _model(event)
+    if model is not None:
+        enrollment.write_state(state_dir / MODEL_FILE, {"model": model})
     enrollment.save_binding(
         enrollment.SessionBinding(
             vendor=vendor,
@@ -1487,6 +1497,90 @@ def _decision_since(audit: AuditChain, start: int) -> dict[str, Any] | None:
     return decision
 
 
+MODEL_FILE = "model.json"
+
+
+def _model(event: HookEvent) -> str | None:
+    value = (event.raw or {}).get("model")
+    if isinstance(value, dict):  # some hosts send {"id": ..., "display_name": ...}
+        value = value.get("id")
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _state_digest(path: Path, digest) -> str | None:
+    try:
+        record = enrollment.read_state(path)
+        return digest(record) if isinstance(record, dict) else None
+    except Exception:
+        return None
+
+
+class _BoundAudit:
+    """The session's chain, stamping each decision with what it was reached on (F9).
+
+    Every ``verdict`` and ``final`` record gets a ``binding`` (binding.py):
+    the tree the verifier ran on, the command, the policy, the fingerprints
+    and the host.  It is part of the record's data, so it is inside the
+    record's hash and the chain.
+    """
+
+    def __init__(self, chain: AuditChain, *, repo, state_dir, policy, vendor, event):
+        self._chain = chain
+        self._repo, self._state_dir, self._policy = repo, state_dir, policy
+        self._vendor, self._event = vendor, event
+        #: ``(tree id, basis)`` once the copy the verifier runs in is built.
+        self.tree: tuple[str | None, str | None] | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._chain, name)
+
+    def append(self, *, round_number: int, kind: str, data: Any) -> str:
+        if kind in ("verdict", "final") and isinstance(data, dict) and "binding" not in data:
+            data = {**data, "binding": self.binding()}
+        return self._chain.append(round_number=round_number, kind=kind, data=data)
+
+    def hold_working_tree(self) -> None:
+        """Bind the coming decision to the working tree as it is now."""
+        if self.tree is None:
+            self.tree = self._working_tree()
+
+    def _working_tree(self) -> tuple[str | None, str | None]:
+        try:
+            if pristine.unavailable(self._repo) is None:
+                return pristine.working_tree(self._repo), "working_tree"
+        except Exception:
+            pass
+        return None, None
+
+    def binding(self) -> dict[str, Any]:
+        tree, basis = self.tree if self.tree is not None else self._working_tree()
+        try:
+            argv = _pinned_argv(self._state_dir, self._policy, self._repo)
+        except Exception:
+            argv = list(self._policy.verifier_argv)
+        model = _model(self._event)
+        if model is None:
+            model = _state_digest(
+                self._state_dir / MODEL_FILE, lambda record: record.get("model")
+            )
+        return bindings.make(
+            tree=tree,
+            tree_basis=basis,
+            verifier_argv=argv,
+            policy=self._policy.to_dict(),
+            environment=_state_digest(
+                self._state_dir / envprint.STATE_FILE,
+                lambda record: envprint.summary_digest(record) if "prints" in record else None,
+            ),
+            hook_config=_state_digest(
+                self._state_dir / hookconfig.SESSION_FILE,
+                lambda record: hookconfig.summary_digest(record.get("files") or {}),
+            ),
+            host=self._vendor,
+            model=model if isinstance(model, str) else None,
+        )
+
+
 def _note_last_verdict(
     repo: Path,
     vendor: str,
@@ -1525,7 +1619,10 @@ def _note_last_verdict(
 
 
 def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
-    _, repo, state_dir, policy, manifest, audit = loaded
+    _, repo, state_dir, policy, manifest, chain = loaded
+    audit = _BoundAudit(
+        chain, repo=repo, state_dir=state_dir, policy=policy, vendor=vendor, event=event
+    )
     blocks = enrollment.block_count(state_dir)
     if blocks >= policy.max_blocks and not policy.strict:
         return _retry_exhausted(state_dir, audit, blocks)
@@ -1692,6 +1789,10 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
                 repo, clean, manifest, state_dir, policy.editable, policy.carry
             )
             working = copy.directory
+            try:
+                audit.tree = (copy.tree_id(repo), "clean_copy")
+            except Exception:  # the binding names no tree rather than a wrong one
+                audit.tree = (None, None)
             if copy.outside:
                 audit.append(
                     round_number=round_number,
