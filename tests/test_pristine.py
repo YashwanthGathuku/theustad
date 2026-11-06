@@ -193,13 +193,13 @@ FIXTURE = (
 class _GitSession(hooks._Session):
     """A hook session over a repository that git tracks."""
 
-    def __init__(self, tmp_path: Path, *enroll_args: str, prepare=None):
+    def __init__(self, tmp_path: Path, *enroll_args: str, prepare=None, home: Path | None = None):
         self.repo = hooks._repo(tmp_path)
         (self.repo / ".gitignore").write_text("build/\nfixtures/\n", encoding="utf-8")
         if prepare is not None:
             prepare(self.repo)
         _commit(self.repo)
-        self.home = tmp_path / "external"
+        self.home = home or tmp_path / "external"
         self.env = {**os.environ, "THEUSTAD_HOME": str(self.home)}
         enrolled = self._run("enroll", "--repo", str(self.repo), *enroll_args)
         assert enrolled.returncode == 0, enrolled.stderr

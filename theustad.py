@@ -15,6 +15,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TextIO
 
+from theustadlib import assurance as assurances
 from theustadlib import binding as bindings
 from theustadlib import (
     ci,
@@ -446,6 +447,7 @@ HOOK_COMMANDS = frozenset(
         "hook",
         "verify-chain",
         "export",
+        "anchor",
         "install-hooks",
         "uninstall-hooks",
     }
@@ -596,6 +598,16 @@ def build_hook_parser() -> argparse.ArgumentParser:
         type=Path,
         help="trusted Ed25519 public key; defaults to the configured signing key's .pub",
     )
+    verify_parser.add_argument(
+        "--anchor",
+        type=Path,
+        help="anchor lines from `theustad.py anchor`, kept where the agent cannot write",
+    )
+
+    anchor_parser = commands.add_parser(
+        "anchor", help="print each audit chain's head, to keep somewhere the agent cannot write"
+    )
+    anchor_parser.add_argument("--repo", required=True, type=Path)
 
     export_parser = commands.add_parser(
         "export", help="export a verdict as an in-toto Statement (docs/ATTESTATION.md)"
@@ -612,6 +624,77 @@ def build_hook_parser() -> argparse.ArgumentParser:
         help="trusted Ed25519 public key; defaults to the configured signing key's .pub",
     )
     return parser
+
+
+ANCHOR_FORMAT = "theustad-anchor/v1"
+
+
+def _anchor(args: argparse.Namespace) -> int:
+    """One line per chain: its path, last sequence number and head hash.
+
+    Kept off this machine (a ticket, a protected branch, a log the agent
+    cannot reach), the line lets ``verify-chain --anchor`` show that the
+    chain still holds that record: a log rewritten or cut short, even one
+    re-signed with a stolen key, no longer does.
+    """
+    repo = args.repo.resolve(strict=False)
+    paths = enrollment.audit_paths(repo)
+    if not paths:
+        _console_output(f"THEUSTAD_ERROR no hook audit chains for {repo}", stream=sys.stderr)
+        return 2
+    failures = 0
+    for path in paths:
+        try:
+            count, root = verify_audit_chain(path)
+        except (OSError, ValueError) as error:
+            failures += 1
+            _console_output(f"BROKEN {path}: {error}", stream=sys.stderr)
+            continue
+        if count == 0:
+            continue
+        last = bindings.records(path)[-1]
+        print(
+            json.dumps(
+                {
+                    "anchor": ANCHOR_FORMAT,
+                    "chain": str(path),
+                    "seq": count - 1,
+                    "root": root,
+                    "ts": last.get("ts"),
+                },
+                sort_keys=True,
+            )
+        )
+    return 2 if failures else 0
+
+
+def _anchor_problems(path: Path, anchors: Sequence[Mapping[str, Any]]) -> list[str]:
+    entries = None
+    found = []
+    for anchor in anchors:
+        if anchor.get("chain") != str(path):
+            continue
+        if entries is None:
+            entries = bindings.records(path)
+        seq = anchor.get("seq")
+        record = next((entry for entry in entries if entry.get("seq") == seq), None)
+        if record is None:
+            found.append(f"anchored record {seq} is missing (the chain was cut short)")
+        elif record.get("hash") != anchor.get("root"):
+            found.append(f"record {seq} no longer has the anchored hash (the chain was rewritten)")
+    return found
+
+
+def _read_anchors(path: Path) -> list[dict[str, Any]]:
+    anchors = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        value = json.loads(line)
+        if isinstance(value, dict) and value.get("anchor") == ANCHOR_FORMAT:
+            anchors.append(value)
+    return anchors
 
 
 def _binding_problems(path: Path, repo: Path) -> list[str]:
@@ -1304,11 +1387,43 @@ def _enroll(args: argparse.Namespace) -> int:
         _console_output(gemini_line)
     if grok_installed:
         _console_output(grok_line)
+    _report_assurance(repo, snippet=False)
     _console_output(
         "Or merge this block into ~/.claude/settings.json yourself, then inspect it with /hooks:"
     )
     _console_output(json.dumps(_claude_hook_settings(policy.hook_timeout), indent=2))
     return 0
+
+
+def _report_assurance(repo: Path, *, snippet: bool = True) -> None:
+    """Whether Claude Code's settings keep the agent out of TheUstad's state (F5)."""
+    try:
+        reasons = assurances.claude_isolation(repo, None)
+    except Exception as error:
+        _console_output(f"ASSURANCE_ISOLATION unknown ({type(error).__name__}: {error})")
+        return
+    if not reasons:
+        _console_output(
+            "ASSURANCE_ISOLATION ok for Claude Code (the permission mode is "
+            "checked again at every Stop)"
+        )
+        return
+    _console_output("ASSURANCE_ISOLATION missing for Claude Code: " + "; ".join(reasons))
+    if not snippet:
+        # The hook settings block is the only JSON enroll prints.
+        _console_output(
+            "ASSURANCE_SETUP run `theustad.py status` for the settings that make verdicts FULL"
+        )
+        return
+    try:
+        where = claudesettings.user_settings_path()
+    except ValueError:
+        where = Path("~/.claude/settings.json")
+    _console_output(
+        f"ASSURANCE_SETUP merge into {where} so verdicts can be FULL "
+        "(see SECURITY.md):"
+    )
+    _console_output(assurances.snippet())
 
 
 def _status(args: argparse.Namespace) -> int:
@@ -1337,6 +1452,7 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(f"AUDIT_CHAINS {len(audits)}")
     _console_output(_last_verdict_line(repo))
     _report_signing(repo, create=False)
+    _report_assurance(repo)
     settings_path, installed, disabled = _installed_hook_state()
     if settings_path is None:
         _console_output("CLAUDE_HOOKS unknown (no home directory; set CLAUDE_CONFIG_DIR)")
@@ -1396,6 +1512,8 @@ def _last_verdict_line(repo: Path) -> str:
     parts.append(f"stop_allowed={str(bool(record.get('stop_allowed'))).lower()}")
     if record.get("fault"):
         parts.append(f"fault={shlex.quote(str(record['fault']))}")
+    if record.get("assurance"):
+        parts.append(f"assurance={record['assurance']}")
     if record.get("audit_path"):
         parts.append(f"audit={record['audit_path']}")
     if verdict in ("RETRY_EXHAUSTED", "HOOK_FAULT") and record.get("stop_allowed"):
@@ -1549,7 +1667,17 @@ def _verify_hook_chains(args: argparse.Namespace) -> int:
         return 2
     if public_key is None:
         _console_output(f"WARNING {signing.UNSIGNED_WARNING}", stream=sys.stderr)
-    failures = 0
+    anchors: list[dict[str, Any]] = []
+    if getattr(args, "anchor", None) is not None:
+        try:
+            anchors = _read_anchors(args.anchor)
+        except (OSError, ValueError) as error:
+            _console_output(f"THEUSTAD_ERROR anchors unreadable: {error}", stream=sys.stderr)
+            return 2
+        missing = {a["chain"] for a in anchors} - {str(p) for p in paths}
+        for chain in sorted(missing):
+            _console_output(f"ANCHOR {chain}: the anchored chain is gone", stream=sys.stderr)
+    failures = len(missing) if anchors else 0
     for path in paths:
         try:
             if public_key is None:
@@ -1571,6 +1699,9 @@ def _verify_hook_chains(args: argparse.Namespace) -> int:
         for issue in issues:
             failures += 1
             _console_output(f"BINDING {path}: {issue}", stream=sys.stderr)
+        for issue in _anchor_problems(path, anchors):
+            failures += 1
+            _console_output(f"ANCHOR {path}: {issue}", stream=sys.stderr)
     return 2 if failures else 0
 
 
@@ -1592,6 +1723,8 @@ def _hook_command(argv: Sequence[str]) -> int:
             return _verify_hook_chains(args)
         if args.hook_command == "export":
             return _export(args)
+        if args.hook_command == "anchor":
+            return _anchor(args)
         if args.hook_command == "install-hooks":
             return _install_hooks(args)
         if args.hook_command == "uninstall-hooks":

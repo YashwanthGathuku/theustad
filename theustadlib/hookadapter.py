@@ -21,6 +21,7 @@ from typing import Any, Sequence
 
 from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
 from . import canary as canaries
+from . import assurance as assurances
 from . import binding as bindings
 from . import envprint, hookconfig, pristine
 from . import pin as pinning
@@ -1434,7 +1435,7 @@ def _retry_exhausted(
     return _system_message(
         "TheUstad FINAL RETRY_EXHAUSTED: the configured verifier never "
         "supported a VERIFIED result. This session is ending with a red, "
-        f"non-verified audit verdict. AUDIT_ROOT {audit.root}"
+        f"non-verified audit verdict. AUDIT_ROOT {audit.root}" + _assurance_suffix(audit)
     )
 
 
@@ -1500,6 +1501,12 @@ def _decision_since(audit: AuditChain, start: int) -> dict[str, Any] | None:
 MODEL_FILE = "model.json"
 
 
+def _assurance_suffix(audit: Any) -> str:
+    """The assurance line for a message the user sees, if one was stamped."""
+    stamped = getattr(audit, "last_assurance", None)
+    return f"\n{stamped.line()}" if stamped is not None else ""
+
+
 def _model(event: HookEvent) -> str | None:
     value = (event.raw or {}).get("model")
     if isinstance(value, dict):  # some hosts send {"id": ..., "display_name": ...}
@@ -1530,14 +1537,58 @@ class _BoundAudit:
         self._vendor, self._event = vendor, event
         #: ``(tree id, basis)`` once the copy the verifier runs in is built.
         self.tree: tuple[str | None, str | None] | None = None
+        #: The assurance stamped on the last decision (assurance.py).
+        self.last_assurance: assurances.Assurance | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._chain, name)
 
     def append(self, *, round_number: int, kind: str, data: Any) -> str:
         if kind in ("verdict", "final") and isinstance(data, dict) and "binding" not in data:
-            data = {**data, "binding": self.binding()}
+            self.last_assurance = self.assurance()
+            data = {
+                **data,
+                "binding": self.binding(),
+                "assurance": self.last_assurance.to_json(),
+            }
         return self._chain.append(round_number=round_number, kind=kind, data=data)
+
+    def assurance(self) -> assurances.Assurance:
+        """FULL only with every protection armed and the host's isolation shown."""
+        reasons = assurances.protections(self._protections())
+        try:
+            mode = (self._event.raw or {}).get("permission_mode")
+            reasons += assurances.host_isolation(
+                self._vendor, self._repo, mode if isinstance(mode, str) else None
+            )
+        except Exception as error:  # an unassessed session is not a FULL one
+            reasons.append(f"the host's isolation could not be assessed: {error!r}")
+        return assurances.judge(reasons)
+
+    def _protections(self) -> dict[str, bool]:
+        state_dir, policy = self._state_dir, self._policy
+
+        def safely(probe) -> bool:
+            try:
+                return bool(probe())
+            except Exception:
+                return False
+
+        def environment() -> bool:
+            record = enrollment.read_state(state_dir / envprint.STATE_FILE)
+            return isinstance(record, dict) and "prints" in record and not record.get("partial")
+
+        def armed() -> bool:
+            loaded = canaries.load(state_dir)
+            return loaded is not None and loaded.canary is not None
+
+        return {
+            "census": policy.census and safely(lambda: census.load_baseline(state_dir) is not None),
+            "canary": safely(armed),
+            "pristine": policy.pristine and safely(lambda: pristine.load(state_dir)[0] is not None),
+            "environment": safely(environment),
+            "signed": getattr(self._chain, "signer", None) is not None,
+        }
 
     def hold_working_tree(self) -> None:
         """Bind the coming decision to the working tree as it is now."""
@@ -1612,6 +1663,7 @@ def _note_last_verdict(
                 "seq": decision.get("seq"),
                 "audit_path": str(audit.path),
                 "audit_root": audit.root,
+                "assurance": (data.get("assurance") or {}).get("level"),
             },
         )
     except Exception:
@@ -1945,7 +1997,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         enrollment.mark_settled(state_dir, verdict.value)
         return _system_message(
             f"TheUstad VERIFIED: explicit completion claim passed the "
-            f"protected verifier. AUDIT_ROOT {audit.root}"
+            f"protected verifier. AUDIT_ROOT {audit.root}" + _assurance_suffix(audit)
         )
 
     if verdict is HookVerdict.PASS_NO_CLAIM and not policy.require_claim:
@@ -1954,6 +2006,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         return _system_message(
             "TheUstad PASS_NO_CLAIM: the verifier passed, but the response "
             "made no explicit completion claim. This is not VERIFIED."
+            + _assurance_suffix(audit)
         )
 
     enrollment.bump_blocks(state_dir)
