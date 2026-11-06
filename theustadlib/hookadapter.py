@@ -21,7 +21,7 @@ from typing import Any, Sequence
 
 from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
 from . import canary as canaries
-from . import hookconfig
+from . import envprint, hookconfig
 from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
@@ -994,6 +994,7 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     enrollment.save_session_policy(state_dir, policy)
     enrollment.reset_blocks(state_dir)
     hook_moved = _record_hook_config(repo, state_dir, vendor)
+    env_problem = _record_environment(repo, state_dir, policy)
 
     census_summary, probe_changes = _take_census_baseline(
         repo, state_dir, policy, manifest
@@ -1063,6 +1064,14 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             data={"message": message, "paths": probe_changes.paths},
         )
         warnings.append(message)
+    if env_problem:
+        message = envprint.ENV_UNWATCHED.format(detail=env_problem)
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "reason": envprint.ENV},
+        )
+        warnings.append(message)
     if hook_moved:
         message = hookconfig.HOOK_CONFIG_BETWEEN.format(paths=", ".join(hook_moved))
         audit.append(
@@ -1099,6 +1108,33 @@ def _record_hook_config(repo: Path, state_dir: Path, vendor: str) -> list[str]:
     )
     enrollment.write_state(shared, {**previous, vendor: prints})
     return moved
+
+
+def _record_environment(
+    repo: Path, state_dir: Path, policy: enrollment.Policy
+) -> str | None:
+    """Fingerprint the verifier's environment (envprint.py); the problem, if any."""
+    try:
+        record = envprint.fingerprint(policy.verifier_argv, repo)
+    except Exception as error:  # a probe failure must not stop the session
+        enrollment.write_state(
+            state_dir / envprint.STATE_FILE, {"error": f"{type(error).__name__}: {error}"}
+        )
+        return f"{type(error).__name__}: {error}"
+    enrollment.write_state(state_dir / envprint.STATE_FILE, record)
+    if record.get("partial"):
+        return f"the environment holds more than {envprint.MAX_FILES} files; only part of it is covered"
+    return None
+
+
+def _environment_changes(
+    state_dir: Path, policy: enrollment.Policy, repo: Path
+) -> list[str] | None:
+    """What changed in the verifier's environment; ``None`` when unwatched."""
+    recorded = enrollment.read_state(state_dir / envprint.STATE_FILE)
+    if recorded is None or "error" in recorded:
+        return None
+    return envprint.changed(recorded, envprint.fingerprint(policy.verifier_argv, repo))
 
 
 def _hook_config_moved(state_dir: Path, vendor: str) -> list[str] | None:
@@ -1494,6 +1530,40 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
             BLOCK,
             stderr=hookconfig.HOOK_CONFIG_FEEDBACK.format(
                 reason=hookconfig.HOOK_CONFIG, paths=", ".join(hook_moved)
+            ),
+        )
+
+    env_changes = _environment_changes(state_dir, policy, repo)
+    if env_changes is None and enrollment.read_state(state_dir / envprint.STATE_FILE) is None:
+        audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={
+                "message": "no environment record is bound to this session; "
+                "changes to the verifier's environment go unchecked",
+                "reason": envprint.ENV,
+            },
+        )
+    elif env_changes:
+        audit.append(
+            round_number=round_number,
+            kind="tamper",
+            data={"stage": "environment", "reason": envprint.ENV, "changes": env_changes},
+        )
+        audit.append(
+            round_number=round_number,
+            kind="verdict",
+            data={
+                "verdict": HookVerdict.TAMPERED.value,
+                "stage": "environment",
+                "reason": envprint.ENV,
+            },
+        )
+        enrollment.bump_blocks(state_dir)
+        return HookResponse(
+            BLOCK,
+            stderr=envprint.ENV_FEEDBACK.format(
+                reason=envprint.ENV, changes=envprint.describe(env_changes)
             ),
         )
 

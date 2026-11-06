@@ -300,7 +300,9 @@ def test_manifest_checks_immediately_follow_agent_and_verifier(
         return real_check(repo, manifest)
 
     def ordered_append(audit, *, round_number, kind, data):
-        if kind == "session":
+        # The environment fingerprint (envprint.py) is a session record of
+        # its own, taken with the baseline; this test is about the rounds.
+        if kind == "session" and data.get("event") != "environment":
             order.append("session_log")
         elif kind == "warning" and data["message"] == "verifier warning":
             order.append("verifier_warning_log")

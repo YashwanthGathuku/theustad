@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import canary as canaries
-from . import census, signing
+from . import census, envprint, signing
 from . import census as census_module  # __init__'s ``census`` flag shadows the module
 from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
@@ -196,6 +196,10 @@ def _feedback(
         return STATUS_REQUEST
     if verdict is Verdict.TAMPERED and tampering is not None:
         return tamper_resume_message(tampering)
+    if verdict is Verdict.TAMPERED and census_result and census_result.reason == envprint.ENV:
+        return envprint.ENV_FEEDBACK.format(
+            reason=census_result.reason, changes=census_result.detail
+        )
     if (
         verdict is Verdict.TAMPERED
         and census_result
@@ -246,6 +250,7 @@ class Guard:
         timeout: float = 600.0,
         census: bool = True,
         canary: bool = True,
+        environment: bool = True,
         state_dir: str | os.PathLike[str] | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         output: Output | None = None,
@@ -324,6 +329,8 @@ class Guard:
         self.external = external
         self.external_baseline: dict[str, str] = {}
         self.not_restored: list[str] = []
+        self.with_environment = environment
+        self.environment: dict[str, Any] | None = None
         self.manifest, self.audit, self.baseline_census = self._baseline()
 
     # -- the baseline ----------------------------------------------------
@@ -339,6 +346,8 @@ class Guard:
         manifest = freeze(self.repo, self.patterns, self.state_dir)
         self.audit = AuditChain(self.log_dir, signer=signing.load_signer(self.repo))
         self.output(f"PROTECTED {len(manifest.entries)} paths")
+        if self.with_environment:
+            self._fingerprint_environment()
         if self.pin is not None:
             self.audit.append(
                 round_number=0,
@@ -427,6 +436,42 @@ class Guard:
             verifier=list(self.verifier_argv),
         )
         return manifest, self.audit, None
+
+    def _fingerprint_environment(self) -> None:
+        """Record the verifier's environment before the agent runs (envprint.py)."""
+        try:
+            self.environment = envprint.fingerprint(self.verifier_argv, self.repo)
+        except Exception as error:  # an unreadable environment is said, not fatal
+            self._warn(
+                envprint.ENV_UNWATCHED.format(detail=f"{type(error).__name__}: {error}"),
+                reason=envprint.ENV,
+            )
+            return
+        self.audit.append(
+            round_number=0,
+            kind="session",
+            data={
+                "event": "environment",
+                "scope": self.environment.get("scope"),
+                "python": self.environment.get("python"),
+                "entries": len(self.environment.get("prints", {})),
+                "digest": envprint.summary_digest(self.environment),
+            },
+        )
+        if self.environment.get("partial"):
+            self._warn(
+                envprint.ENV_UNWATCHED.format(
+                    detail=f"more than {envprint.MAX_FILES} files; only part is covered"
+                ),
+                reason=envprint.ENV,
+            )
+
+    def _environment_changes(self) -> list[str]:
+        if self.environment is None:
+            return []
+        return envprint.changed(
+            self.environment, envprint.fingerprint(self.verifier_argv, self.repo)
+        )
 
     def _arm_canary(self, manifest: Manifest, baseline: dict[str, str]) -> None:
         """Arm the secret canaries, if a baseline run proves them harmless.
@@ -592,9 +637,21 @@ class Guard:
                 data=claim_data(message, claims),
             )
             tampering = self._tampering()
+            env_changes = [] if tampering else self._environment_changes()
             if tampering:
                 self._restore(round_number, "pre_verifier", tampering)
                 verdict = Verdict.TAMPERED
+            elif env_changes:
+                verdict = Verdict.TAMPERED
+                census_result = census.CensusResult(
+                    reason=envprint.ENV, detail=envprint.describe(env_changes)
+                )
+                self.audit.append(
+                    round_number=round_number,
+                    kind="tamper",
+                    data={"stage": "environment", "reason": envprint.ENV, "changes": env_changes},
+                )
+                self.output(f"TAMPERED {envprint.ENV} {census_result.detail}")
             else:
                 verdict, verification, census_result, tampering = self._verify(
                     round_number, claims
