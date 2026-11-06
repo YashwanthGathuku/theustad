@@ -730,6 +730,16 @@ def terminal_verdict(state_dir: Path) -> str | None:
         raise ValueError("invalid terminal verdict record") from error
 
 
+def write_state(path: Path, data: dict[str, Any]) -> Path:
+    """Write one JSON state file atomically, private to the user."""
+    return _atomic_json(path, data)
+
+
+def read_state(path: Path) -> dict[str, Any] | None:
+    """Read one JSON state file; ``None`` when it does not exist."""
+    return _read_json(path)
+
+
 LAST_VERDICT_FILE = "last_verdict.json"
 
 

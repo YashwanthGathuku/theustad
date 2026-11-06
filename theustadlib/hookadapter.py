@@ -21,6 +21,7 @@ from typing import Any, Sequence
 
 from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
 from . import canary as canaries
+from . import hookconfig
 from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
@@ -992,6 +993,7 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     enrollment.save_manifest(state_dir, manifest)
     enrollment.save_session_policy(state_dir, policy)
     enrollment.reset_blocks(state_dir)
+    hook_moved = _record_hook_config(repo, state_dir, vendor)
 
     census_summary, probe_changes = _take_census_baseline(
         repo, state_dir, policy, manifest
@@ -1061,10 +1063,55 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             data={"message": message, "paths": probe_changes.paths},
         )
         warnings.append(message)
+    if hook_moved:
+        message = hookconfig.HOOK_CONFIG_BETWEEN.format(paths=", ".join(hook_moved))
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "paths": hook_moved, "reason": hookconfig.HOOK_CONFIG},
+        )
+        warnings.append(message)
 
     if warnings:
         return _system_message("\n\n".join(warnings))
     return HookResponse(ALLOW)
+
+
+def _record_hook_config(repo: Path, state_dir: Path, vendor: str) -> list[str]:
+    """Fingerprint the host's hook settings for this session (hookconfig.py).
+
+    Returns the files that changed since the last session in ``repo`` took
+    its fingerprint, which nothing else would report: a hook switched off in
+    between ran no SessionStart to say so.
+    """
+    prints = hookconfig.fingerprint(vendor)
+    enrollment.write_state(
+        state_dir / hookconfig.SESSION_FILE, hookconfig.to_json(vendor, prints)
+    )
+    shared = enrollment.repository_state_dir(repo) / hookconfig.REPOSITORY_FILE
+    try:
+        previous = enrollment.read_state(shared) or {}
+    except ValueError:
+        previous = {}
+    earlier = previous.get(vendor)
+    moved = (
+        hookconfig.changed(earlier, prints) if isinstance(earlier, dict) else []
+    )
+    enrollment.write_state(shared, {**previous, vendor: prints})
+    return moved
+
+
+def _hook_config_moved(state_dir: Path, vendor: str) -> list[str] | None:
+    """Hook settings changed since SessionStart; ``None`` with no record."""
+    recorded = enrollment.read_state(state_dir / hookconfig.SESSION_FILE)
+    if recorded is None:
+        return None
+    files = recorded.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("invalid hook configuration record")
+    return hookconfig.changed(
+        files, hookconfig.fingerprint(str(recorded.get("vendor") or vendor))
+    )
 
 
 def _pinned_argv(
@@ -1410,6 +1457,45 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         )
         enrollment.bump_blocks(state_dir)
         return response
+
+    # Protected inputs first: that check also puts them back.
+    hook_moved = _hook_config_moved(state_dir, vendor)
+    if hook_moved is None:
+        audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={
+                "message": "no hook configuration record is bound to this "
+                "session; changes to the host's hook settings go unchecked",
+                "reason": hookconfig.HOOK_CONFIG,
+            },
+        )
+    elif hook_moved:
+        audit.append(
+            round_number=round_number,
+            kind="tamper",
+            data={
+                "stage": "hook_config",
+                "reason": hookconfig.HOOK_CONFIG,
+                "paths": hook_moved,
+            },
+        )
+        audit.append(
+            round_number=round_number,
+            kind="verdict",
+            data={
+                "verdict": HookVerdict.TAMPERED.value,
+                "stage": "hook_config",
+                "reason": hookconfig.HOOK_CONFIG,
+            },
+        )
+        enrollment.bump_blocks(state_dir)
+        return HookResponse(
+            BLOCK,
+            stderr=hookconfig.HOOK_CONFIG_FEEDBACK.format(
+                reason=hookconfig.HOOK_CONFIG, paths=", ".join(hook_moved)
+            ),
+        )
 
     message = event.last_assistant_message
     claims = tuple(find_claims(message))
