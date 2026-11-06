@@ -11,7 +11,7 @@ jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -42,4 +42,5 @@ jobs:
           python -m pip install dist/theustad-*.whl
           cd "$RUNNER_TEMP"   # away from the checkout, so the installed copy is imported
           theustad --help
+          theustad --version
           python -c "import theustad, theustadlib.guard as g; assert theustad.Guard is g.Guard; assert 'site-packages' in theustad.__file__, theustad.__file__"

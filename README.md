@@ -577,12 +577,26 @@ guarantee absence of defects.
 
 Hook mode has a narrower boundary. User-level policy and snapshots live outside
 the repository, but a same-OS-user agent with unrestricted filesystem access
-can still modify them. A repository can also attempt to disable non-managed
-Claude hooks. TheUstad protects project hook files as defense in depth when the
-Stop hook still runs, but only managed host policy, wrapper mode, or CI can
-address the bootstrap case where the host never invokes TheUstad. Retry
+can still modify them. Every hook verdict therefore says how far it can be
+trusted: `ASSURANCE FULL` only when all of TheUstad's protections armed and,
+for Claude Code, its sandbox and permission settings keep the agent out of
+TheUstad's state and away from the signing key; otherwise `ASSURANCE DEGRADED`
+with the reasons. `theustad.py status` prints the settings that make it
+`FULL`, and [SECURITY.md](SECURITY.md) explains them.
+
+A repository can also attempt to disable non-managed Claude hooks. TheUstad
+protects project hook files, and fingerprints the user and machine hook
+settings (`HOOK_CONFIG`), but only managed host policy, wrapper mode, or CI
+can address the bootstrap case where the host never invokes TheUstad. Retry
 exhaustion is recorded and surfaced as `FINAL RETRY_EXHAUSTED`; it is never
-renamed `VERIFIED`.
+renamed `VERIFIED`, and `enroll --strict` never lets it end the session.
+
+Every verdict is bound to the git tree it was reached on, the verifier, the
+policy and the environment, and can be exported as an in-toto Statement
+(`theustad.py export --format intoto`, see
+[docs/ATTESTATION.md](docs/ATTESTATION.md)). Only the owner, at an
+interactive terminal, can change the acceptance tests mid-session
+(`theustad.py amend`).
 
 ## Availability
 

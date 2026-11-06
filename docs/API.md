@@ -81,6 +81,11 @@ raise SystemExit(0 if result.verified else 1)
 | `patterns` | tests and test configuration | Protected glob patterns, relative to `repo` |
 | `timeout` | 600 | Seconds the verifier may run |
 | `census` | `True` | Record which tests exist, and require every one to run again (pytest verifiers) |
+| `canary` | `True` | Add secret must-fail tests that expose a forged or rewritten report (POSIX) |
+| `environment` | `True` | Fingerprint the verifier's Python environment; a change is `TAMPERED` (`ENV`) |
+| `clean_copy` | `True` | Run the verifier in a clean copy of the work (git working trees) |
+| `editable` | `("**",)` | With `clean_copy`, the paths whose changes are applied; others are `SCOPE_OUTSIDE` |
+| `carry` | `()` | With `clean_copy`, ignored files the tests need, copied into it |
 | `state_dir` | a new temporary directory | Snapshots, state and the audit chain; must be outside `repo` |
 | `log_dir` | `<state_dir>/logs` | Where the audit chain is written; must be outside `repo` |
 | `output` | silent | A function called with each progress line |
