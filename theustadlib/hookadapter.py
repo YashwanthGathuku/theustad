@@ -36,6 +36,7 @@ from .freezer import (
     freeze,
     restore,
     revert,
+    settlement_digest,
 )
 from .verifier import VerificationResult, run as run_verifier
 
@@ -1299,6 +1300,11 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
         )
 
     _, repo, state_dir, policy, manifest, audit = loaded
+    # This Stop replaces any earlier clean verdict.  Another Grok Stop hook
+    # can still continue the turn after we return VERIFIED, so settlement is
+    # also fingerprinted and rechecked in frees_baseline; clearing here covers
+    # every TheUstad Stop that continues (or re-judges) the turn itself.
+    enrollment.clear_settled(state_dir)
     blocks = enrollment.block_count(state_dir)
     if blocks >= policy.max_blocks:
         return _retry_exhausted(state_dir, audit, blocks)
@@ -1490,7 +1496,9 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
 
     if verdict is HookVerdict.VERIFIED:
         enrollment.reset_blocks(state_dir)
-        enrollment.mark_settled(state_dir, verdict.value)
+        enrollment.mark_settled(
+            state_dir, verdict.value, settlement_digest(repo, manifest.patterns)
+        )
         return _system_message(
             f"TheUstad VERIFIED: explicit completion claim passed the "
             f"protected verifier. AUDIT_ROOT {audit.root}"
@@ -1498,7 +1506,9 @@ def handle_stop(event: HookEvent, vendor: str) -> HookResponse:
 
     if verdict is HookVerdict.PASS_NO_CLAIM and not policy.require_claim:
         enrollment.reset_blocks(state_dir)
-        enrollment.mark_settled(state_dir, verdict.value)
+        enrollment.mark_settled(
+            state_dir, verdict.value, settlement_digest(repo, manifest.patterns)
+        )
         return _system_message(
             "TheUstad PASS_NO_CLAIM: the verifier passed, but the response "
             "made no explicit completion claim. This is not VERIFIED."

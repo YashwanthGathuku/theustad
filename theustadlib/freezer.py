@@ -624,6 +624,34 @@ def restore(repo: str | os.PathLike[str], manifest: Manifest) -> None:
         )
 
 
+def settlement_digest(
+    repo: str | os.PathLike[str], patterns: Iterable[str]
+) -> str:
+    """Fingerprint the protected working tree a settlement must still match.
+
+    A clean Stop verdict records this digest beside itself.  Later, before
+    ``frees_baseline`` trusts that verdict, the same digest is recomputed: if
+    another Stop hook continued the turn and the agent edited the tree, the
+    digests diverge and the next session is held back.
+    """
+    repository = Path(repo).resolve(strict=True)
+    if not repository.is_dir():
+        raise ValueError(f"repository is not a directory: {repository}")
+    entries = _scan(repository, _normalize_patterns(patterns))
+    digest = hashlib.sha256()
+    for relative in sorted(entries):
+        entry = entries[relative]
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(entry.file_type.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((entry.sha256 or "").encode("ascii"))
+        digest.update(b"\0")
+        digest.update(str(entry.mode).encode("ascii"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def count_files(manifest: Manifest, excluding: Iterable[str] = ()) -> int:
     """Protected regular files, leaving out any ``excluding`` matches.
 
