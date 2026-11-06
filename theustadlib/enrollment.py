@@ -171,12 +171,27 @@ class Policy:
     # as RETRY_EXHAUSTED.  A strict policy never does: the session stays
     # blocked until the verifier passes or the owner steps in.
     strict: bool = False
+    # Verify in a clean copy of the work (pristine.py), not in the working
+    # tree; ``editable`` limits which changes are applied to it, ``carry``
+    # names ignored files the tests need.
+    pristine: bool = True
+    editable: tuple[str, ...] = ("**",)
+    carry: tuple[str, ...] = ()
     version: int = POLICY_VERSION
 
     def __post_init__(self) -> None:
         canonical = str(_canonical_repo(self.repo, strict=False))
         object.__setattr__(self, "repo", canonical)
         object.__setattr__(self, "verifier_argv", tuple(self.verifier_argv))
+        object.__setattr__(self, "editable", tuple(self.editable))
+        object.__setattr__(self, "carry", tuple(self.carry))
+        if not isinstance(self.pristine, bool):
+            raise ValueError("pristine must be boolean")
+        for name, values in (("editable", self.editable), ("carry", self.carry)):
+            if not all(isinstance(item, str) and item for item in values):
+                raise ValueError(f"{name} patterns must be non-empty strings")
+        if not self.editable:
+            raise ValueError("editable patterns cannot be empty")
         object.__setattr__(
             self,
             "patterns",
@@ -236,6 +251,8 @@ class Policy:
         value = asdict(self)
         value["verifier_argv"] = list(self.verifier_argv)
         value["patterns"] = list(self.patterns)
+        value["editable"] = list(self.editable)
+        value["carry"] = list(self.carry)
         return value
 
     @classmethod
@@ -246,6 +263,14 @@ class Policy:
             require_claim = value.get("require_claim", False)
             supervise = value.get("census", True)
             strict = value.get("strict", False)
+            clean = value.get("pristine", True)
+            editable = value.get("editable", ["**"])
+            carry = value.get("carry", [])
+            if not isinstance(clean, bool):
+                raise ValueError("pristine must be boolean")
+            for name, values in (("editable", editable), ("carry", carry)):
+                if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+                    raise ValueError(f"{name} must be a string array")
             if not isinstance(verifier_argv, list) or not all(
                 isinstance(item, str) for item in verifier_argv
             ):
@@ -269,6 +294,9 @@ class Policy:
                 require_claim=require_claim,
                 census=supervise,
                 strict=strict,
+                pristine=clean,
+                editable=tuple(editable),
+                carry=tuple(carry),
                 hook_timeout=(
                     float(value["hook_timeout"])
                     if value.get("hook_timeout") is not None

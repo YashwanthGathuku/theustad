@@ -1,0 +1,367 @@
+"""Run the verifier in a clean copy of the agent's work (F8, reason SCOPE_OUTSIDE).
+
+Run in place, the verifier sees everything the working tree holds: caches,
+build output and other files git ignores, which nobody reviews and which the
+agent can write as freely as source.  A clean copy holds only the work:
+
+1. At SessionStart, TheUstad lists the files git would track
+   (``ls-files --cached --others --exclude-standard``) and stores each one's
+   blob in the repository's object store (``hash-object -w --no-filters``),
+   so the baseline content can be written back later.  The store is inside
+   the repository, so every blob read back is checked against its id (the
+   hash of its content) before it is used.
+2. At Stop, it lists them again and builds a fresh directory in its own
+   state: protected files from the frozen snapshot, every other file from
+   the working tree, and nothing git ignores.  Virtual environments kept
+   inside the repository are linked in, not copied; the environment
+   fingerprint (envprint.py) answers for them.
+3. With an ``editable`` scope set, a change outside it is not applied: a
+   new file is left out and a changed or deleted one is written back from
+   its baseline blob.  Each one is reported as ``SCOPE_OUTSIDE``.
+
+Every git command runs with no system or global configuration, no hooks and
+no file-system monitor, so nothing the agent can configure runs inside it,
+and with ``--no-filters``, so no clean filter decides what a file holds.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import stat
+import subprocess
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Sequence
+
+from .freezer import Manifest, _matches, _normalize_patterns
+
+STATE_FILE = "pristine.json"
+SCOPE_OUTSIDE = "SCOPE_OUTSIDE"
+# A larger tree stands the clean copy down, said out loud, rather than
+# copying for minutes on every Stop.
+MAX_FILES = 50_000
+MAX_BYTES = 1 << 30
+LINK = "link:"
+
+
+def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
+    git = shutil.which("git")
+    if git is None:
+        raise RuntimeError("git is not installed or not on PATH")
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+    command = [
+        git,
+        "-c", f"core.hooksPath={os.devnull}",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
+        *args,
+    ]
+    result = subprocess.run(
+        command, cwd=repo, env=environment, input=data, capture_output=True, check=False
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git {args[0]} failed: {detail or result.returncode}")
+    return result.stdout
+
+
+def unavailable(repo: Path) -> str | None:
+    """Why a clean copy cannot be made of ``repo``; ``None`` when it can."""
+    if shutil.which("git") is None:
+        return "git is not installed"
+    try:
+        inside = _git(repo, "rev-parse", "--is-inside-work-tree").strip()
+    except RuntimeError:
+        return "the repository is not a git working tree"
+    if inside != b"true":
+        return "the repository is not a git working tree"
+    return None
+
+
+def listing(repo: Path) -> list[str]:
+    """Files git tracks or would track, relative to ``repo``, that exist."""
+    raw = _git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+    paths = []
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        relative = os.fsdecode(item)
+        if os.path.lexists(repo / relative):
+            paths.append(relative)
+    return sorted(set(paths))
+
+
+def _blobs(repo: Path, paths: Sequence[str], *, write: bool) -> dict[str, str]:
+    files = [path for path in paths if "\n" not in path]
+    if not files:
+        return {}
+    arguments = ["hash-object", "--no-filters", "--stdin-paths"]
+    if write:
+        arguments.insert(1, "-w")
+    output = _git(repo, *arguments, data=("\n".join(files) + "\n").encode("utf-8"))
+    return dict(zip(files, output.decode("ascii").split()))
+
+
+def _describe(repo: Path, paths: Sequence[str], *, write: bool) -> tuple[dict[str, str], dict[str, int]]:
+    """``(identities, modes)``: a blob id or a link target per path."""
+    regular, identities, modes = [], {}, {}
+    for relative in paths:
+        path = repo / relative
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            identities[relative] = LINK + os.readlink(path)
+        elif stat.S_ISREG(info.st_mode):
+            regular.append(relative)
+            modes[relative] = info.st_mode & 0o777
+    identities.update(_blobs(repo, regular, write=write))
+    return identities, modes
+
+
+def _environments(repo: Path) -> list[str]:
+    """Top-level directories in ``repo`` that are virtual environments."""
+    found = []
+    try:
+        entries = sorted(repo.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if entry.is_dir() and not entry.is_symlink() and (entry / "pyvenv.cfg").is_file():
+            found.append(entry.name)
+    return found
+
+
+@dataclass
+class Baseline:
+    files: dict[str, str]
+    modes: dict[str, int]
+    environments: list[str]
+
+    def to_json(self) -> dict[str, Any]:
+        return {"files": self.files, "modes": self.modes, "environments": self.environments}
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "Baseline":
+        return cls(
+            files={str(k): str(v) for k, v in data["files"].items()},
+            modes={str(k): int(v) for k, v in data.get("modes", {}).items()},
+            environments=[str(item) for item in data.get("environments", [])],
+        )
+
+
+def capture(repo: Path) -> Baseline:
+    """List the work at SessionStart and keep each file's baseline blob."""
+    paths = listing(repo)
+    if len(paths) > MAX_FILES:
+        raise ValueError(f"the repository holds more than {MAX_FILES} files")
+    total = 0
+    for relative in paths:
+        try:
+            total += (repo / relative).lstat().st_size
+        except OSError:
+            pass
+    if total > MAX_BYTES:
+        raise ValueError(f"the repository holds more than {MAX_BYTES >> 20} MiB")
+    files, modes = _describe(repo, paths, write=True)
+    return Baseline(files=files, modes=modes, environments=_environments(repo))
+
+
+@dataclass
+class Copy:
+    directory: Path
+    outside: list[str] = field(default_factory=list)
+    changed: list[str] = field(default_factory=list)
+
+    def remove(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+def blob_id(data: bytes, length: int = 40) -> str:
+    """Git's object id for ``data`` as a blob (SHA-1, or SHA-256 for 64 hex)."""
+    digest = hashlib.sha256 if length == 64 else hashlib.sha1
+    return digest(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _write_blob(repo: Path, blob: str, destination: Path, mode: int) -> None:
+    data = _git(repo, "cat-file", "blob", blob)
+    # The object store is inside the repository, where the agent can write.
+    # The id is the content's hash, so a replaced object cannot pass for it.
+    if blob_id(data, len(blob)) != blob:
+        raise ValueError(f"baseline object {blob} does not match its content")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(data)
+    destination.chmod(mode or 0o644)
+
+
+def _place(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_symlink():
+        os.symlink(os.readlink(source), destination)
+    else:
+        shutil.copy2(source, destination, follow_symlinks=False)
+
+
+def carried(repo: Path, patterns: Iterable[str]) -> list[str]:
+    """Ignored files the owner named to carry into the copy (``--carry``)."""
+    chosen = _normalize_patterns(patterns)
+    if not chosen:
+        return []
+    raw = _git(
+        repo, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"
+    )
+    found = []
+    for item in raw.split(b"\0"):
+        relative = os.fsdecode(item)
+        if relative and _matches(relative, chosen) and os.path.lexists(repo / relative):
+            found.append(relative)
+    return sorted(found)
+
+
+def build(
+    repo: Path,
+    baseline: Baseline,
+    manifest: Manifest,
+    state_dir: Path,
+    editable: Iterable[str] = ("**",),
+    carry: Iterable[str] = (),
+) -> Copy:
+    """A fresh directory holding the baseline plus the agent's in-scope work."""
+    scope = _normalize_patterns(editable)
+    destination = Path(state_dir) / f"pristine-{uuid.uuid4().hex[:12]}"
+    destination.mkdir(parents=True)
+    copy = Copy(destination)
+    try:
+        current_paths = listing(repo)
+        current, _ = _describe(repo, current_paths, write=False)
+        protected = {
+            entry.path: entry for entry in manifest.entries.values() if entry.file_type == "file"
+        }
+        # Protected files are written whether or not git lists them.
+        for relative in sorted(set(current) | set(baseline.files) | set(protected)):
+            before, after = baseline.files.get(relative), current.get(relative)
+            target = destination / relative
+            if before != after:
+                copy.changed.append(relative)
+            in_scope = before == after or _matches(relative, scope)
+            if not in_scope:
+                copy.outside.append(relative)
+            if relative in protected and protected[relative].snapshot_path is not None:
+                # The frozen copy, not the disk: Stop has already compared
+                # them, and the snapshot is the one the agent never had.
+                entry = protected[relative]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(entry.snapshot_path, target)
+                target.chmod(entry.mode & 0o777 or 0o644)
+                continue
+            if in_scope:
+                if after is not None:
+                    _place(repo / relative, target)
+                continue
+            # Out of scope: the baseline stands, whatever the disk says.
+            if before is None:
+                continue
+            if before.startswith(LINK):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(before[len(LINK):], target)
+            else:
+                _write_blob(repo, before, target, baseline.modes.get(relative, 0o644))
+        for relative in carried(repo, carry):
+            target = destination / relative
+            if not os.path.lexists(target):
+                _place(repo / relative, target)
+        for name in baseline.environments:
+            source = repo / name
+            if source.is_dir() and not (destination / name).exists():
+                os.symlink(source, destination / name, target_is_directory=True)
+    except BaseException:
+        copy.remove()
+        raise
+    return copy
+
+
+def calibrate(
+    repo: Path,
+    manifest: Manifest,
+    state_dir: Path,
+    expected: dict[str, str],
+    probe: Callable[[Path, Path], object],
+    editable: Iterable[str] = ("**",),
+    carry: Iterable[str] = (),
+) -> tuple[Baseline | None, str | None]:
+    """Capture the work's baseline and prove a clean copy reproduces ``expected``.
+
+    ``expected`` is the census baseline just taken in the working tree, and
+    ``probe(directory, report)`` runs the same census probe in ``directory``.
+    The copy must record the same tests with the same outcomes; if it does
+    not, the tests depend on something the copy leaves out (an ignored build
+    product, a local data file) and every honest repair would fail in it, so
+    the copy stands down instead.  Returns ``(baseline, None)`` or
+    ``(None, why it stood down)``.
+    """
+    from . import census
+
+    baseline = capture(repo)
+    copy = build(repo, baseline, manifest, state_dir, editable, carry)
+    report = Path(state_dir) / "census-pristine.xml"
+    census.clear_report(report)
+    try:
+        probe(copy.directory, report)
+        collected = census.parse_report(report)
+    finally:
+        census.clear_report(report)
+        copy.remove()
+    if collected == expected:
+        return baseline, None
+    observed = collected or {}
+    differing = sorted(
+        key for key in set(observed) | set(expected) if observed.get(key) != expected.get(key)
+    )
+    shown = ", ".join(differing[:5]) + (" ..." if len(differing) > 5 else "")
+    return None, (
+        f"a clean copy does not reproduce the baseline run ({shown or 'no report'}); "
+        "if the tests need files git ignores, name them with `--carry`"
+    )
+
+
+def save(state_dir: Path, baseline: Baseline | None, reason: str | None = None) -> None:
+    from . import enrollment
+
+    data: dict[str, Any] = {"reason": reason} if baseline is None else baseline.to_json()
+    enrollment.write_state(Path(state_dir) / STATE_FILE, data)
+
+
+def load(state_dir: Path) -> tuple[Baseline | None, str | None]:
+    """``(baseline, None)``, ``(None, reason it stood down)``, or ``(None, None)``."""
+    from . import enrollment
+
+    data = enrollment.read_state(Path(state_dir) / STATE_FILE)
+    if data is None:
+        return None, None
+    if "files" not in data:
+        return None, str(data.get("reason") or "not captured")
+    return Baseline.from_json(data), None
+
+
+def relocate(lines: Iterable[str], copy: Path, repo: Path) -> tuple[str, ...]:
+    """Evidence lines with the copy's path shown as the repository's."""
+    old, new = str(copy), str(repo)
+    return tuple(line.replace(old, new) for line in lines)
+
+
+PRISTINE_UNAVAILABLE = (
+    "TheUstad WARNING: the verifier will run in the working tree, not in a "
+    "clean copy ({detail}); files git ignores can affect the result."
+)
+
+SCOPE_FEEDBACK = (
+    "TheUstad: changes outside the editable scope were not applied to the "
+    "verified copy ({reason}): {paths}"
+)

@@ -13,7 +13,7 @@ import os
 import shlex
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -21,7 +21,7 @@ from typing import Any, Sequence
 
 from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
 from . import canary as canaries
-from . import envprint, hookconfig
+from . import envprint, hookconfig, pristine
 from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
@@ -969,6 +969,7 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         if refusal is not None:
             return refusal
 
+    started = time.monotonic()
     state_dir = enrollment.session_state_dir(repo, vendor, event.session_id)
     try:
         state_dir.mkdir(parents=True, exist_ok=False)
@@ -999,6 +1000,9 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     census_summary, probe_changes = _take_census_baseline(
         repo, state_dir, policy, manifest
     )
+    pristine_summary, pristine_warning = _prepare_pristine(
+        repo, state_dir, policy, manifest, started
+    )
 
     audit = AuditChain(state_dir / "logs", signer=signing.load_signer(repo))
     audit.append(
@@ -1012,6 +1016,7 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             "protected_files": len(manifest.entries),
             "verifier": list(policy.verifier_argv),
             "census": census_summary,
+            "pristine": pristine_summary,
         },
     )
     enrollment.save_binding(
@@ -1064,6 +1069,13 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             data={"message": message, "paths": probe_changes.paths},
         )
         warnings.append(message)
+    if pristine_warning:
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": pristine_warning, "reason": "PRISTINE"},
+        )
+        warnings.append(pristine_warning)
     if env_problem:
         message = envprint.ENV_UNWATCHED.format(detail=env_problem)
         audit.append(
@@ -1108,6 +1120,61 @@ def _record_hook_config(repo: Path, state_dir: Path, vendor: str) -> list[str]:
     )
     enrollment.write_state(shared, {**previous, vendor: prints})
     return moved
+
+
+def _prepare_pristine(
+    repo: Path,
+    state_dir: Path,
+    policy: enrollment.Policy,
+    manifest: Manifest,
+    started: float,
+) -> tuple[dict[str, Any], str | None]:
+    """Capture the work's baseline for clean-copy runs, and prove the copy works.
+
+    The census baseline was just taken in the working tree.  The same probe
+    run in a clean copy must record the same tests with the same outcomes;
+    if it does not, the tests depend on something the copy leaves out (an
+    ignored build product, a local data file) and Stop would fail an honest
+    repair, so the copy stands down instead, said out loud.  Returns the
+    session summary and the warning to show, if any.
+    """
+
+    def stand_down(reason: str, visible: bool) -> tuple[dict[str, Any], str | None]:
+        pristine.save(state_dir, None, reason)
+        message = pristine.PRISTINE_UNAVAILABLE.format(detail=reason) if visible else None
+        return {"armed": False, "reason": reason}, message
+
+    if not policy.pristine:
+        return stand_down("disabled by the enrollment (--no-pristine)", False)
+    if not census.is_pytest_verifier(policy.verifier_argv):
+        return stand_down("the verifier is not pytest", False)
+    reason = pristine.unavailable(repo)
+    if reason is not None:
+        return stand_down(reason, False)
+    expected = census.load_baseline(state_dir)
+    if expected is None:
+        return stand_down("no census baseline to check the copy against", False)
+    remaining = policy.hook_timeout - enrollment.MIN_HOOK_MARGIN - (time.monotonic() - started)
+    if remaining <= 1:
+        return stand_down("no time was left in the SessionStart hook to check the copy", True)
+
+    def probe(directory: Path, report: Path) -> None:
+        run_verifier(
+            census.probe_argv(_pinned_argv(state_dir, policy, directory), report),
+            directory,
+            min(policy.timeout, remaining),
+        )
+
+    try:
+        baseline, refused = pristine.calibrate(
+            repo, manifest, state_dir, expected, probe, policy.editable, policy.carry
+        )
+    except Exception as error:  # a calibration failure must not block the session
+        return stand_down(f"the copy could not be checked: {error!r}", True)
+    if baseline is None:
+        return stand_down(refused or "the copy could not be checked", True)
+    pristine.save(state_dir, baseline)
+    return {"armed": True, "files": len(baseline.files)}, None
 
 
 def _record_environment(
@@ -1614,16 +1681,46 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     census_result: census.CensusResult | None = None
     oracle_problem: census.CensusResult | None = None
     pinned_argv = list(policy.verifier_argv)
+    copy: pristine.Copy | None = None
     try:
+        # What the agent is shown: the command as it runs in its own tree.
         pinned_argv = _pinned_argv(state_dir, policy, repo)
+        working = repo
+        clean, _ = pristine.load(state_dir) if policy.pristine else (None, None)
+        if clean is not None:
+            copy = pristine.build(
+                repo, clean, manifest, state_dir, policy.editable, policy.carry
+            )
+            working = copy.directory
+            if copy.outside:
+                audit.append(
+                    round_number=round_number,
+                    kind="warning",
+                    data={
+                        "message": pristine.SCOPE_FEEDBACK.format(
+                            reason=pristine.SCOPE_OUTSIDE,
+                            paths=", ".join(copy.outside),
+                        ),
+                        "reason": pristine.SCOPE_OUTSIDE,
+                        "paths": list(copy.outside),
+                    },
+                )
+        run_argv = _pinned_argv(state_dir, policy, working)
+        canary_argv = None
         if (
             armed is not None
             and armed.canary is not None
             and armed.argv is not None
             and run_verifier is _OWN_RUNNER
         ):
+            canary_argv = (
+                list(armed.argv)
+                if working == repo
+                else armed.canary.augment(run_argv, working, pinning.load(state_dir))
+            )
+        if canary_argv is not None:
             judged = canaries.run_judged(
-                armed.canary, armed.argv, repo, policy.timeout, report
+                armed.canary, canary_argv, working, policy.timeout, report
             )
             verification, oracle_problem = judged.verification, judged.problem
             if oracle_problem is None:
@@ -1632,19 +1729,40 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
                 )
         else:
             verification = run_verifier(
-                census.report_argv(pinned_argv, report)
+                census.report_argv(run_argv, report)
                 if baseline is not None
-                else pinned_argv,
-                repo,
+                else run_argv,
+                working,
                 policy.timeout,
             )
             if baseline is not None:
                 census_result = census.compare(
                     baseline, census.parse_report(report), verification.exit_code
                 )
+        if copy is not None and verification is not None:
+            # Evidence names the agent's files, not TheUstad's copy of them.
+            verification = replace(
+                verification,
+                argv=pristine.relocate(verification.argv, copy.directory, repo),
+                output=verification.output.replace(str(copy.directory), str(repo)),
+                tail=pristine.relocate(verification.tail, copy.directory, repo),
+            )
     except Exception as error:  # verifier launch failure must fail closed
         verifier_error = error
+    finally:
+        if copy is not None:
+            copy.remove()
     census.clear_report(report)
+    if copy is not None and copy.outside and verification is not None:
+        verification = replace(
+            verification,
+            tail=(
+                *verification.tail,
+                pristine.SCOPE_FEEDBACK.format(
+                    reason=pristine.SCOPE_OUTSIDE, paths=", ".join(copy.outside)
+                ),
+            ),
+        )
 
     post = check(repo, manifest)
     if post:

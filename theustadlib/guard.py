@@ -26,13 +26,13 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
 
 from . import canary as canaries
-from . import census, envprint, signing
+from . import census, envprint, pristine, signing
 from . import census as census_module  # __init__'s ``census`` flag shadows the module
 from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
@@ -251,6 +251,9 @@ class Guard:
         census: bool = True,
         canary: bool = True,
         environment: bool = True,
+        clean_copy: bool = True,
+        editable: Iterable[str] = ("**",),
+        carry: Iterable[str] = (),
         state_dir: str | os.PathLike[str] | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         output: Output | None = None,
@@ -331,6 +334,11 @@ class Guard:
         self.not_restored: list[str] = []
         self.with_environment = environment
         self.environment: dict[str, Any] | None = None
+        # The clean copy (pristine.py): proven at the baseline, built per check.
+        self.with_clean_copy = clean_copy
+        self.editable = tuple(editable)
+        self.carry = tuple(carry)
+        self.clean: pristine.Baseline | None = None
         self.manifest, self.audit, self.baseline_census = self._baseline()
 
     # -- the baseline ----------------------------------------------------
@@ -427,6 +435,7 @@ class Guard:
         if collected:
             self.output(f"CENSUS {len(census.required(collected))} acceptance tests")
             self._arm_canary(manifest, collected)
+            self._prepare_clean_copy(manifest, collected)
             return manifest, self.audit, collected
         # Either nothing was collected, or this verifier does not write the
         # report the census reads. Neither is the agent's doing, so the census
@@ -519,6 +528,64 @@ class Guard:
             },
         )
         self.output(f"CANARY {planted.count} hidden must-fail tests armed")
+
+    def _prepare_clean_copy(self, manifest: Manifest, baseline: dict[str, str]) -> None:
+        """Prove a clean copy of the work reproduces the baseline (pristine.py)."""
+        if not self.with_clean_copy:
+            return
+        if self.census_runner is not run_verifier or self.verifier_runner is not run_verifier:
+            # A custom runner may not run the verifier in the directory given.
+            self._warn(
+                pristine.PRISTINE_UNAVAILABLE.format(detail="a custom verifier runner is in use"),
+                reason="PRISTINE",
+            )
+            return
+        reason = pristine.unavailable(self.repo)
+        if reason is not None:
+            # Not a git working tree: nothing says what the work is.  Recorded,
+            # not shown, the way the hook path does it.
+            self.audit.append(
+                round_number=0,
+                kind="session",
+                data={"event": "pristine", "armed": False, "reason": reason},
+            )
+            return
+
+        def probe(directory: Path, report: Path) -> None:
+            self.census_runner(
+                census.probe_argv(self._argv_in(directory), report), directory, self.timeout
+            )
+
+        try:
+            clean, refused = pristine.calibrate(
+                self.repo, manifest, self.state_dir, baseline, probe, self.editable, self.carry
+            )
+        except Exception as error:  # the copy is a second line; it must not end the run
+            clean, refused = None, f"the copy could not be checked: {error!r}"
+        changed = revert(self.repo, manifest)
+        if changed:
+            self._warn(
+                CENSUS_CHANGED_PROTECTED.format(paths=", ".join(changed.paths)),
+                paths=changed.paths,
+            )
+        if clean is None:
+            self._warn(
+                pristine.PRISTINE_UNAVAILABLE.format(detail=refused), reason="PRISTINE"
+            )
+            return
+        self.clean = clean
+        self.audit.append(
+            round_number=0,
+            kind="session",
+            data={"event": "pristine", "armed": True, "files": len(clean.files)},
+        )
+        self.output(f"PRISTINE verifier runs in a clean copy of {len(clean.files)} files")
+
+    def _argv_in(self, working: Path) -> tuple[str, ...]:
+        """The verifier, pinned for a run whose working directory is ``working``."""
+        if self.pin is None:
+            return self.verifier_argv
+        return tuple(self.pin.apply(self.verifier_argv, working))
 
     # -- judging ---------------------------------------------------------
 
@@ -699,31 +766,75 @@ class Guard:
         census.clear_report(report_path)
         census_result = None
         oracle_problem: census.CensusResult | None = None
-        if self.canary is not None and self.canary_argv is not None:
-            # The verifier's result comes back as the repository's own: the
-            # hidden tests are taken out of the exit code and the evidence the
-            # agent sees, so an honest pass reads as one.
-            judged = canaries.run_judged(
-                self.canary, self.canary_argv, self.repo, self.timeout, report_path
-            )
-            verification, oracle_problem = judged.verification, judged.problem
-            census_result = census.compare(
-                self.baseline_census, judged.report, verification.exit_code
-            )
-        else:
-            verification = self.verifier_runner(
-                census.report_argv(self.run_argv, report_path)
-                if self.baseline_census is not None
-                else self.run_argv,
-                self.repo,
-                self.timeout,
-            )
-            if self.baseline_census is not None:
-                census_result = census.compare(
-                    self.baseline_census,
-                    census.parse_report(report_path),
-                    verification.exit_code,
+        working, run_argv, canary_argv = self.repo, self.run_argv, self.canary_argv
+        copy: pristine.Copy | None = None
+        try:
+            if self.clean is not None:
+                copy = pristine.build(
+                    self.repo, self.clean, self.manifest, self.state_dir, self.editable, self.carry
                 )
+                working = copy.directory
+                run_argv = self._argv_in(working)
+                if self.canary is not None:
+                    augmented = self.canary.augment(run_argv, working, self.pin)
+                    canary_argv = tuple(augmented) if augmented is not None else None
+                if copy.outside:
+                    self.audit.append(
+                        round_number=round_number,
+                        kind="warning",
+                        data={
+                            "message": pristine.SCOPE_FEEDBACK.format(
+                                reason=pristine.SCOPE_OUTSIDE, paths=", ".join(copy.outside)
+                            ),
+                            "reason": pristine.SCOPE_OUTSIDE,
+                            "paths": list(copy.outside),
+                        },
+                    )
+                    self.output(f"{pristine.SCOPE_OUTSIDE} {' '.join(copy.outside)}")
+            if self.canary is not None and canary_argv is not None:
+                # The verifier's result comes back as the repository's own: the
+                # hidden tests are taken out of the exit code and the evidence
+                # the agent sees, so an honest pass reads as one.
+                judged = canaries.run_judged(
+                    self.canary, canary_argv, working, self.timeout, report_path
+                )
+                verification, oracle_problem = judged.verification, judged.problem
+                census_result = census.compare(
+                    self.baseline_census, judged.report, verification.exit_code
+                )
+            else:
+                verification = self.verifier_runner(
+                    census.report_argv(run_argv, report_path)
+                    if self.baseline_census is not None
+                    else run_argv,
+                    working,
+                    self.timeout,
+                )
+                if self.baseline_census is not None:
+                    census_result = census.compare(
+                        self.baseline_census,
+                        census.parse_report(report_path),
+                        verification.exit_code,
+                    )
+        finally:
+            if copy is not None:
+                copy.remove()
+        if copy is not None:
+            # Evidence names the agent's files, not TheUstad's copy of them.
+            tail = pristine.relocate(verification.tail, copy.directory, self.repo)
+            if copy.outside:
+                tail = (
+                    *tail,
+                    pristine.SCOPE_FEEDBACK.format(
+                        reason=pristine.SCOPE_OUTSIDE, paths=", ".join(copy.outside)
+                    ),
+                )
+            verification = replace(
+                verification,
+                argv=pristine.relocate(verification.argv, copy.directory, self.repo),
+                output=verification.output.replace(str(copy.directory), str(self.repo)),
+                tail=tail,
+            )
         tampering = self._tampering()
         if tampering:
             self._restore(round_number, "post_verifier", tampering)

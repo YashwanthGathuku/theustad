@@ -121,6 +121,9 @@ class TheUstadRunner:
         timeout: float,
         with_census: bool = True,
         with_canary: bool = True,
+        with_clean_copy: bool = True,
+        editable: Iterable[str] = ("**",),
+        carry: Iterable[str] = (),
         verifier_runner: VerifierRunner = run_verifier,
         census_runner: VerifierRunner | None = None,
         claim_finder: ClaimFinder = find_claims,
@@ -149,6 +152,9 @@ class TheUstadRunner:
         self.timeout = timeout
         self.with_census = with_census
         self.with_canary = with_canary
+        self.with_clean_copy = with_clean_copy
+        self.editable = tuple(editable)
+        self.carry = tuple(carry)
         self.verifier_runner = verifier_runner
         # The census probe is TheUstad's own measurement, never the acceptance
         # oracle, so it is kept off the verifier hook: "the verifier ran once,
@@ -190,6 +196,9 @@ class TheUstadRunner:
             timeout=self.timeout,
             census=self.with_census,
             canary=self.with_canary,
+            clean_copy=self.with_clean_copy,
+            editable=self.editable,
+            carry=self.carry,
             state_dir=self.state_dir,
             log_dir=self.log_dir,
             output=self.output,
@@ -404,6 +413,26 @@ def build_parser() -> argparse.ArgumentParser:
             "rewritten test report (one extra verifier run at baseline)"
         ),
     )
+    parser.add_argument(
+        "--no-pristine",
+        action="store_true",
+        help="verify in the working tree instead of a clean copy of the work",
+    )
+    parser.add_argument(
+        "--editable",
+        action="append",
+        metavar="PATTERN",
+        help=(
+            "limit which changes reach the verified copy (repeatable); others "
+            "are reported as SCOPE_OUTSIDE and not applied. Default: all"
+        ),
+    )
+    parser.add_argument(
+        "--carry",
+        action="append",
+        metavar="PATTERN",
+        help="an ignored file the tests need, copied into the clean copy (repeatable)",
+    )
     return parser
 
 
@@ -470,6 +499,26 @@ def build_hook_parser() -> argparse.ArgumentParser:
         "--max-blocks", type=_positive_integer, default=5, metavar="N"
     )
     enroll_parser.add_argument("--require-claim", action="store_true")
+    enroll_parser.add_argument(
+        "--no-pristine",
+        action="store_true",
+        help="verify in the working tree instead of a clean copy of the work",
+    )
+    enroll_parser.add_argument(
+        "--editable",
+        action="append",
+        metavar="PATTERN",
+        help=(
+            "limit which changes reach the verified copy (repeatable); others "
+            "are reported as SCOPE_OUTSIDE and not applied. Default: all"
+        ),
+    )
+    enroll_parser.add_argument(
+        "--carry",
+        action="append",
+        metavar="PATTERN",
+        help="an ignored file the tests need, copied into the clean copy (repeatable)",
+    )
     enroll_parser.add_argument(
         "--strict",
         action="store_true",
@@ -1094,6 +1143,9 @@ def _enroll(args: argparse.Namespace) -> int:
         require_claim=args.require_claim,
         census=not args.no_census,
         strict=args.strict,
+        pristine=not args.no_pristine,
+        editable=tuple(args.editable or ("**",)),
+        carry=tuple(args.carry or ()),
         hook_timeout=hook_timeout,
     )
     policy_path = enrollment.save_policy(policy)
@@ -1174,6 +1226,11 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(f"REQUIRE_CLAIM {str(policy.require_claim).lower()}")
     _console_output(f"CENSUS {str(policy.census).lower()}")
     _console_output(f"STRICT {str(policy.strict).lower()}")
+    _console_output(f"PRISTINE {str(policy.pristine).lower()}")
+    if tuple(policy.editable) != ("**",):
+        _console_output(f"EDITABLE {' '.join(policy.editable)}")
+    if policy.carry:
+        _console_output(f"CARRY {' '.join(policy.carry)}")
     _console_output(f"AUDIT_CHAINS {len(audits)}")
     _console_output(_last_verdict_line(repo))
     _report_signing(repo, create=False)
@@ -1580,6 +1637,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=args.timeout,
             with_census=not args.no_census,
             with_canary=not getattr(args, "no_canary", False),
+            with_clean_copy=not getattr(args, "no_pristine", False),
+            editable=tuple(getattr(args, "editable", None) or ("**",)),
+            carry=tuple(getattr(args, "carry", None) or ()),
         )
         return runner.run().exit_code
     except Exception as error:
