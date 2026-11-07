@@ -20,7 +20,7 @@ Mostly done, Partial or Not done.
 | F11: owner amendment | Not done | `theustad.py amend`, owner at a terminal only | `hookadapter.amend_session`, `tests/test_amend.py` |
 | F12: ship | Partial | `SECURITY.md`, `CHANGELOG.md`, version 1.1.0, `--version`, README | `tests/test_version.py` |
 
-Test suite: 1,232 passed, 29 skipped (Linux, Python 3.13), up from 1,120 on `all-fixes`; 112 new tests.
+Test suite: 1,246 passed, 28 skipped (Linux, Python 3.13), up from 1,120 on `all-fixes`. CI passes on Ubuntu (3.10, 3.13), macOS and Windows.
 
 ## How each gap worked, and what closes it
 
