@@ -83,6 +83,19 @@ def test_a_capture_is_redacted_and_lets_the_host_carry_on(tmp_path):
     assert kept["permission_mode"] == "default"
 
 
+def test_a_session_id_inside_a_path_is_masked_too(tmp_path):
+    payload = {
+        "session_id": "4d1f-secret-session",
+        "hook_event_name": "Stop",
+        "transcript_path": "/var/sessions/4d1f-secret-session.jsonl",
+    }
+
+    assert _capture(tmp_path, "claude", "Stop", payload).returncode == 0
+
+    kept = _written(tmp_path, "claude")["payload"]
+    assert kept["transcript_path"] == f"/var/sessions/{capture.REDACTED_ID}.jsonl"
+
+
 def test_raw_keeps_everything(tmp_path):
     payload = {"session_id": "s", "hook_event_name": "Stop", "last_assistant_message": "hi"}
 

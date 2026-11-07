@@ -227,6 +227,14 @@ def _hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+BYTECODE_CACHE = "__pycache__"
+
+
+def is_bytecode_cache(relative: str) -> bool:
+    """Whether ``relative`` is a ``__pycache__`` directory or inside one."""
+    return BYTECODE_CACHE in relative.split("/")
+
+
 def _scan(
     repo: Path, patterns: tuple[str, ...], held: frozenset[str] = frozenset()
 ) -> dict[str, ManifestEntry]:
@@ -234,6 +242,11 @@ def _scan(
     for relative, path, file_type, path_stat, in_environment in _iter_entries(
         repo, held
     ):
+        if is_bytecode_cache(relative):
+            # Written by any Python that imports a protected test -- the
+            # agent's own test runs included -- and never executed by the
+            # verifier, which runs with an empty cache of its own.
+            continue
         if not _matches(relative, patterns, in_environment):
             continue
 

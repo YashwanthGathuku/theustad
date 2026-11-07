@@ -1,0 +1,18 @@
+{
+  "captured_at": "2026-11-07T04:49:47Z",
+  "event": "SessionStart",
+  "host_version": "2.1.319 (Claude Code)",
+  "note": "Recorded from a real headless Claude Code session (claude -p), redacted by theustad.py capture.",
+  "parsed": true,
+  "payload": {
+    "cwd": "/work/repo",
+    "hook_event_name": "SessionStart",
+    "scratchpad_dir": "/tmp/claude-1000/-work-repo/redacted-session-id/scratchpad",
+    "session_id": "redacted-session-id",
+    "source": "startup",
+    "transcript_path": "~/.claude/projects/-work-repo/redacted-session-id.jsonl"
+  },
+  "redacted": true,
+  "theustad_version": "1.1.0",
+  "vendor": "claude"
+}

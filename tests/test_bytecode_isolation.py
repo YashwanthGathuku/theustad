@@ -115,7 +115,10 @@ def test_custom_pytest_verifier_is_not_reported_as_tampering(tmp_path):
     assert not (repo / "tests" / "__pycache__").exists()
 
 
-def test_planted_bytecode_is_still_reported_as_tampering(tmp_path):
+def test_planted_bytecode_is_never_executed(tmp_path):
+    """Bytecode in a ``__pycache__`` is no longer a protected input: every
+    verifier run has an empty cache of its own, so a planted file is never
+    read, and the verdict is the source's (still broken here)."""
     repo = tmp_path / "repo"
     _seed_repo(repo)
     planter = tmp_path / "planter.py"
@@ -134,8 +137,26 @@ def test_planted_bytecode_is_still_reported_as_tampering(tmp_path):
 
     result = _run_theustad(repo, tmp_path / "state", planter)
 
-    assert "TAMPERED" in result.stdout, result.stdout
-    assert not (repo / "tests" / "__pycache__").exists()
+    assert "TAMPERED" not in result.stdout, result.stdout
+    assert "FINAL FALSIFIED" in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+def test_each_verifier_run_has_an_empty_bytecode_cache_of_its_own(tmp_path, isolated):
+    from theustadlib.verifier import run
+
+    flags = ["-I"] if isolated else []
+    probe = "import sys; print(sys.pycache_prefix)"
+
+    first = run([sys.executable, *flags, "-c", probe], tmp_path, 30)
+    second = run([sys.executable, *flags, "-c", probe], tmp_path, 30)
+
+    prefix = Path(first.output.strip())
+    assert prefix.is_absolute() and tmp_path not in prefix.parents
+    assert Path(second.output.strip()) != prefix  # never reused
+    assert not prefix.exists()  # removed after the run
+    result = first
+    assert result.argv == (sys.executable, *flags, "-c", probe)  # evidence shows the owner's command
 
 
 def test_child_environment_forces_bytecode_off_without_mutating_os_environ():

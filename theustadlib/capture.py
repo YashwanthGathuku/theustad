@@ -71,10 +71,29 @@ def _home_paths(value: str, home: str) -> str:
     return value
 
 
-def redact(value: Any, home: str | None = None) -> Any:
-    """``value`` with free text, identifiers and the home directory masked."""
+def _identifiers(value: Any) -> set[str]:
+    found: set[str] = set()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in IDENTIFIERS and isinstance(item, str) and item:
+                found.add(item)
+            found |= _identifiers(item)
+    elif isinstance(value, list):
+        for item in value:
+            found |= _identifiers(item)
+    return found
+
+
+def redact(value: Any, home: str | None = None, ids: set[str] | None = None) -> Any:
+    """``value`` with free text, identifiers and the home directory masked.
+
+    A session id also turns up inside paths (the transcript is named after
+    it), so every occurrence is masked, not only the field itself.
+    """
     if home is None:
         home = os.environ.get("HOME") or str(Path.home())
+    if ids is None:
+        ids = _identifiers(value)
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
@@ -83,11 +102,13 @@ def redact(value: Any, home: str | None = None) -> Any:
             elif key in IDENTIFIERS and isinstance(item, str) and item:
                 result[key] = REDACTED_ID
             else:
-                result[key] = redact(item, home)
+                result[key] = redact(item, home, ids)
         return result
     if isinstance(value, list):
-        return [redact(item, home) for item in value]
+        return [redact(item, home, ids) for item in value]
     if isinstance(value, str):
+        for identifier in ids:
+            value = value.replace(identifier, REDACTED_ID)
         return _home_paths(value, home)
     return value
 

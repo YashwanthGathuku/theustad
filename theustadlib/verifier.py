@@ -5,6 +5,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePath
@@ -592,6 +593,24 @@ def _terminate_process_group(
             process.wait(timeout=grace)
 
 
+PYCACHE_PREFIX_VARIABLE = "PYTHONPYCACHEPREFIX"
+
+
+def with_fresh_bytecode(argv: Sequence[str], prefix: str) -> list[str]:
+    """``argv`` with Python told to keep bytecode under ``prefix`` only.
+
+    ``PYTHONPYCACHEPREFIX`` reaches every Python the run starts unless it is
+    isolated (``-I``/``-E``), so where the command itself is an interpreter
+    the same prefix is passed as ``-X pycache_prefix``, which isolated mode
+    honours.  A launcher-wrapped interpreter is left to the variable: which
+    of a launcher's operands is the interpreter is not always knowable.
+    """
+    command = list(argv)
+    if command and interpreter_index(command) == 0:
+        return [command[0], "-X", f"{_PYCACHE_PREFIX}{prefix}", *command[1:]]
+    return command
+
+
 def run(
     argv: Sequence[str] | None,
     repo: str | os.PathLike[str],
@@ -614,29 +633,36 @@ def run(
     environment = child_environment()
     if extra_env:
         environment.update(extra_env)
-    process = subprocess.Popen(
-        command,
-        cwd=Path(repo),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        shell=False,
-        start_new_session=os.name == "posix",
-        env=environment,
-        pass_fds=tuple(pass_fds),
-    )
-
     timed_out = False
-    try:
-        output, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _terminate_process_group(process)
-        output, _ = process.communicate()
-    else:
-        _terminate_process_group(process)
+    # Every run gets a bytecode cache of its own, empty and outside the
+    # repository, so no bytecode already on disk is ever executed: not a
+    # stale cache beside a source the agent changed, not one planted beside
+    # a protected test (pytest reads its cached rewrites even under -B).
+    with tempfile.TemporaryDirectory(
+        prefix="theustad-bytecode-", ignore_cleanup_errors=True
+    ) as fresh:
+        environment[PYCACHE_PREFIX_VARIABLE] = fresh
+        process = subprocess.Popen(
+            with_fresh_bytecode(command, fresh),
+            cwd=Path(repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            start_new_session=os.name == "posix",
+            env=environment,
+            pass_fds=tuple(pass_fds),
+        )
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_process_group(process)
+            output, _ = process.communicate()
+        else:
+            _terminate_process_group(process)
 
     output = output or ""
     if timed_out:

@@ -23,11 +23,13 @@ SessionStart records, and Stop compares before verifying:
   extension file under each search-path directory, grouped by top-level
   module, so an edit to any installed or standard-library module shows.
 
-Not covered, and said so: bytecode in ``__pycache__`` is skipped, because an
-honest interpreter writes it on first import in environments installed
-without compilation, and nothing here can tell that write from a planted
-one; and code outside the search path (a shared library the interpreter
-loads, a binary the tests spawn) is out of reach.  The probe that finds the
+Bytecode in ``__pycache__`` is skipped, because an honest interpreter writes
+it on first import in environments installed without compilation, and
+nothing here can tell that write from a planted one.  It does not need to:
+every verifier run TheUstad starts gets an empty bytecode cache of its own
+(``verifier.with_fresh_bytecode``), so cached bytecode on disk is never
+executed.  Not covered, and said so: code outside the search path (a shared
+library the interpreter loads, a binary the tests spawn) is out of reach.  The probe that finds the
 search path runs the interpreter with ``-S -I``, so no start-up hook
 executes inside TheUstad's own check.
 """

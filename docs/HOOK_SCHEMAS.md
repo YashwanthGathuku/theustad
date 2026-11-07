@@ -2,8 +2,26 @@
 
 Last checked against the official Claude Code hooks reference on 2026-08-04;
 the hook `timeout` section below was checked on 2026-09-18.
-These are documentation-derived fixtures, not a claim that a local Claude Code
-binary has been exercised.
+
+**Claude Code live capture, 2026-11-07.** Two headless sessions of Claude
+Code 2.1.319 (`claude -p`) ran on a throwaway repository with TheUstad's
+hooks and the `capture` hook installed. The redacted payloads are committed
+in `tests/fixtures/hooks/claude/captured/` and replayed by
+`tests/test_host_conformance.py`. What they showed:
+
+- `SessionStart` carries `session_id`, `transcript_path`, `cwd`,
+  `hook_event_name`, `source` and `scratchpad_dir`; no `permission_mode` and
+  no `model`.
+- `Stop` adds `stop_hook_active`, `last_assistant_message`,
+  `permission_mode`, `prompt_id`, `effort`, `background_tasks` and
+  `session_crons`. A blocked stop fires again with `stop_hook_active: true`
+  and the same `prompt_id`.
+- Exit 2 with the reason on stderr sends the agent back, as documented.
+- Two problems the documentation-derived fixtures could not show, both now
+  fixed: an agent that runs the tests itself writes `tests/__pycache__`,
+  which was reported as `TAMPERED`; and with TheUstad's plugin and a
+  settings copy installed, both copies judged the same stop in parallel and
+  broke the audit chain.
 
 Official source: <https://code.claude.com/docs/en/hooks>
 

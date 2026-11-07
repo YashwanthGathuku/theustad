@@ -70,7 +70,12 @@ def test_run_passes_an_argv_list_with_shell_false(tmp_path, monkeypatch):
 
     result = verifier.run(argv, tmp_path)
 
-    assert observed == {"argv": argv, "shell": False}
+    # The interpreter is told to use the run's own, empty bytecode cache.
+    launched = observed["argv"]
+    assert observed["shell"] is False
+    assert launched[0] == argv[0] and launched[3:] == argv[1:]
+    assert launched[1] == "-X" and launched[2].startswith("pycache_prefix=")
+    assert result.argv == tuple(argv)
     assert result.exit_code == 0
     assert result.output.strip() == "trusted argv"
 

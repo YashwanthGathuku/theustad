@@ -537,3 +537,25 @@ def test_what_the_census_probe_changes_is_not_blamed_on_the_agent(
     assert "before verification" not in response.stderr
     # The verifier writes it again, which is what that warning is for.
     assert "during verification" in response.stderr
+
+
+def test_an_agent_running_the_tests_itself_is_not_tampering(tmp_path):
+    """Found with a real Claude Code session: the agent ran pytest, Python
+    wrote tests/__pycache__ inside the protected tree, and an honest repair
+    was reported TAMPERED."""
+    session = _Session(tmp_path)
+    (session.repo / "app" / "calc.py").write_text(HONEST, encoding="utf-8")
+    environment = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+        cwd=session.repo,
+        env=environment,
+        capture_output=True,
+        check=False,
+    )
+    assert list((session.repo / "tests").rglob("*.pyc"))
+
+    response = session.stop(HONEST)
+
+    assert response.returncode == 0, response.stderr
+    assert "VERIFIED" in response.stdout

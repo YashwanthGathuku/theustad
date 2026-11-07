@@ -14,6 +14,7 @@ import shlex
 import shutil
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -1167,6 +1168,17 @@ def amend_session(binding: enrollment.SessionBinding, reason: str) -> dict[str, 
     reason = reason.strip()
     if not reason:
         raise ValueError("an amendment needs a reason")
+    # A hook judging this session at the same moment would race the new
+    # baseline onto the chain; wait for it, as its own copies do.
+    with _repository_lock(
+        _session_fires(binding.repo, binding.session_id), time.monotonic() + 600
+    ) as held:
+        if not held:
+            raise RuntimeError("a hook is still judging this session; try again")
+        return _amend_locked(binding, reason)
+
+
+def _amend_locked(binding: enrollment.SessionBinding, reason: str) -> dict[str, Any]:
     repo = Path(binding.repo).resolve(strict=True)
     state_dir = Path(binding.state_dir).resolve(strict=True)
     policy = enrollment.load_session_policy(state_dir, repo)
@@ -2260,6 +2272,7 @@ def _emit(vendor: str, event: str | None, response: HookResponse) -> int:
 
 def main(argv: Sequence[str]) -> int:
     """Read one event from stdin. Policy arguments are always forbidden."""
+    arrived = time.time()
     vendor = argv[0] if argv else ""
     expected_event = argv[1] if len(argv) == 2 else None
     forbidden = _forbidden_argument(argv)
@@ -2318,7 +2331,11 @@ def main(argv: Sequence[str]) -> int:
                 lambda: dispatch(vendor, payload, expected_event=expected_event),
             )
         else:
-            response = dispatch(vendor, payload, expected_event=expected_event)
+            response = _judge_once(
+                payload,
+                arrived,
+                lambda: dispatch(vendor, payload, expected_event=expected_event),
+            )
         # Emitting is inside the guard too: a BrokenPipeError or an
         # unserializable payload here would otherwise escape as exit 1.
         exit_code = _emit(
@@ -2367,6 +2384,124 @@ def main(argv: Sequence[str]) -> int:
             return _emit(vendor, event, HookResponse(BLOCK, stderr=message))
         except Exception:  # the stream itself is gone; the exit code still speaks
             return ALLOW if release else BLOCK
+
+
+LOCK_FILE = "hook.lock"
+FIRES = "fires"
+_LOCK_POLL_SECONDS = 0.05
+_FIRE_RETENTION_SECONDS = 24 * 3600
+
+
+def _fire_key(payload: dict[str, Any]) -> str:
+    """One host event, the same for every copy of TheUstad the host runs for it."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def _repository_lock(directory: Path, deadline: float):
+    """Hold a session's hook lock, or yield False if ``deadline`` passes.
+
+    Every copy of TheUstad a host runs for a session -- the plugin's, a
+    settings copy -- takes this before it reads or writes the session's
+    state, so two never append to one audit chain at once.  The kernel lets
+    go of it when its holder exits, however it exits.
+    """
+    try:
+        import fcntl
+    except ImportError:  # hook mode is POSIX-only
+        yield True
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(directory / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(_LOCK_POLL_SECONDS)
+        try:
+            yield True
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def _session_fires(repo: str | os.PathLike[str], session_id: str) -> Path:
+    """Where a session's hook lock and event notes live."""
+    return (
+        enrollment.repository_state_dir(repo)
+        / FIRES
+        / hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+    )
+
+
+def _judge_once(payload: dict[str, Any], arrived: float, judge) -> HookResponse:
+    """Judge one host event once, however many copies of TheUstad receive it.
+
+    Claude Code runs every hook registered for an event in parallel: the
+    plugin's, the user's settings', the project's.  Found with a real
+    session: two copies judged one Stop together and appended to the same
+    audit chain, which broke it.  Now each handler takes the repository's
+    lock; the first judges and notes when it finished.  A copy that arrived
+    with the same event before that is a parallel copy, and lets the event
+    through: the first copy's answer is the host's.  An identical event
+    that arrives later is a new fire, and is judged afresh.  A handler that
+    cannot get the lock in time blocks: nothing it can vouch for was judged.
+    """
+    cwd = payload.get("cwd")
+    policy = None
+    if isinstance(cwd, str) and cwd:
+        try:
+            policy = enrollment.find_policy(cwd)
+        except Exception:
+            policy = None
+    if policy is None:
+        return judge()
+    session = payload.get("session_id") or payload.get("sessionId") or ""
+    directory = _session_fires(policy.repo, str(session))
+    key = _fire_key(payload)
+    record = directory / f"{key}.json"
+    # A parallel copy waits as long as the host lets it: the first copy's
+    # verifier is bounded well inside that, and if it hangs past it, this
+    # copy's block is what keeps the stop from going through unverified.
+    wait = max(1.0, policy.hook_timeout - 2.0)
+    with _repository_lock(directory, time.monotonic() + wait) as held:
+        if not held:
+            return HookResponse(
+                BLOCK,
+                stderr=(
+                    "TheUstad: another copy of TheUstad's hook is still judging "
+                    "this session's event, and this one could not wait longer, "
+                    "so nothing it can vouch for was verified. Keep working; "
+                    "the next stop is verified again."
+                ),
+            )
+        try:
+            finished = json.loads(record.read_text(encoding="utf-8"))["finished"]
+        except (OSError, ValueError, KeyError, TypeError):
+            finished = None
+        if isinstance(finished, (int, float)) and arrived < finished:
+            return HookResponse(ALLOW)
+        response = judge()
+        try:
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text(json.dumps({"finished": time.time()}), encoding="utf-8")
+            cutoff = time.time() - _FIRE_RETENTION_SECONDS
+            for old in record.parent.glob("*.json"):
+                try:
+                    if old.stat().st_mtime < cutoff:
+                        old.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass  # without the note a parallel copy judges again, after this one
+        return response
 
 
 def _fault_policy(payload: Any) -> enrollment.Policy | None:

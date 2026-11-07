@@ -99,6 +99,10 @@ def listing(repo: Path) -> list[str]:
         if not item:
             continue
         relative = os.fsdecode(item)
+        # Bytecode caches are never part of the work: the verifier compiles
+        # the copy's sources itself.
+        if "__pycache__" in relative.split("/"):
+            continue
         if os.path.lexists(repo / relative):
             paths.append(relative)
     return sorted(set(paths))
