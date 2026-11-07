@@ -13,7 +13,7 @@
       "skills": [
         "./claude-code/skills/"
       ],
-      "license": "LicenseRef-Proprietary"
+      "license": "PolyForm-Noncommercial-1.0.0"
     }
   ]
 }

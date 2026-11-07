@@ -16,12 +16,17 @@ yet.
 
 ## 1. Install the hooks (choose one)
 
-TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access.
-
 ### Option A: the Claude Code plugin
 
-Install it with the commands that come with your beta access; it installs
-as `theustad@theustad`.
+```bash
+claude plugin marketplace add YashwanthGathuku/theustad
+claude plugin install theustad@theustad
+```
+
+Inside Claude Code the same steps are `/plugin marketplace add
+YashwanthGathuku/theustad` and `/plugin install theustad@theustad`. The plugin
+tracks the repository; to stay on one reviewed commit, add the marketplace as
+`YashwanthGathuku/theustad@<commit>`.
 
 The plugin adds the two hooks and one read-only skill, `/theustad:status`.
 Its hooks run the first `python3` on your `PATH` that lies outside the
@@ -31,10 +36,10 @@ agent's to replace, so it is passed over; one that links to a Python outside
 is followed, and that Python runs instead. With none outside, every Stop is
 blocked with a message saying so.
 
-### Option B: settings hooks from your beta install
+### Option B: settings hooks from a clone
 
 ```bash
-# ~/theustad is your TheUstad beta install; its instructions come with beta access
+git clone https://github.com/YashwanthGathuku/theustad.git ~/theustad
 python3 ~/theustad/theustad.py install-hooks
 ```
 
@@ -49,8 +54,8 @@ python3 ~/theustad/theustad.py install-hooks
 `uninstall-hooks` removes only TheUstad's handlers. `--dry-run` prints the
 result without writing it.
 
-The handlers use the absolute path of the interpreter and of this install, so
-keep the install where it is. If you move it, run `install-hooks` again from
+The handlers use the absolute path of the interpreter and of this clone, so
+keep the clone where it is. If you move it, run `install-hooks` again from
 the new location. They run Python with `-E -s`, so `PYTHONPATH` and the
 other `PYTHON*` variables, which could point into the repository, decide
 nothing TheUstad imports. A handler installed before that is reported as

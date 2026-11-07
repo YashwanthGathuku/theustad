@@ -41,9 +41,12 @@ def test_manifest_identifies_theustad_and_only_bundles_skills():
     manifest = load_manifest()
 
     assert manifest["name"] == "theustad"
-    assert re.fullmatch(r"1\.0\.0\+codex\.[a-z0-9-]+", manifest["version"])
+    from theustadlib import __version__
+
+    # The package's version, plus a build stamp that makes Codex reload it.
+    assert re.fullmatch(re.escape(__version__) + r"\+codex\.[a-z0-9-]+", manifest["version"])
     assert manifest["skills"] == "./skills/"
-    assert manifest["license"] == "LicenseRef-Proprietary"
+    assert manifest["license"] == "PolyForm-Noncommercial-1.0.0"
     assert {"hooks", "mcpServers", "apps"}.isdisjoint(manifest)
 
 
@@ -114,26 +117,36 @@ def test_notice_identifies_theustad_and_preserves_required_attribution():
     for required in (
         "TheUstad 1.0 - originally developed by Yashwanth Gathuku",
         "https://github.com/YashwanthGathuku/theustad",
-        "Copyright (c) 2026 Yashwanth Gathuku. All rights reserved.",
-        "proprietary and confidential",
-        "beta terms",
+        "Required Notice: Copyright (c) 2026 Yashwanth Gathuku",
+        "PolyForm Noncommercial License 1.0.0",
+        "commercial license from the author",
     ):
         assert required in notice
-    assert "MIT License" not in notice
-    assert "GNU AGPLv3" not in notice
-    assert "section 13" not in notice
+    for retired in ("MIT License", "GNU AGPLv3", "section 13", "proprietary", "beta terms"):
+        assert retired not in notice
 
 
-def test_license_is_proprietary_notice():
+# SHA-256 of the PolyForm Noncommercial License 1.0.0 as published by the
+# PolyForm Project (polyformproject/polyform-licenses, tag 1.0.0).
+POLYFORM_NONCOMMERCIAL_SHA256 = (
+    "c0ea4a896d2c8c394b29f9427589996db826cd501c512279ff0ed3ef48fabbe5"
+)
+
+
+def test_license_is_the_unmodified_polyform_noncommercial_text():
+    import hashlib
+
     license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+    notice, blank, terms = license_text.split("\n", 2)
 
-    assert "Copyright (c) 2026 Yashwanth Gathuku. All rights reserved." in license_text
-    assert "proprietary and confidential" in license_text
-    assert "separate\nwritten agreement" in license_text
-    assert "beta terms" in license_text
-    assert "MIT License" not in license_text
-    assert "Permission is hereby granted" not in license_text
-    assert "GNU AFFERO GENERAL PUBLIC LICENSE" not in license_text
+    assert notice == (
+        "Required Notice: Copyright (c) 2026 Yashwanth Gathuku "
+        "(https://github.com/YashwanthGathuku)"
+    )
+    assert blank == ""
+    assert hashlib.sha256(terms.encode("utf-8")).hexdigest() == POLYFORM_NONCOMMERCIAL_SHA256
+    for retired in ("MIT License", "Permission is hereby granted", "GNU AFFERO", "proprietary"):
+        assert retired not in license_text
 
 
 def test_readme_license_section_states_only_the_current_license():
@@ -147,14 +160,14 @@ def test_readme_license_section_states_only_the_current_license():
     """
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    heading = "## Availability"
+    heading = "## License and attribution"
     assert heading in readme
     section = readme.split(heading, 1)[1].split("\n## ", 1)[0]
 
-    assert "closed-source software in private beta" in section
-    assert "theustad-verify" in section
+    assert "[PolyForm Noncommercial License 1.0.0](LICENSE)" in section
+    assert "Commercial use needs a separate license from the author" in section
     assert "TheUstad 1.0 - originally developed by Yashwanth Gathuku" in section
-    for retired in ("AGPL", "Affero", "GNU General Public License", "section 13"):
+    for retired in ("AGPL", "Affero", "GNU General Public License", "section 13", "MIT License", "private beta"):
         assert retired not in section
 
 
@@ -214,7 +227,7 @@ def test_copy_plugin_uses_allowlist_and_excludes_repo_and_cache_content(tmp_path
     assert (destination / "LICENSE").is_file()
     assert (destination / "NOTICE").is_file()
     notice = (destination / "NOTICE").read_text(encoding="utf-8")
-    assert "All rights reserved." in notice
+    assert "Required Notice:" in notice
     assert "MIT License" not in notice
     assert "GNU AGPLv3" not in notice
     assert "originally developed by Yashwanth Gathuku" in notice
@@ -464,7 +477,7 @@ def test_readme_documents_complete_plugin_workflow_and_platform_boundary():
         "Claude Code hook (experimental)",
         "docs/demo/README.md",
         "docs/PLUGIN_GUIDE.md",
-        "theustad-verify",
+        "[PolyForm Noncommercial License 1.0.0](LICENSE)",
     ):
         assert required in readme
 
@@ -485,7 +498,7 @@ def test_readme_leads_with_verified_problem_and_single_core_architecture():
         "allowlisted copy",
         "TheUstad succeeds when completion becomes falsifiable and reproducible",
         "explicit custom verifier",
-        "theustad-verify",
+        "[PolyForm Noncommercial License 1.0.0](LICENSE)",
     ):
         assert required in readme
 
@@ -524,12 +537,12 @@ def test_current_release_evidence_records_plugin_video_and_publication():
     assert "D236FF13EF24A5F1F065F32D1E19158D59AE983C6F0D6C41F993081F62DC1A86" in video_hash
 
 
-def test_every_manifest_and_pyproject_declare_proprietary_license():
+def test_every_manifest_and_pyproject_declare_the_same_license():
     for name in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
                  ".grok-plugin/plugin.json"):
-        assert json.loads((ROOT / name).read_text(encoding="utf-8"))["license"] == "LicenseRef-Proprietary"
+        assert json.loads((ROOT / name).read_text(encoding="utf-8"))["license"] == "PolyForm-Noncommercial-1.0.0"
     market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
-    assert all(p["license"] == "LicenseRef-Proprietary" for p in market["plugins"])
+    assert all(p["license"] == "PolyForm-Noncommercial-1.0.0" for p in market["plugins"])
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'license = "LicenseRef-Proprietary"' in pyproject
+    assert 'license = "PolyForm-Noncommercial-1.0.0"' in pyproject
     assert "MIT" not in pyproject

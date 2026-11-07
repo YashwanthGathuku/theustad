@@ -20,7 +20,9 @@ environment in the Linux filesystem (`~/...`), not under `/mnt/c`.
 
 ```bash
 mkdir -p ~/code ~/.local/share/theustad
-cd ~/code/theustad   # your TheUstad beta checkout, from your beta access
+cd ~/code
+git clone https://github.com/YashwanthGathuku/theustad.git
+cd theustad
 git switch -c feature/hook-mode-mvp
 ```
 

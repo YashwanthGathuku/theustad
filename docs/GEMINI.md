@@ -17,10 +17,8 @@ recorded from gemini-cli 0.63.0 and is tested against that binary (see
 
 ## 1. Install the hooks
 
-TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access.
-
 ```bash
-# ~/theustad is your TheUstad beta install; its instructions come with beta access
+git clone https://github.com/YashwanthGathuku/theustad.git ~/theustad
 python3 ~/theustad/theustad.py install-hooks --agent gemini
 ```
 
@@ -32,9 +30,9 @@ file with comments in it, which Gemini CLI accepts, is refused rather than
 rewritten; remove the comments or add the hooks yourself with
 `install-hooks --agent gemini --dry-run`.
 
-The handlers use the absolute path of the interpreter and of this install, and
+The handlers use the absolute path of the interpreter and of this clone, and
 run Python with `-E -s` so no `PYTHON*` variable decides what TheUstad
-imports. Keep the install where it is, or run `install-hooks --agent gemini`
+imports. Keep the clone where it is, or run `install-hooks --agent gemini`
 again from the new location.
 
 ## 2. Enroll and trust a repository

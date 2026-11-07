@@ -1,13 +1,13 @@
 {
   "name": "theustad",
-  "version": "1.0.0+codex.20260721144635",
+  "version": "1.1.0+codex.20261107",
   "description": "Protected verification and retry for Codex coding tasks.",
   "author": {
     "name": "Yashwanth Gathuku"
   },
   "homepage": "https://github.com/YashwanthGathuku/theustad",
   "repository": "https://github.com/YashwanthGathuku/theustad",
-  "license": "LicenseRef-Proprietary",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "keywords": [
     "codex",
     "verification",

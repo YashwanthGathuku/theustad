@@ -8,7 +8,7 @@ version = "1.1.0"
 description = "Hold coding agents to the tests they started with: tamper-evident verification for Claude Code, Codex, Copilot, Gemini, Grok and any agent CLI."
 readme = "README.md"
 requires-python = ">=3.10"
-license = "LicenseRef-Proprietary"
+license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Yashwanth Gathuku" }]
 keywords = ["ai-agents", "coding-agents", "testing", "verification", "pytest", "hooks"]

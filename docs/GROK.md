@@ -18,10 +18,8 @@ recorded from grok 1.0.52 and is tested against that binary (see
 
 ## 1. Install the hooks
 
-TheUstad is in private beta. Join the waitlist at <WAITLIST_URL>; beta users get install instructions with their access.
-
 ```bash
-# ~/theustad is your TheUstad beta install; its instructions come with beta access
+git clone https://github.com/YashwanthGathuku/theustad.git ~/theustad
 python3 ~/theustad/theustad.py install-hooks --agent grok
 ```
 
@@ -31,26 +29,30 @@ This writes TheUstad's own hooks file, `~/.grok/hooks/theustad.json`, or
 so nothing else of yours is edited. `uninstall-hooks --agent grok` removes
 the file.
 
-The handlers use the absolute path of the interpreter and of this install, and
+The handlers use the absolute path of the interpreter and of this clone, and
 run Python with `-E -s` so no `PYTHON*` variable decides what TheUstad
-imports. Keep the install where it is, or run `install-hooks --agent grok`
+imports. Keep the clone where it is, or run `install-hooks --agent grok`
 again from the new location.
 
 ### Or install the Grok plugin
 
-The plugin carries the same two hooks, so there is nothing to wire by hand.
-Install it with the `grok plugin install ... --trust` command that comes with
-your beta access. `--trust` is what lets Grok run a plugin's hooks; without it
-Grok shows the source, warns, and installs nothing. Grok copies the plugin under
+The plugin carries the same two hooks, so there is nothing to wire by hand:
+
+```bash
+grok plugin install YashwanthGathuku/theustad --trust
+```
+
+`--trust` is what lets Grok run a plugin's hooks; without it Grok shows the
+source, warns, and installs nothing. Grok copies the plugin under
 `~/.grok/installed-plugins/`, enables it in `~/.grok/config.toml`, and runs
 its hooks with `GROK_PLUGIN_ROOT` set. They find a `python3` on your `PATH`
 outside the project, as the Claude Code plugin does, so Python 3.10 or newer
-must be installed outside it.
+must be installed outside it. Add `@<branch, tag or commit>` to the source to
+install a particular version.
 
 Check it with `grok inspect`, whose Hooks list should show
 `inline  plugin: theustad`, and with `status` below, which prints
-`GROK_PLUGIN installed-unverified`: Grok keeps whether it trusts and runs
-the plugin to itself, so `grok inspect` is the check. If you also installed the hooks above, the plugin
+`GROK_PLUGIN installed`. If you also installed the hooks above, the plugin
 stands down and they do the work, so a session is never judged twice.
 Update with `grok plugin update theustad`; remove with
 `grok plugin uninstall theustad`.
@@ -76,14 +78,9 @@ new Grok session in the repository, interactive or with `-p`.
 - `GROK_HOOKS short`: a handler's timeout is below the repository's hook
   timeout; Grok gives a prompt hook that names none 30 seconds
 - `GROK_HOOKS unsafe`: a handler runs TheUstad from inside that repository
-- `GROK_PLUGIN installed-unverified`: Grok's plugin registry lists
-  TheUstad's Grok plugin. Whether Grok trusts and runs it is Grok's to say:
-  `grok inspect` lists `inline  plugin: theustad` under Hooks when it does
-- `GROK_PLUGIN short`: the plugin manifest's hook timeout is below the
-  repository's hook timeout. The plugin then holds every prompt and stop in
-  that repository with a message saying so, rather than let Grok kill the
-  verifier mid-run; enroll with a lower `--hook-timeout`, or install the
-  Grok hooks, which carry the enrolled timeout
+- `GROK_PLUGIN installed`: Grok's plugin registry lists TheUstad's Grok
+  plugin. Whether Grok trusts and runs it is Grok's to say: `grok inspect`
+  lists `inline  plugin: theustad` under Hooks when it does
 
 ## What a session looks like
 
