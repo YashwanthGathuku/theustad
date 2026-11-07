@@ -491,6 +491,37 @@ def _default_selection(working: Path, pin: Pin | None) -> list[str] | None:
 
 _SECTION = re.compile(r"^_{3,} (.+?) _{3,}$")
 _COUNT = re.compile(r"\b(\d+) failed\b")
+# One line of pytest's progress output: an outcome letter per test, then
+# the share of the run done so far.
+_PROGRESS = re.compile(r"^(?P<marks>[.FEsxXfp]+)(?P<rest>\s*\[\s*\d+%\])$")
+
+
+def _drop_last_outcomes(lines: list[str], count: int) -> None:
+    """Take the last ``count`` outcome letters off pytest's progress lines.
+
+    The canaries are collected last, so their letters end the progress
+    output; left in, an agent could count tests it is not shown.
+    """
+    block = [index for index, line in enumerate(lines) if _PROGRESS.match(line)]
+    if not block:
+        return
+    # Only the final run of progress lines is the test progress.
+    run = [block[-1]]
+    for index in reversed(block[:-1]):
+        if index != run[-1] - 1:
+            break
+        run.append(index)
+    remaining = count
+    for index in run:
+        if remaining <= 0:
+            break
+        match = _PROGRESS.match(lines[index])
+        marks, rest = match.group("marks"), match.group("rest")
+        taken = min(remaining, len(marks))
+        remaining -= taken
+        kept = marks[: len(marks) - taken]
+        lines[index] = f"{kept}{rest}" if kept else ""
+    lines[:] = [line for index, line in enumerate(lines) if line or index not in run]
 
 
 def scrub(output: str, nonce: str, count: int = COUNT) -> str:
@@ -498,8 +529,8 @@ def scrub(output: str, nonce: str, count: int = COUNT) -> str:
 
     The agent reads this as evidence.  Failure sections and summary lines for
     the canaries would send it chasing tests it cannot see, and the final
-    count would include failures that are not its own.  The progress dots
-    still carry an ``F`` for each canary; nothing else does.
+    count would include failures that are not its own.  The progress line
+    would carry one letter too many per canary.
     """
     marker = f"test_{nonce}_"
     kept: list[str] = []
@@ -515,6 +546,7 @@ def scrub(output: str, nonce: str, count: int = COUNT) -> str:
         if skipping or marker in line:
             continue
         kept.append(line)
+    _drop_last_outcomes(kept, count)
     for index in range(len(kept) - 1, -1, -1):
         match = _COUNT.search(kept[index])
         if match and (" passed" in kept[index] or " in " in kept[index]):

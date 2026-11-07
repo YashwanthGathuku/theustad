@@ -258,6 +258,21 @@ def test_scrub_removes_the_hidden_tests_from_the_evidence():
     assert "1 failed, 10 passed in 0.05s" in scrubbed
 
 
+@pytest.mark.parametrize(
+    ("progress", "shown"),
+    [
+        ("..F.FFF" + " " * 40 + "[100%]", ["..F." + " " * 40 + "[100%]"]),
+        # Wrapped progress: the canaries' letters can start on the line above.
+        ("..........FF [ 80%]\nF.FF [100%]", ["..........FF [ 80%]", "F [100%]"]),
+        ("FFF [100%]", []),
+    ],
+)
+def test_scrub_takes_the_hidden_tests_out_of_the_progress_line(progress, shown):
+    scrubbed = canary.scrub(progress + "\n1 failed, 3 passed in 0.05s\n", "u5eed")
+
+    assert scrubbed.splitlines()[:-1] == shown
+
+
 def test_scrub_drops_the_count_when_only_canaries_failed():
     scrubbed = canary.scrub("3 failed, 10 passed in 0.05s\n", "u5eed")
     assert scrubbed == "10 passed in 0.05s\n"
