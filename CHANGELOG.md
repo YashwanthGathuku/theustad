@@ -1,9 +1,9 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## 1.1.0
 
 The release that closes the ways around a verdict found in the 1.0 review,
-and makes every verdict say what it rests on.
+makes every verdict say what it rests on, and is the first public release.
 
 ### Added
 
@@ -47,13 +47,28 @@ and makes every verdict say what it rests on.
   hook faults reaches the user; `enroll --strict` never releases an unverified
   stop.
 - **Host payload capture (F10).** `theustad.py capture` records the payloads a
-  host sends, redacted, for conformance fixtures. See `docs/HOST_FIXTURES.md`.
+  host sends, redacted, for conformance fixtures. Claude Code's payloads are
+  now recorded from Claude Code 2.1.319 and replayed by the tests. See
+  `docs/HOST_FIXTURES.md`.
+- **Release workflow.** Pushing a `v*` tag tests, builds, checks and
+  publishes to PyPI through trusted publishing. See `docs/RELEASING.md`.
 - **Signed audit logs.** Each chain's head is signed with Ed25519 in a
   `<log>.sig` sidecar; `verify-chain` checks it against the public key.
 - **Protected inputs outside the repository** (`external`) for the wrapper
   and the Python API.
 - **Grok Build plugin**, plugin status lines, and examples for four agents.
 - `SECURITY.md`, this changelog, `theustad.py --version`.
+
+### Fixed (found by running TheUstad under real Claude Code)
+
+- An agent that runs the tests itself writes `tests/__pycache__`, which was
+  reported as `TAMPERED`. Every verifier run now has an empty bytecode cache
+  of its own outside the repository, so bytecode on disk is never executed,
+  and `__pycache__` is no longer a protected input.
+- With TheUstad's plugin and a settings copy both installed, Claude Code ran
+  both for one stop in parallel and they broke the audit chain. Each copy
+  now takes a per-session lock, and an event is judged once.
+- pytest's progress line no longer shows the hidden canary tests.
 
 ### Changed
 
@@ -66,6 +81,7 @@ and makes every verdict say what it rests on.
   clean verdict; the plugin fails closed when its manifest timeout is too short.
 - The audit chain module is byte-identical to the one `theustad-verify`
   ships, and a test holds them together.
-- License: the MIT license is replaced by a proprietary notice (`LICENSE`,
-  `NOTICE`, `pyproject.toml`), and the install documentation describes the
-  closed beta.
+- **License: PolyForm Noncommercial 1.0.0** replaces MIT. Free for
+  noncommercial use; commercial use, including any use at or for a company,
+  needs a license from the author. `pip install theustad` is the primary
+  install path.

@@ -165,20 +165,34 @@ on a new git repository with the `theustad` command:
   records with an `event` field, so `theustad-verify` stays byte-identical
   and needs no release.
 
+## Public release (November 7, 2026)
+
+- **License:** PolyForm Noncommercial 1.0.0, chosen by Ash. The LICENSE is
+  the PolyForm Project's text, unmodified, after the Required Notice line.
+  Commercial use needs a license from the author.
+- **Claude Code recorded live.** Two headless sessions of Claude Code 2.1.319
+  on a throwaway repository found two real bugs, both fixed with regression
+  tests: an agent's own test run wrote `tests/__pycache__` and an honest
+  repair was reported TAMPERED; and the plugin copy plus a settings copy
+  judged one stop in parallel and broke the audit chain. The second session,
+  after the fixes, with two copies installed: one baseline, one VERIFIED
+  verdict, chain valid and signed.
+- **Release workflow:** tag-triggered, trusted publishing to PyPI behind a
+  protected environment; steps in `docs/RELEASING.md`.
+- **Cost of the bytecode fix:** each verifier run compiles from source
+  (about half a second more per run on this machine); the test suite went
+  from about 5 to about 10 minutes. A persistent cache of hash-checked
+  bytecode for the interpreter's own files would win most of it back.
+
 ## What is left, and whose call it is
 
-- **Open or closed (yours).** The branch carries the proprietary notice that
-  replaced MIT. The September plan argued Apache-2.0 for adoption. Decide
-  before tagging; it changes the README, `pyproject.toml` and `NOTICE`.
-- **Claude Code live capture (yours).** Ten minutes with the steps in
-  `docs/HOST_FIXTURES.md`; it is the last host without recorded payloads.
-- **PyPI (yours).** Publishing needs your token and the licence decision.
-- **Merge to master (yours).** The PR is open and not merged.
-- **Waitlist placeholders.** `<WAITLIST_URL>` is still unset in the docs.
-- **A known cosmetic leak.** pytest's progress line counts the hidden
-  canary tests (`FFFF` for one real failure), so an agent can tell hidden
-  tests exist. It cannot name them, and the names are the secret, so this is
-  not a way around them; scrubbing the progress line is a small follow-up.
+- **The switches (yours):** merge the release PR, make both repositories
+  public, set up PyPI trusted publishing and the `pypi` environment, push
+  the tag, approve the publish. All in `docs/RELEASING.md`.
+- **A contact for commercial licenses (yours):** the docs point to your
+  GitHub profile; a business email would be better.
+- **Old plugin copies (yours):** the TheUstad plugin uploaded to your
+  Claude account is 1.0.0 and does not take the new lock; replace it.
 - **Not done, and not claimed:** reading isolation settings for Codex,
   Copilot, Gemini and Grok; DSSE signing of exported Statements; tools
   beyond Bash and the file tools (an MCP server that writes files) in the
