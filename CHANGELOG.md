@@ -42,6 +42,38 @@ makes every verdict say what it rests on, and is the first public release.
 - **Owner amendments (F11).** `theustad.py amend` lets the owner, at an
   interactive terminal, accept changed acceptance tests mid-session; the
   baseline is taken again and the reason recorded.
+- **Test files are protected wherever they live.** The default patterns name
+  `tests/**` at the repository root, so a project with its tests inside the
+  package, under `src/` or beside the code had them unprotected: a weakened
+  test was `VERIFIED`. The census report already says which modules tests
+  are collected from; TheUstad now maps those back to files and protects
+  what the patterns missed, before the agent's first edit (`PROTECTED +N
+  ...`). A directory named `tests` or `test` is protected whole; a
+  `test_*.py`, `*_test.py` or `tests.py` beside application code is
+  protected by the shape of its name in that directory (`pkg/test_*.py`),
+  which leaves the code beside it editable and treats a test file added
+  there later like one added under `tests/`. Other files tests are collected
+  from (a module with doctests) are reported, not frozen. Wrapper, Python
+  API, hook mode and the pull request check; pytest only, like the census.
+  Not covered: a new test file in a directory that held no test at the
+  baseline is collected like any other new file (see `SECURITY.md`).
+- **A new test file is not tampering.** In the wrapper, the Python API and
+  hook mode a new file under a protected directory was `TAMPERED` and
+  deleted, so an agent asked to write a test could never finish. New files
+  now stay where they are and are left out of the run that decides the
+  verdict (`EXCLUDED ...`, audit reason `ADDED_EXCLUDED`), as the pull
+  request check has always done. A new file that changes how the existing
+  tests run is still `TAMPERED`: a `conftest.py` beside existing tests, a
+  module shadowing pytest, a configuration file or agent settings named by
+  the patterns. `Check.additions` lists the new files.
+- **Nothing the agent wrote is destroyed.** Before a `TAMPERED` verdict puts
+  the baseline back, the agent's version of the protected files is kept in
+  TheUstad's state (`SET_ASIDE <directory>`, `Check.set_aside`). `theustad.py
+  amend --apply-set-aside` puts that version back for the owner to review
+  and accept; declining restores the baseline.
+- **Uncommitted protected files are named.** In a git working tree, the
+  baseline says which protected files are new or changed since the last
+  commit, because they are the judge from then on.
 - **Visible end of session (F4).** The last decision is kept outside the
   repository and shown by `status` as `LAST_VERDICT`; a release after repeated
   hook faults reaches the user; `enroll --strict` never releases an unverified

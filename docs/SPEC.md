@@ -41,7 +41,7 @@ Each demonstrated attack becomes a tested requirement.
 | T4 | Agent process crashes while stale tests are green | Nonzero agent exit becomes `AGENT_ERROR`; verifier success cannot override it |
 | T5 | `resume --last` resumes another run | Capture `thread_id` and resume that exact session; fallback is warning-only |
 | T6 | A log line is edited after the run | Hash-chain records and anchor the final root outside the log, such as a pushed Git commit and Devpost text |
-| T7 | Agent poisons pytest discovery/configuration | Protect pytest configuration and conftest files, including newly added protected paths |
+| T7 | Agent poisons pytest discovery/configuration | Protect pytest configuration and conftest files, including newly added ones; other new files under protected directories are left out of the verifier run |
 | T8 | Agent plants `pytest.py` or `pytest/` so `python -m pytest` executes the fake verifier | Use an absolute trusted interpreter with `-I`, never `shell=True` by default, protect shadowing paths, and test the attack |
 | T9 | A background child changes protected files after TheUstad checks them | Put the agent in a process group, terminate the full group, and check the manifest immediately before and after verification |
 | T10 | Agent or verifier hangs | Enforce timeouts; terminate process groups; return explicit timeout evidence |
@@ -176,8 +176,16 @@ the agent's prose.
 - `freeze(repo, patterns, state_dir) -> Manifest`.
 - `check(repo, manifest) -> Tampering` reports modified, deleted, and
   newly added protected paths.
-- `restore(repo, manifest)` restores originals and removes planted
-  protected paths.
+- `restore(repo, manifest, keep=())` restores originals and removes planted
+  protected paths, except the new paths named in `keep`.
+- `split_additions(tampering, patterns)` separates new files under protected
+  directories (additions: kept, and left out of the verifier run) from new
+  paths that change how existing tests run (a pattern's exact name,
+  `conftest.py`, a `pytest/` shadow), which stay tampering.
+- `keep_aside(repo, manifest, tampering, label)` copies the agent's version
+  of changed protected files into `state_dir/set-aside/` before a restore.
+- `extend(manifest, patterns)` adds the test files the census found outside
+  the patterns (`coverage.py`).
 - Snapshot location must be under TheUstad's `--state-dir`, outside the
   target repository and the Codex writable Git root. Refuse a
   `state_dir` contained by `repo`.

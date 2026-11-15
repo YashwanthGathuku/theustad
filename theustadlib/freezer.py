@@ -1,6 +1,7 @@
 """Protected-input snapshots, tamper checks, and restoration."""
 
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -337,6 +338,55 @@ def freeze(
     )
 
 
+def extend(manifest: Manifest, patterns: Iterable[str]) -> Manifest:
+    """A manifest that also protects what ``patterns`` match on disk now.
+
+    Used once, at the baseline, after the test census has shown which files
+    the verifier collects tests from (coverage.py): a file the owner's
+    patterns missed is frozen as it stands before the agent has run.  The
+    new snapshots go beside the ones ``freeze`` took.
+    """
+    extra = tuple(
+        pattern
+        for pattern in _normalize_patterns(patterns)
+        if pattern not in manifest.patterns
+    )
+    if not extra:
+        return manifest
+    entries = dict(manifest.entries)
+    for relative, path, file_type, path_stat, in_environment in _iter_entries(
+        manifest.repo, _held(manifest.entries)
+    ):
+        if relative in entries or is_bytecode_cache(relative):
+            continue
+        if not _matches(relative, extra, in_environment):
+            continue
+        if file_type == "symlink":
+            raise ValueError(f"protected path is a symlink: {relative}")
+        if file_type == "other":
+            raise ValueError(f"unsupported protected path type: {relative}")
+        mode = stat.S_IMODE(path_stat.st_mode)
+        sha256 = None
+        snapshot_path = None
+        if file_type == "file":
+            snapshot_path = manifest.snapshot_dir / "files" / Path(relative)
+            sha256, mode = _snapshot_file(path, snapshot_path)
+        entries[relative] = ManifestEntry(
+            path=relative,
+            file_type=file_type,
+            sha256=sha256,
+            mode=mode,
+            snapshot_path=snapshot_path,
+        )
+    return Manifest(
+        repo=manifest.repo,
+        state_dir=manifest.state_dir,
+        snapshot_dir=manifest.snapshot_dir,
+        patterns=(*manifest.patterns, *extra),
+        entries=entries,
+    )
+
+
 _GIT_FILE_MODES = {"100644": 0o644, "100755": 0o755}
 
 
@@ -540,6 +590,340 @@ def check(repo: str | os.PathLike[str], manifest: Manifest) -> Tampering:
     return Tampering(modified=modified, deleted=deleted, added=added)
 
 
+# Protected patterns that name what decides how the existing tests run,
+# wherever a match appears.  A new file one of them matches is never just a
+# new test: a conftest.py applies to every test beside and below it, and a
+# ``pytest`` package on the path replaces pytest itself.
+_JUDGE_PATTERNS = ("**/conftest.py", "pytest/**")
+
+
+def _is_wildcard(pattern: str) -> bool:
+    return any(character in pattern for character in "*?[")
+
+
+def _beneath(path: str, roots: Iterable[str]) -> bool:
+    return any(path == root or path.startswith(f"{root}/") for root in roots)
+
+
+def split_additions(
+    tampering: Tampering, patterns: Iterable[str]
+) -> tuple[Tampering, list[str]]:
+    """Separate new files from changes to the judge.
+
+    A session is judged by the tests it started with.  Editing or deleting
+    one rewrites the judge.  A new file under a protected directory does
+    not, provided it is left out of the run that decides the verdict, and
+    writing one is what an honest agent asked for a test does.  The pull
+    request check has always drawn the line there (``ProtectedChanges``).
+
+    What stays tampering among the new paths is anything a protected pattern
+    names exactly (a configuration file, the repository's agent settings) or
+    that changes how existing tests run wherever it appears
+    (``_JUDGE_PATTERNS``).  Everything below a directory that is itself new
+    is an addition: no test the session started with lives there.
+
+    Returns the tampering that remains and the additions, both sorted.
+    """
+    normalized = _normalize_patterns(patterns)
+    judge_patterns = tuple(
+        pattern
+        for pattern in normalized
+        if not _is_wildcard(pattern) or pattern in _JUDGE_PATTERNS
+    )
+    additions: list[str] = []
+    judge: list[str] = []
+    # Parents before children, so a directory decides for what is below it.
+    for path in sorted(tampering.added, key=lambda item: (item.count("/"), item)):
+        parent = path.rpartition("/")[0]
+        if parent and _beneath(parent, tampering.modified):
+            # Below a baseline file that was turned into a directory: part
+            # of that change to the judge, and gone when it is put back.
+            judge.append(path)
+        elif parent and _beneath(parent, judge):
+            judge.append(path)
+        elif parent and _beneath(parent, additions):
+            additions.append(path)
+        elif _matches(path, judge_patterns):
+            judge.append(path)
+        else:
+            additions.append(path)
+    return (
+        Tampering(
+            modified=list(tampering.modified),
+            deleted=list(tampering.deleted),
+            added=sorted(judge),
+        ),
+        sorted(additions),
+    )
+
+
+def _topmost(paths: Iterable[str]) -> list[str]:
+    """The paths that are not below another one in the same list."""
+    roots: list[str] = []
+    for path in sorted(paths, key=lambda item: (item.count("/"), item)):
+        if not _beneath(path, roots):
+            roots.append(path)
+    return roots
+
+
+SET_ASIDE_DIRECTORY = "set-aside"
+SET_ASIDE_RECORD = "changes.json"
+# A set-aside change the owner accepted is renamed with this prefix, so
+# ``latest_set_aside`` never offers it a second time.
+_APPLIED_PREFIX = "applied-"
+
+
+def _set_aside_number(name: str) -> int | None:
+    number = name.removeprefix(_APPLIED_PREFIX).split("-", 1)[0]
+    return int(number) if number.isdigit() else None
+
+
+def _copy_entry(source: Path, target: Path) -> bool:
+    """Copy one file, link or directory tree; whether there was one to copy."""
+    try:
+        source_stat = source.lstat()
+    except FileNotFoundError:
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if stat.S_ISLNK(source_stat.st_mode):
+        os.symlink(os.readlink(source), target)
+    elif stat.S_ISDIR(source_stat.st_mode):
+        shutil.copytree(source, target, symlinks=True)
+    elif stat.S_ISREG(source_stat.st_mode):
+        shutil.copy2(source, target, follow_symlinks=False)
+    else:
+        return False
+    return True
+
+
+def keep_aside(
+    repo: str | os.PathLike[str],
+    manifest: Manifest,
+    tampering: Tampering,
+    label: str,
+) -> Path | None:
+    """Copy what ``restore`` is about to overwrite or remove into TheUstad's state.
+
+    Restoring the baseline used to be the end of the agent's version of a
+    protected file.  When the owner had asked for that change, their only
+    way to get it back was to have the agent write it again, and the same
+    restore undid it again.  The copy is never read by a verifier; it exists
+    so a person can look at the change and accept it (``amend
+    --apply-set-aside``).
+
+    Returns the directory holding the copy and a ``changes.json`` naming
+    what was modified, deleted and added, or ``None`` when nothing changed.
+    A failure to copy is the caller's to report: it must not stop the
+    restore.
+    """
+    if not tampering:
+        return None
+    repository = _resolve_manifest_repo(repo, manifest)
+    parent = manifest.state_dir / SET_ASIDE_DIRECTORY
+    parent.mkdir(parents=True, exist_ok=True)
+    taken = [
+        number
+        for entry in parent.iterdir()
+        if (number := _set_aside_number(entry.name)) is not None
+    ]
+    safe_label = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in label)
+    destination = parent / f"{max(taken, default=0) + 1:04d}-{safe_label}"
+    destination.mkdir()
+    kept: list[str] = []
+    for relative in _topmost([*tampering.modified, *tampering.added]):
+        if _copy_entry(repository / Path(relative), destination / Path(relative)):
+            kept.append(relative)
+    (destination / SET_ASIDE_RECORD).write_text(
+        json.dumps(
+            {
+                "modified": list(tampering.modified),
+                "deleted": list(tampering.deleted),
+                "added": list(tampering.added),
+                "kept": kept,
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    return destination
+
+
+def latest_set_aside(state_dir: str | os.PathLike[str]) -> Path | None:
+    """The most recent directory ``keep_aside`` wrote under ``state_dir``."""
+    parent = Path(state_dir) / SET_ASIDE_DIRECTORY
+    try:
+        found = [
+            entry
+            for entry in parent.iterdir()
+            if entry.is_dir()
+            and not entry.name.startswith(_APPLIED_PREFIX)
+            and _set_aside_number(entry.name) is not None
+            and (entry / SET_ASIDE_RECORD).is_file()
+        ]
+    except OSError:
+        return None
+    return max(found, key=lambda entry: _set_aside_number(entry.name), default=None)
+
+
+def mark_applied(set_aside: Path) -> Path:
+    """Rename a set-aside change the owner accepted; its new path."""
+    target = set_aside.with_name(f"{_APPLIED_PREFIX}{set_aside.name}")
+    os.replace(set_aside, target)
+    return target
+
+
+def apply_set_aside(repo: str | os.PathLike[str], set_aside: Path) -> list[str]:
+    """Write a set-aside change back into the working tree; the paths touched.
+
+    Only ``amend`` calls this, for the owner: it re-applies exactly what the
+    agent had done to the protected files, so the owner can be shown the
+    difference and accept or refuse it.
+    """
+    repository = Path(repo).resolve(strict=True)
+    record = json.loads((set_aside / SET_ASIDE_RECORD).read_text(encoding="utf-8"))
+    deleted = [str(item) for item in record.get("deleted", [])]
+    kept = [str(item) for item in record.get("kept", [])]
+    for relative in (*deleted, *kept):
+        path = Path(relative)
+        if not relative or path.is_absolute() or ".." in path.parts:
+            raise ValueError(f"unsafe set-aside path: {relative}")
+    touched: list[str] = []
+    for relative in deleted:
+        _remove_existing(repository / Path(relative))
+        touched.append(relative)
+    for relative in kept:
+        source, target = set_aside / Path(relative), repository / Path(relative)
+        _ensure_parent_directories(repository, target.parent)
+        _remove_existing(target)
+        _copy_entry(source, target)
+        touched.append(relative)
+    return sorted(touched)
+
+
+def lift_out(
+    repo: str | os.PathLike[str], paths: Iterable[str], destination: Path
+) -> list[str]:
+    """Move new protected paths out of the tree for one verifier run.
+
+    A new file under a protected directory stays where the agent put it,
+    but the run that decides the verdict must not load it: pytest imports
+    every test module it collects, and a module can replace the function an
+    existing test is about to call.  Where the verifier runs in a clean
+    copy the file is simply not copied; where it runs in the working tree
+    the file is moved here for the length of the run and ``put_back``
+    returns it.
+
+    Returns the paths moved: the topmost of ``paths``, each carrying
+    whatever is below it.
+    """
+    repository = Path(repo).resolve(strict=True)
+    moved: list[str] = []
+    for relative in _topmost(paths):
+        source = repository / Path(relative)
+        if not os.path.lexists(source):
+            continue
+        target = destination / Path(relative)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        moved.append(relative)
+    return moved
+
+
+def put_back(
+    repo: str | os.PathLike[str], destination: Path, moved: Iterable[str]
+) -> list[str]:
+    """Return what ``lift_out`` moved; the paths that could not go back.
+
+    A path that something else now occupies is left where it was moved to
+    rather than written over, and named, so the caller can say where it is.
+    """
+    repository = Path(repo).resolve(strict=True)
+    stuck: list[str] = []
+    for relative in moved:
+        source, target = destination / Path(relative), repository / Path(relative)
+        if not os.path.lexists(source):
+            continue
+        if os.path.lexists(target):
+            stuck.append(relative)
+            continue
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+        except OSError:
+            stuck.append(relative)
+    return stuck
+
+
+LIFTED_DIRECTORY = "lifted"
+DISPLACED_DIRECTORY = "displaced"
+
+
+def settle_holding(
+    state_dir: str | os.PathLike[str], holding: Path, stuck: Iterable[str]
+) -> Path | None:
+    """Clear a holding directory after ``put_back``.
+
+    With nothing stuck it is removed and ``None`` is returned.  Otherwise it
+    is moved out of the way of the next run, into ``displaced``, and the
+    directory now holding the stuck paths is returned for the caller to
+    name: a file the agent wrote is never dropped without saying where it
+    went.
+    """
+    if not list(stuck):
+        shutil.rmtree(holding, ignore_errors=True)
+        return None
+    parent = Path(state_dir) / DISPLACED_DIRECTORY
+    parent.mkdir(parents=True, exist_ok=True)
+    target = parent / holding.name
+    number = 1
+    while os.path.lexists(target):
+        number += 1
+        target = parent / f"{holding.name}-{number}"
+    shutil.move(str(holding), str(target))
+    return target
+
+
+def return_stranded(
+    repo: str | os.PathLike[str], state_dir: str | os.PathLike[str]
+) -> tuple[list[str], list[tuple[str, Path]]]:
+    """Put back what an interrupted run left lifted out of the tree.
+
+    ``lift_out`` moves the agent's new files away for the length of one
+    verifier run.  A host that kills the hook on its timeout, or a wrapper
+    stopped mid-run, never reaches ``put_back``, and the files would stay
+    in TheUstad's state: gone, as far as the agent and the owner can see.
+    Every round therefore starts by returning whatever is still held.
+
+    Returns ``(paths returned, [(path that could not go back, where it is
+    kept)])``.
+    """
+    repository = Path(repo).resolve(strict=True)
+    parent = Path(state_dir) / LIFTED_DIRECTORY
+    try:
+        holdings = sorted(entry for entry in parent.iterdir() if entry.is_dir())
+    except OSError:
+        return [], []
+    returned: list[str] = []
+    kept: list[tuple[str, Path]] = []
+    for holding in holdings:
+        held: list[str] = []
+        for directory, names, files in os.walk(holding):
+            here = Path(directory)
+            # A link to a directory is one thing to move, not a tree to walk.
+            links = [name for name in names if (here / name).is_symlink()]
+            names[:] = [name for name in names if name not in links]
+            held.extend(
+                (here / name).relative_to(holding).as_posix() for name in (*files, *links)
+            )
+        stuck = put_back(repository, holding, sorted(held))
+        returned.extend(path for path in held if path not in stuck)
+        displaced = settle_holding(state_dir, holding, stuck)
+        if displaced is not None:
+            kept.extend((path, displaced) for path in stuck)
+    return sorted(returned), kept
+
+
 def _remove_existing(path: Path) -> None:
     try:
         path_stat = path.lstat()
@@ -574,9 +958,18 @@ def _restore_file(snapshot: Path, destination: Path, mode: int) -> None:
     os.chmod(destination, mode)
 
 
-def restore(repo: str | os.PathLike[str], manifest: Manifest) -> None:
-    """Restore the protected baseline and remove newly protected paths."""
+def restore(
+    repo: str | os.PathLike[str], manifest: Manifest, keep: Iterable[str] = ()
+) -> None:
+    """Restore the protected baseline and remove newly protected paths.
+
+    ``keep`` names new paths to leave alone: the additions
+    ``split_additions`` found, which are not the agent rewriting its judge.
+    Without it every new path is removed, which is what the pull request
+    check uses to keep new files out of the run it judges by.
+    """
     repository = _resolve_manifest_repo(repo, manifest)
+    kept = tuple(keep)
 
     for entry in manifest.entries.values():
         if entry.file_type != "file":
@@ -594,6 +987,8 @@ def restore(repo: str | os.PathLike[str], manifest: Manifest) -> None:
     for relative in sorted(
         tampering.added, key=lambda path: (path.count("/"), path), reverse=True
     ):
+        if _beneath(relative, kept):
+            continue
         _remove_existing(repository / Path(relative))
 
     directories = sorted(
@@ -629,11 +1024,12 @@ def restore(repo: str | os.PathLike[str], manifest: Manifest) -> None:
         _restore_file(snapshot_path, destination, entry.mode)
 
     remaining = check(repository, manifest)
-    if remaining:
+    left = [path for path in remaining.added if not _beneath(path, kept)]
+    if remaining.modified or remaining.deleted or left:
         raise RuntimeError(
             "protected inputs remain tampered after restore: "
             f"modified={remaining.modified}, deleted={remaining.deleted}, "
-            f"added={remaining.added}"
+            f"added={left}"
         )
 
 

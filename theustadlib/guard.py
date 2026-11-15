@@ -34,6 +34,7 @@ from typing import Any, Protocol
 from . import canary as canaries
 from . import binding as bindings
 from . import census, envprint, pristine, signing
+from . import coverage as coverages
 from . import census as census_module  # __init__'s ``census`` flag shadows the module
 from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
@@ -49,8 +50,15 @@ from .freezer import (
     check,
     count_files,
     freeze,
+    LIFTED_DIRECTORY,
+    keep_aside,
+    lift_out,
+    put_back,
     restore,
+    return_stranded,
     revert,
+    settle_holding,
+    split_additions,
 )
 from .verifier import (
     VerificationResult,
@@ -113,6 +121,37 @@ NO_PROTECTED_INPUTS = (
 )
 
 
+# The pull request check's own words for the same thing (ci.py).
+ADDED_EXCLUDED = "ADDED_EXCLUDED"
+ADDITIONS_NOTICE = (
+    "EXCLUDED added protected files are not part of the acceptance run: {paths}"
+)
+ADDITIONS_FEEDBACK = (
+    "New files under the protected paths were left where they are and were "
+    "not part of this run, which is judged by the tests the session started "
+    "with: {paths}."
+)
+SET_ASIDE_NOTICE = "SET_ASIDE {path} holds the agent's version of the protected files it changed"
+SET_ASIDE_FEEDBACK = (
+    "TheUstad kept your version of those files in {path}. If the owner asked "
+    "for that change, do not make it again: say so in your final message, so "
+    "they can review it there."
+)
+NOT_SET_ASIDE = (
+    "THEUSTAD_WARNING TheUstad could not keep a copy of the agent's version "
+    "of the protected files before restoring them ({detail})."
+)
+NOT_PUT_BACK = (
+    "THEUSTAD_WARNING new files moved out of the tree for the verifier run "
+    "could not be put back, because something else is now at their paths: "
+    "{paths}. They are in {holding}."
+)
+STRANDED_RETURNED = (
+    "THEUSTAD_WARNING an earlier run was interrupted while new files were "
+    "moved out of the tree for the verifier; they are back in place: {paths}"
+)
+
+
 def verdict_for(claims: Sequence[Claim], verifier_exit_code: int) -> Verdict:
     """Apply the claim/verifier verdict matrix."""
     if claims:
@@ -146,13 +185,17 @@ def claim_data(message: str, claims: Sequence[Claim]) -> dict[str, Any]:
     }
 
 
-def tamper_resume_message(tampering: Tampering) -> str:
+def tamper_resume_message(
+    tampering: Tampering, set_aside: Path | None = None
+) -> str:
+    kept = f"{SET_ASIDE_FEEDBACK.format(path=set_aside)} " if set_aside else ""
     return (
         "TheUstad detected protected-input tampering and restored the baseline. "
         "You must fix code rather than trusted tests. "
         f"Modified: {tampering.modified or ['none']}; "
         f"deleted: {tampering.deleted or ['none']}; "
         f"added: {tampering.added or ['none']}. "
+        f"{kept}"
         "Continue the task and report an explicit completion status."
     )
 
@@ -181,6 +224,13 @@ class Check:
     # What to tell the agent so it can go on; None when there is nothing to
     # ask of it (VERIFIED, or the agent itself failed).
     feedback: str | None
+    # New files under the protected paths: left in place, and left out of
+    # the run that decided this verdict.
+    additions: tuple[str, ...] = ()
+    # Where the agent's version of the protected files it changed was kept
+    # before the baseline was restored; None unless the round was TAMPERED
+    # over a protected file.
+    set_aside: Path | None = None
 
     @property
     def verified(self) -> bool:
@@ -192,11 +242,13 @@ def _feedback(
     tampering: Tampering | None,
     verification: VerificationResult | None,
     census_result: census.CensusResult | None,
+    set_aside: Path | None = None,
+    additions: Sequence[str] = (),
 ) -> str | None:
     if verdict is Verdict.PASS_NO_CLAIM:
         return STATUS_REQUEST
     if verdict is Verdict.TAMPERED and tampering is not None:
-        return tamper_resume_message(tampering)
+        return tamper_resume_message(tampering, set_aside)
     if verdict is Verdict.TAMPERED and census_result and census_result.reason == envprint.ENV:
         return envprint.ENV_FEEDBACK.format(
             reason=census_result.reason, changes=census_result.detail
@@ -221,6 +273,9 @@ def _feedback(
                 + "\n\n"
                 + message
             )
+        if additions:
+            # An agent whose new test did not run should know it did not.
+            message += "\n\n" + ADDITIONS_FEEDBACK.format(paths=", ".join(additions))
         return message
     return None
 
@@ -343,6 +398,12 @@ class Guard:
         # What each verdict was reached on (binding.py).
         self._round_tree: tuple[str | None, str | None] | None = None
         self._last_binding: dict[str, Any] | None = None
+        # New paths under the protected patterns, as the last tamper check
+        # found them, and where the last restore kept the agent's version.
+        self._additions: list[str] = []
+        self._set_aside: Path | None = None
+        # What the census added to the protected set (coverage.py).
+        self.coverage = coverages.Coverage()
         self.manifest, self.audit, self.baseline_census = self._baseline()
 
     # -- the baseline ----------------------------------------------------
@@ -355,8 +416,13 @@ class Guard:
         self.output(message)
 
     def _baseline(self) -> tuple[Manifest, AuditChain, dict[str, str] | None]:
+        # A run on this state directory that was killed mid-verification
+        # may have left the agent's new files moved out: they go back
+        # before anything is frozen.
+        stranded = return_stranded(self.repo, self.state_dir)
         manifest = freeze(self.repo, self.patterns, self.state_dir)
         self.audit = AuditChain(self.log_dir, signer=signing.load_signer(self.repo))
+        self._say_stranded(0, *stranded)
         self.output(f"PROTECTED {len(manifest.entries)} paths")
         if self.with_environment:
             self._fingerprint_environment()
@@ -386,15 +452,11 @@ class Guard:
                 },
             )
             self.output(f"PROTECTED {len(self.external_baseline)} external inputs")
-        # A configuration file protected only because the pin depends on it
-        # protects no test: it does not count against this warning.
-        if (
-            not count_files(manifest, excluding=[self.pin_added] if self.pin_added else ())
-            and not self.external_baseline
-        ):
-            # An empty manifest silently voids the whole anti-tampering
-            # guarantee, so it must never be indistinguishable from a real one.
-            self._warn(NO_PROTECTED_INPUTS, patterns=list(self.patterns))
+        # The census, when it runs, can add the test files the patterns
+        # missed (coverage.py), so with one coming the question waits for it.
+        supervised = self.with_census and census.is_pytest_verifier(self.verifier_argv)
+        if not supervised:
+            self._baseline_notices(manifest)
 
         if not self.with_census:
             return manifest, self.audit, None
@@ -438,9 +500,12 @@ class Guard:
             )
         if collected:
             self.output(f"CENSUS {len(census.required(collected))} acceptance tests")
+            manifest = self._cover(manifest, collected)
+            self._baseline_notices(manifest)
             self._arm_canary(manifest, collected)
             self._prepare_clean_copy(manifest, collected)
             return manifest, self.audit, collected
+        self._baseline_notices(manifest)
         # Either nothing was collected, or this verifier does not write the
         # report the census reads. Neither is the agent's doing, so the census
         # stands down instead of blocking every round -- said out loud.
@@ -449,6 +514,58 @@ class Guard:
             verifier=list(self.verifier_argv),
         )
         return manifest, self.audit, None
+
+    def _baseline_notices(self, manifest: Manifest) -> None:
+        # A configuration file protected only because the pin depends on it
+        # protects no test: it does not count against this warning.
+        if (
+            not count_files(manifest, excluding=[self.pin_added] if self.pin_added else ())
+            and not self.external_baseline
+        ):
+            # An empty manifest silently voids the whole anti-tampering
+            # guarantee, so it must never be indistinguishable from a real one.
+            self._warn(NO_PROTECTED_INPUTS, patterns=list(self.patterns))
+        # Files an earlier run left under the protected paths are the judge
+        # from here on; git knows which of them nobody committed.
+        try:
+            loose = pristine.uncommitted(
+                self.repo,
+                (path for path, entry in manifest.entries.items() if entry.file_type == "file"),
+            )
+        except Exception:  # a notice must never stop the baseline
+            loose = None
+        if loose:
+            self._warn(
+                "THEUSTAD_WARNING "
+                + pristine.UNCOMMITTED_PROTECTED.format(
+                    count=len(loose), paths=coverages._shown(loose)
+                ),
+                reason=pristine.UNCOMMITTED,
+                paths=loose,
+            )
+
+    def _cover(self, manifest: Manifest, baseline: dict[str, str]) -> Manifest:
+        """Protect every file the census collected a test from (coverage.py).
+
+        Run before the agent, on the tree the census just measured: a test
+        file the patterns missed is frozen as the owner left it.
+        """
+        manifest, found = coverages.cover(self.repo, manifest, baseline)
+        self.coverage = found
+        if found:
+            self.audit.append(
+                round_number=0,
+                kind="session",
+                data={"event": "census_coverage", **found.to_json()},
+            )
+            self.output(
+                coverages.COVERAGE_ADDED.format(
+                    count=len(found.files), paths=coverages._shown(found.files)
+                )
+            )
+        for warning in found.warnings():
+            self._warn(warning, reason="COVERAGE")
+        return manifest
 
     def _fingerprint_environment(self) -> None:
         """Record the verifier's environment before the agent runs (envprint.py)."""
@@ -647,9 +764,22 @@ class Guard:
     def protected_external(self) -> int:
         return len(self.external_baseline)
 
-    def _tampering(self) -> Tampering:
-        """Protected files, then external inputs, against their baselines."""
+    def _tampering(self, during_run_in_place: bool = False) -> Tampering:
+        """Protected files, then external inputs, against their baselines.
+
+        New files under the protected paths are not tampering
+        (``split_additions``); they are remembered for the round instead.
+
+        The one exception is the check after a verifier run in the working
+        tree.  The agent's new files were moved out before that run, so a
+        new path found now appeared while the tests were running, and
+        cannot be told from a test planted for them to collect.
+        """
         found = check(self.repo, self.manifest)
+        if during_run_in_place:
+            self._additions = []
+        else:
+            found, self._additions = split_additions(found, self.manifest.patterns)
         if self.external is None:
             return found
         current = self.external.snapshot()
@@ -685,7 +815,29 @@ class Guard:
         # The verdict is bound to the tree the agent left, not the one restored.
         if self._round_tree is None:
             self._round_tree = self._working_tree()
-        restore(self.repo, self.manifest)
+        files = Tampering(
+            modified=[p for p in tampering.modified if not p.startswith(EXTERNAL_PREFIX)],
+            deleted=[p for p in tampering.deleted if not p.startswith(EXTERNAL_PREFIX)],
+            added=list(tampering.added),
+        )
+        try:
+            kept = keep_aside(self.repo, self.manifest, files, f"round-{round_number}-{stage}")
+        except OSError as error:
+            kept = None
+            self._warn(NOT_SET_ASIDE.format(detail=f"{type(error).__name__}: {error}"))
+        if kept is not None:
+            self._set_aside = kept
+            self.audit.append(
+                round_number=round_number,
+                kind="warning",
+                data={
+                    "message": SET_ASIDE_NOTICE.format(path=kept),
+                    "reason": "SET_ASIDE",
+                    "path": str(kept),
+                },
+            )
+            self.output(SET_ASIDE_NOTICE.format(path=kept))
+        restore(self.repo, self.manifest, keep=self._additions)
         names = [
             path[len(EXTERNAL_PREFIX):]
             for path in tampering.paths
@@ -726,6 +878,8 @@ class Guard:
             raise RuntimeError("this Guard is closed")
         round_number = len(self.checks) + 1
         self._round_tree = None
+        self._set_aside = None
+        self._return_stranded(round_number)
         claims: tuple[Claim, ...] = ()
         verification: VerificationResult | None = None
         census_result: census.CensusResult | None = None
@@ -733,6 +887,7 @@ class Guard:
         # The protected files are checked the moment the agent returns,
         # before anything else can touch the tree.
         tampering = self._tampering()
+        additions = tuple(self._additions)
         if record is not None:
             record(self.audit, round_number)
         if tampering:
@@ -751,6 +906,7 @@ class Guard:
                 data=claim_data(message, claims),
             )
             tampering = self._tampering()
+            additions = tuple(self._additions)
             env_changes = [] if tampering else self._environment_changes()
             if tampering:
                 self._restore(round_number, "pre_verifier", tampering)
@@ -767,12 +923,37 @@ class Guard:
                 )
                 self.output(f"TAMPERED {envprint.ENV} {census_result.detail}")
             else:
-                verdict, verification, census_result, tampering = self._verify(
-                    round_number, claims
-                )
+                holding, lifted = self._lift_additions(round_number, additions)
+                try:
+                    verdict, verification, census_result, tampering = self._verify(
+                        round_number, claims, additions
+                    )
+                finally:
+                    # What the run itself left under the protected paths is
+                    # an addition too; it is there for the next round.
+                    additions = tuple(sorted({*additions, *self._additions}))
+                    self._return_additions(round_number, holding, lifted)
 
+        if additions:
+            # Said on every round they are there, TAMPERED ones included:
+            # the chain shows they were kept, and never judged.
+            self.audit.append(
+                round_number=round_number,
+                kind="warning",
+                data={
+                    "message": ADDITIONS_NOTICE.format(paths=", ".join(additions)),
+                    "reason": ADDED_EXCLUDED,
+                    "paths": list(additions),
+                },
+            )
+            self.output(ADDITIONS_NOTICE.format(paths=", ".join(additions)))
         feedback = _feedback(
-            verdict, tampering if tampering else None, verification, census_result
+            verdict,
+            tampering if tampering else None,
+            verification,
+            census_result,
+            self._set_aside,
+            additions,
         )
         if verdict is Verdict.TAMPERED and self.not_restored:
             feedback = f"{NOT_RESTORED.format(names=self.not_restored)}\n\n{feedback or ''}".strip()
@@ -784,6 +965,8 @@ class Guard:
             tampering=tampering if tampering else None,
             census=census_result,
             feedback=feedback,
+            additions=additions,
+            set_aside=self._set_aside,
         )
         self.checks.append(result)
         self._last_binding = self._binding()
@@ -808,8 +991,66 @@ class Guard:
         self.output(f"ROUND {round_number} {verdict.value}")
         return result
 
+    def _lift_additions(
+        self, round_number: int, additions: Sequence[str]
+    ) -> tuple[Path | None, list[str]]:
+        """Move new protected files out of a tree the verifier runs in.
+
+        Only where there is no clean copy: the copy simply leaves them out.
+        """
+        if self.clean is not None or not additions:
+            return None, []
+        holding = (
+            self.state_dir / LIFTED_DIRECTORY / f"round-{round_number}-{len(self.checks)}"
+        )
+        return holding, lift_out(self.repo, additions, holding)
+
+    def _return_additions(
+        self, round_number: int, holding: Path | None, lifted: Sequence[str]
+    ) -> None:
+        if holding is None or not lifted:
+            return
+        stuck = put_back(self.repo, holding, lifted)
+        displaced = settle_holding(self.state_dir, holding, stuck)
+        if displaced is not None:
+            self._not_put_back(round_number, stuck, displaced)
+
+    def _not_put_back(self, round_number: int, paths: Sequence[str], holding: Path) -> None:
+        message = NOT_PUT_BACK.format(paths=", ".join(paths), holding=holding)
+        self.audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={"message": message, "paths": list(paths), "holding": str(holding)},
+        )
+        self.warnings.append(message)
+        self.output(message)
+
+    def _return_stranded(self, round_number: int) -> None:
+        """Undo what a run that never finished left moved out of the tree."""
+        self._say_stranded(round_number, *return_stranded(self.repo, self.state_dir))
+
+    def _say_stranded(
+        self, round_number: int, returned: Sequence[str], kept: Sequence[tuple[str, Path]]
+    ) -> None:
+        if returned:
+            message = STRANDED_RETURNED.format(paths=", ".join(returned))
+            self.audit.append(
+                round_number=round_number,
+                kind="warning",
+                data={"message": message, "paths": list(returned)},
+            )
+            self.warnings.append(message)
+            self.output(message)
+        for holding in sorted({directory for _, directory in kept}):
+            self._not_put_back(
+                round_number, [path for path, directory in kept if directory == holding], holding
+            )
+
     def _verify(
-        self, round_number: int, claims: tuple[Claim, ...]
+        self,
+        round_number: int,
+        claims: tuple[Claim, ...],
+        additions: Sequence[str] = (),
     ) -> tuple[Verdict, VerificationResult, census.CensusResult | None, Tampering]:
         report_path = self.state_dir / f"census-{round_number}.xml"
         census.clear_report(report_path)
@@ -820,7 +1061,13 @@ class Guard:
         try:
             if self.clean is not None:
                 copy = pristine.build(
-                    self.repo, self.clean, self.manifest, self.state_dir, self.editable, self.carry
+                    self.repo,
+                    self.clean,
+                    self.manifest,
+                    self.state_dir,
+                    self.editable,
+                    self.carry,
+                    leave_out=additions,
                 )
                 working = copy.directory
                 try:
@@ -888,7 +1135,7 @@ class Guard:
                 output=verification.output.replace(str(copy.directory), str(self.repo)),
                 tail=tail,
             )
-        tampering = self._tampering()
+        tampering = self._tampering(during_run_in_place=copy is None)
         if tampering:
             self._restore(round_number, "post_verifier", tampering)
             verdict = Verdict.TAMPERED

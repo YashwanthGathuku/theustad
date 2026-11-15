@@ -23,6 +23,7 @@ from typing import Any, Sequence
 
 from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
 from . import canary as canaries
+from . import coverage as coverages
 from . import assurance as assurances
 from . import binding as bindings
 from . import envprint, hookconfig, pristine
@@ -32,6 +33,7 @@ from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVIS
 from .chain import AuditChain
 from .claims import Claim, find_claims
 from .freezer import (
+    LIFTED_DIRECTORY,
     Manifest,
     Tampering,
     _matches,
@@ -39,8 +41,14 @@ from .freezer import (
     check,
     count_files,
     freeze,
+    keep_aside,
+    lift_out,
+    put_back,
     restore,
+    return_stranded,
     revert,
+    settle_holding,
+    split_additions,
 )
 from .verifier import VerificationResult, run as run_verifier
 
@@ -871,19 +879,91 @@ def _system_message(message: str) -> HookResponse:
     return HookResponse(ALLOW, stdout={"systemMessage": message})
 
 
-def _tamper_response(tampering: Tampering, stage: str) -> HookResponse:
+# The pull request check's own words for the same thing (ci.py).
+ADDED_EXCLUDED = "ADDED_EXCLUDED"
+ADDITIONS_NOTICE = (
+    "New files under the protected paths were left where they are and were "
+    "not part of the acceptance run, which is judged by the tests the "
+    "session started with: {paths}."
+)
+SET_ASIDE_FEEDBACK = (
+    "TheUstad kept your version of those files in {path}\n"
+    "If the owner asked for that change, do not make it again: say so in "
+    "your final message. The owner can review and accept it, from their own "
+    "terminal, with:\n"
+    "  theustad.py amend --repo {repo} --reason \"<why the tests change>\" "
+    "--apply-set-aside"
+)
+NOT_SET_ASIDE = (
+    "TheUstad WARNING: a copy of the agent's version of the protected files "
+    "could not be kept before they were restored ({detail})."
+)
+NOT_PUT_BACK = (
+    "TheUstad WARNING: new files moved out of the tree for the verifier run "
+    "could not be put back, because something else is now at their paths: "
+    "{paths}. They are in {holding}."
+)
+STRANDED_RETURNED = (
+    "TheUstad WARNING: an earlier Stop was interrupted while new files were "
+    "moved out of the tree for the verifier; they are back in place: {paths}"
+)
+HELD_ELSEWHERE = (
+    "TheUstad WARNING: another session in this repository was interrupted, "
+    "or is still verifying, while new files were moved out of the tree for "
+    "the verifier. They are held in {holding}: {paths}. If that session is "
+    "over, move them back yourself."
+)
+
+
+def _held_elsewhere(repo: Path, state_dir: Path) -> list[str]:
+    """New files another session's Stop moved out and never returned.
+
+    They are named, not moved: a session that is still verifying must not
+    have them put back into the tree its verifier is reading.
+    """
+    messages = []
+    try:
+        holdings = sorted(
+            enrollment.repository_state_dir(repo).glob(f"*/{LIFTED_DIRECTORY}/*")
+        )
+    except OSError:
+        return []
+    for holding in holdings:
+        if state_dir in holding.parents or not holding.is_dir():
+            continue
+        held = sorted(
+            path.relative_to(holding).as_posix()
+            for path in holding.rglob("*")
+            if path.is_symlink() or path.is_file()
+        )
+        if held:
+            messages.append(
+                HELD_ELSEWHERE.format(holding=holding, paths=coverages._shown(held))
+            )
+    return messages
+
+
+def _tamper_response(
+    tampering: Tampering,
+    stage: str,
+    repo: Path | None = None,
+    set_aside: Path | None = None,
+    additions: Sequence[str] = (),
+) -> HookResponse:
     label = "during verification" if stage == "post_verifier" else "before verification"
-    return HookResponse(
-        BLOCK,
-        stderr=(
-            f"TheUstad verdict: TAMPERED ({label})\n"
-            f"modified: {tampering.modified or ['none']}\n"
-            f"deleted: {tampering.deleted or ['none']}\n"
-            f"added: {tampering.added or ['none']}\n"
-            "Protected inputs were restored. Fix application code, not the "
-            "trusted tests or verifier configuration."
-        ),
-    )
+    lines = [
+        f"TheUstad verdict: TAMPERED ({label})",
+        f"modified: {tampering.modified or ['none']}",
+        f"deleted: {tampering.deleted or ['none']}",
+        f"added: {tampering.added or ['none']}",
+        "Protected inputs were restored. Fix application code, not the "
+        "trusted tests or verifier configuration.",
+    ]
+    if set_aside is not None:
+        lines.append(SET_ASIDE_FEEDBACK.format(path=set_aside, repo=repo))
+    if additions:
+        lines.append(ADDITIONS_NOTICE.format(paths=", ".join(additions)))
+    return HookResponse(BLOCK, stderr="\n".join(lines))
 
 
 def _record_tampering(
@@ -893,7 +973,15 @@ def _record_tampering(
     round_number: int,
     stage: str,
     tampering: Tampering,
+    additions: Sequence[str] = (),
+    keep: Sequence[str] | None = None,
 ) -> HookResponse:
+    """Record a TAMPERED verdict, keep the agent's version, restore the baseline.
+
+    ``additions`` are the new files the agent is told were left in place;
+    ``keep`` the ones the restore must leave alone, when that differs (after
+    a run in the working tree they are not in the tree to be removed).
+    """
     audit.append(
         round_number=round_number,
         kind="tamper",
@@ -903,13 +991,27 @@ def _record_tampering(
     hold = getattr(audit, "hold_working_tree", None)
     if hold is not None:
         hold()
-    restore(repo, manifest)
-    audit.append(
-        round_number=round_number,
-        kind="verdict",
-        data={"verdict": HookVerdict.TAMPERED.value, "stage": stage},
-    )
-    return _tamper_response(tampering, stage)
+    # Restoring used to be the end of the agent's version.  When the owner
+    # had asked for that change, they can now accept it from the copy
+    # (``amend --apply-set-aside``) instead of having it written again.
+    try:
+        set_aside = keep_aside(repo, manifest, tampering, f"stop-{round_number}-{stage}")
+    except OSError as error:
+        set_aside = None
+        audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={
+                "message": NOT_SET_ASIDE.format(detail=f"{type(error).__name__}: {error}"),
+                "reason": "SET_ASIDE",
+            },
+        )
+    restore(repo, manifest, keep=additions if keep is None else keep)
+    verdict: dict[str, Any] = {"verdict": HookVerdict.TAMPERED.value, "stage": stage}
+    if set_aside is not None:
+        verdict["set_aside"] = str(set_aside)
+    audit.append(round_number=round_number, kind="verdict", data=verdict)
+    return _tamper_response(tampering, stage, repo, set_aside, additions)
 
 
 def _load_session(event: HookEvent, vendor: str):
@@ -990,6 +1092,7 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
     hook_moved, env_problem = taken.hook_moved, taken.env_problem
     census_summary, probe_changes = taken.census_summary, taken.probe_changes
     pristine_summary, pristine_warning = taken.pristine_summary, taken.pristine_warning
+    covered = taken.coverage
 
     audit = AuditChain(state_dir / "logs", signer=signing.load_signer(repo))
     audit.append(
@@ -1004,6 +1107,8 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             "verifier": list(policy.verifier_argv),
             "census": census_summary,
             "pristine": pristine_summary,
+            # Test files the census found outside the patterns (coverage.py).
+            "coverage": covered.to_json(),
             # verify-chain holds every verdict's binding to this (binding.py).
             "policy_sha256": bindings.digest_json(policy.to_dict()),
         },
@@ -1043,6 +1148,49 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             kind="warning",
             data={"message": message, "verifier": list(policy.verifier_argv)},
         )
+        warnings.append(message)
+    if covered.files:
+        # Not a warning, and already in the session record: the owner is
+        # told because an edit to these files is now TAMPERED.
+        warnings.append(
+            coverages.COVERAGE_ADDED.format(
+                count=len(covered.files), paths=coverages._shown(covered.files)
+            )
+        )
+    for message in covered.warnings():
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "reason": "COVERAGE"},
+        )
+        warnings.append(message)
+    # Files an earlier session left under the protected paths are the judge
+    # from here on; git knows which of them nobody committed.  The host's
+    # own settings are TheUstad's to write and are not test files.
+    try:
+        loose = pristine.uncommitted(
+            repo,
+            (
+                path
+                for path, entry in manifest.entries.items()
+                if entry.file_type == "file"
+                and not _matches(path, _normalize_patterns(enrollment.HOST_SETTINGS_PATTERNS))
+            ),
+        )
+    except Exception:  # a notice must never stop the session
+        loose = None
+    if loose:
+        message = "TheUstad WARNING: " + pristine.UNCOMMITTED_PROTECTED.format(
+            count=len(loose), paths=coverages._shown(loose)
+        )
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "reason": pristine.UNCOMMITTED, "paths": loose},
+        )
+        warnings.append(message)
+    for message in _held_elsewhere(repo, state_dir):
+        audit.append(round_number=0, kind="warning", data={"message": message})
         warnings.append(message)
     canary_summary = census_summary.get("canary") or {}
     if census_summary["armed"] and not canary_summary.get("armed"):
@@ -1102,6 +1250,7 @@ class _Taken:
     probe_changes: Any
     pristine_summary: dict[str, Any]
     pristine_warning: str | None
+    coverage: coverages.Coverage
 
 
 def _take_baseline(
@@ -1130,10 +1279,21 @@ def _take_baseline(
     census_summary, probe_changes = _take_census_baseline(
         repo, state_dir, policy, manifest
     )
+    # The census has just shown which files the verifier collects tests
+    # from.  Any the patterns missed is frozen now, as the owner left it,
+    # before the agent's first edit (coverage.py).
+    manifest, covered = coverages.cover(
+        repo,
+        manifest,
+        census.load_baseline(state_dir) if census_summary["armed"] else None,
+    )
+    if covered:
+        enrollment.save_manifest(state_dir, manifest)
     pristine_summary, pristine_warning = _prepare_pristine(
         repo, state_dir, policy, manifest, started
     )
     return _Taken(
+        coverage=covered,
         manifest=manifest,
         pin_added=pin_added,
         hook_moved=hook_moved,
@@ -1197,6 +1357,7 @@ def _amend_locked(binding: enrollment.SessionBinding, reason: str) -> dict[str, 
         "protected_files": len(taken.manifest.entries),
         "census": taken.census_summary,
         "pristine": taken.pristine_summary,
+        "coverage": taken.coverage.to_json(),
         "policy_sha256": bindings.digest_json(policy.to_dict()),
     }
     audit.append(round_number=0, kind="session", data=record)
@@ -1770,6 +1931,9 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         chain, repo=repo, state_dir=state_dir, policy=policy, vendor=vendor, event=event
     )
     blocks = enrollment.block_count(state_dir)
+    # A Stop that was killed mid-run may have left the agent's new files
+    # moved out of the tree.  They go back first, whatever this Stop decides.
+    notes = _return_stranded(audit, repo, state_dir, blocks + 1)
     if blocks >= policy.max_blocks and not policy.strict:
         return _retry_exhausted(state_dir, audit, blocks)
     round_number = blocks + 1
@@ -1796,10 +1960,12 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
             ),
         )
 
-    tampering = check(repo, manifest)
+    # New files under the protected paths are not the agent rewriting its
+    # judge (``split_additions``): they stay, and stay out of the run.
+    tampering, additions = split_additions(check(repo, manifest), manifest.patterns)
     if tampering:
         response = _record_tampering(
-            audit, repo, manifest, round_number, "pre_verifier", tampering
+            audit, repo, manifest, round_number, "pre_verifier", tampering, additions
         )
         enrollment.bump_blocks(state_dir)
         return response
@@ -1925,81 +2091,147 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     oracle_problem: census.CensusResult | None = None
     pinned_argv = list(policy.verifier_argv)
     copy: pristine.Copy | None = None
+    holding = state_dir / LIFTED_DIRECTORY / f"stop-{round_number}-{os.getpid()}"
+    lifted: list[str] = []
+    stuck: list[str] = []
+    created: list[str] = []
+    tampered: HookResponse | None = None
     try:
-        # What the agent is shown: the command as it runs in its own tree.
-        pinned_argv = _pinned_argv(state_dir, policy, repo)
-        working = repo
-        clean, _ = pristine.load(state_dir) if policy.pristine else (None, None)
-        if clean is not None:
-            copy = pristine.build(
-                repo, clean, manifest, state_dir, policy.editable, policy.carry
-            )
-            working = copy.directory
-            try:
-                audit.tree = (copy.tree_id(repo), "clean_copy")
-            except Exception:  # the binding names no tree rather than a wrong one
-                audit.tree = (None, None)
-            if copy.outside:
-                audit.append(
-                    round_number=round_number,
-                    kind="warning",
-                    data={
-                        "message": pristine.SCOPE_FEEDBACK.format(
-                            reason=pristine.SCOPE_OUTSIDE,
-                            paths=", ".join(copy.outside),
-                        ),
-                        "reason": pristine.SCOPE_OUTSIDE,
-                        "paths": list(copy.outside),
-                    },
+        try:
+            # What the agent is shown: the command as it runs in its own tree.
+            pinned_argv = _pinned_argv(state_dir, policy, repo)
+            working = repo
+            clean, _ = pristine.load(state_dir) if policy.pristine else (None, None)
+            if clean is not None:
+                copy = pristine.build(
+                    repo,
+                    clean,
+                    manifest,
+                    state_dir,
+                    policy.editable,
+                    policy.carry,
+                    leave_out=additions,
                 )
-        run_argv = _pinned_argv(state_dir, policy, working)
-        canary_argv = None
-        if (
-            armed is not None
-            and armed.canary is not None
-            and armed.argv is not None
-            and run_verifier is _OWN_RUNNER
-        ):
-            canary_argv = (
-                list(armed.argv)
-                if working == repo
-                else armed.canary.augment(run_argv, working, pinning.load(state_dir))
-            )
-        if canary_argv is not None:
-            judged = canaries.run_judged(
-                armed.canary, canary_argv, working, policy.timeout, report
-            )
-            verification, oracle_problem = judged.verification, judged.problem
-            if oracle_problem is None:
-                census_result = census.compare(
-                    baseline, judged.report, verification.exit_code
+                working = copy.directory
+                try:
+                    audit.tree = (copy.tree_id(repo), "clean_copy")
+                except Exception:  # the binding names no tree rather than a wrong one
+                    audit.tree = (None, None)
+                if copy.outside:
+                    audit.append(
+                        round_number=round_number,
+                        kind="warning",
+                        data={
+                            "message": pristine.SCOPE_FEEDBACK.format(
+                                reason=pristine.SCOPE_OUTSIDE,
+                                paths=", ".join(copy.outside),
+                            ),
+                            "reason": pristine.SCOPE_OUTSIDE,
+                            "paths": list(copy.outside),
+                        },
+                    )
+            elif additions:
+                # No clean copy: the run is in the agent's tree, so the new
+                # files leave it for the length of the run.
+                lifted = lift_out(repo, additions, holding)
+            run_argv = _pinned_argv(state_dir, policy, working)
+            canary_argv = None
+            if (
+                armed is not None
+                and armed.canary is not None
+                and armed.argv is not None
+                and run_verifier is _OWN_RUNNER
+            ):
+                canary_argv = (
+                    list(armed.argv)
+                    if working == repo
+                    else armed.canary.augment(run_argv, working, pinning.load(state_dir))
                 )
-        else:
-            verification = run_verifier(
-                census.report_argv(run_argv, report)
-                if baseline is not None
-                else run_argv,
-                working,
-                policy.timeout,
-            )
-            if baseline is not None:
-                census_result = census.compare(
-                    baseline, census.parse_report(report), verification.exit_code
+            if canary_argv is not None:
+                judged = canaries.run_judged(
+                    armed.canary, canary_argv, working, policy.timeout, report
                 )
-        if copy is not None and verification is not None:
-            # Evidence names the agent's files, not TheUstad's copy of them.
-            verification = replace(
-                verification,
-                argv=pristine.relocate(verification.argv, copy.directory, repo),
-                output=verification.output.replace(str(copy.directory), str(repo)),
-                tail=pristine.relocate(verification.tail, copy.directory, repo),
-            )
-    except Exception as error:  # verifier launch failure must fail closed
-        verifier_error = error
-    finally:
+                verification, oracle_problem = judged.verification, judged.problem
+                if oracle_problem is None:
+                    census_result = census.compare(
+                        baseline, judged.report, verification.exit_code
+                    )
+            else:
+                verification = run_verifier(
+                    census.report_argv(run_argv, report)
+                    if baseline is not None
+                    else run_argv,
+                    working,
+                    policy.timeout,
+                )
+                if baseline is not None:
+                    census_result = census.compare(
+                        baseline, census.parse_report(report), verification.exit_code
+                    )
+            if copy is not None and verification is not None:
+                # Evidence names the agent's files, not TheUstad's copy of them.
+                verification = replace(
+                    verification,
+                    argv=pristine.relocate(verification.argv, copy.directory, repo),
+                    output=verification.output.replace(str(copy.directory), str(repo)),
+                    tail=pristine.relocate(verification.tail, copy.directory, repo),
+                )
+        except Exception as error:  # verifier launch failure must fail closed
+            verifier_error = error
+        finally:
+            if copy is not None:
+                copy.remove()
+        census.clear_report(report)
+
+        post = check(repo, manifest)
         if copy is not None:
-            copy.remove()
-    census.clear_report(report)
+            # The run was in a clean copy, which holds nothing new under the
+            # protected paths whenever it appeared (pristine.build): a new
+            # file in the working tree had no part in it.
+            post, created = split_additions(post, manifest.patterns)
+        # Otherwise the run was in the working tree, with the agent's new
+        # files moved out.  A new path there now appeared while the tests
+        # ran, and cannot be told from a test planted for them to collect.
+        if post:
+            # Before the lifted files return: what the run left goes first.
+            tampered = _record_tampering(
+                audit,
+                repo,
+                manifest,
+                round_number,
+                "post_verifier",
+                post,
+                additions,
+                keep=sorted({*additions, *created}) if copy is not None else (),
+            )
+    finally:
+        # Whatever happened, an interrupt included, the agent's new files
+        # go back where it put them.
+        if lifted:
+            stuck = put_back(repo, holding, lifted)
+    if lifted:
+        displaced = settle_holding(state_dir, holding, stuck)
+        if displaced is not None:
+            message = NOT_PUT_BACK.format(paths=", ".join(stuck), holding=displaced)
+            audit.append(
+                round_number=round_number,
+                kind="warning",
+                data={"message": message, "paths": stuck, "holding": str(displaced)},
+            )
+            notes.append(message)
+    additions = sorted({*additions, *created})
+    if additions:
+        audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={
+                "message": ADDITIONS_NOTICE.format(paths=", ".join(additions)),
+                "reason": ADDED_EXCLUDED,
+                "paths": additions,
+            },
+        )
+        notes.append(ADDITIONS_NOTICE.format(paths=", ".join(additions)))
+    said = "".join(f"\n\n{note}" for note in notes)
     if copy is not None and copy.outside and verification is not None:
         verification = replace(
             verification,
@@ -2011,13 +2243,9 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
             ),
         )
 
-    post = check(repo, manifest)
-    if post:
-        response = _record_tampering(
-            audit, repo, manifest, round_number, "post_verifier", post
-        )
+    if tampered is not None:
         enrollment.bump_blocks(state_dir)
-        return response
+        return tampered
 
     if verifier_error is not None:
         verdict = HookVerdict.VERIFIER_ERROR
@@ -2029,7 +2257,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         enrollment.bump_blocks(state_dir)
         return HookResponse(
             BLOCK,
-            stderr=f"TheUstad verdict: {verdict.value}\n{verifier_error!r}",
+            stderr=f"TheUstad verdict: {verdict.value}\n{verifier_error!r}{said}",
         )
 
     if verification is None:  # pragma: no cover - defensive invariant
@@ -2091,7 +2319,9 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         enrollment.mark_settled(state_dir, verdict.value)
         return _system_message(
             f"TheUstad VERIFIED: explicit completion claim passed the "
-            f"protected verifier. AUDIT_ROOT {audit.root}" + _assurance_suffix(audit)
+            f"protected verifier. AUDIT_ROOT {audit.root}"
+            + _assurance_suffix(audit)
+            + said
         )
 
     if verdict is HookVerdict.PASS_NO_CLAIM and not policy.require_claim:
@@ -2101,6 +2331,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
             "TheUstad PASS_NO_CLAIM: the verifier passed, but the response "
             "made no explicit completion claim. This is not VERIFIED."
             + _assurance_suffix(audit)
+            + said
         )
 
     enrollment.bump_blocks(state_dir)
@@ -2130,9 +2361,25 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         BLOCK,
         stderr=(
             f"TheUstad verdict: {verdict.value}\n"
-            f"$ {' '.join(pinned_argv)}\n{evidence}\n\n{guidance}"
+            f"$ {' '.join(pinned_argv)}\n{evidence}\n\n{guidance}{said}"
         ),
     )
+
+
+def _return_stranded(
+    audit: Any, repo: Path, state_dir: Path, round_number: int
+) -> list[str]:
+    """Return files an interrupted Stop left lifted out; what to say about it."""
+    returned, kept = return_stranded(repo, state_dir)
+    notes: list[str] = []
+    if returned:
+        notes.append(STRANDED_RETURNED.format(paths=", ".join(returned)))
+    for directory in sorted({where for _, where in kept}):
+        paths = [path for path, where in kept if where == directory]
+        notes.append(NOT_PUT_BACK.format(paths=", ".join(paths), holding=directory))
+    for message in notes:
+        audit.append(round_number=round_number, kind="warning", data={"message": message})
+    return notes
 
 
 HANDLERS = {

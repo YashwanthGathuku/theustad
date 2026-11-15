@@ -241,3 +241,27 @@ Do not say:
 Use wrapper/plugin mode or CI for the strongest current boundary. Use managed
 Claude settings where an organization needs project settings to be unable to
 disable the hook.
+
+## 10. When you asked the agent for a test
+
+A session is judged by the tests it started with.
+
+- **A new test file** (`tests/test_new.py`) is not tampering. It stays where
+  the agent put it and is left out of the run that decides the verdict, so
+  the Stop is judged by the existing tests alone. The verdict names the file.
+- **A change to an existing test** is `TAMPERED`, whoever asked for it: the
+  agent may not edit its own judge. TheUstad restores the test and keeps the
+  agent's version in its state; the Stop message names the directory. To
+  accept the change, run this yourself, at your own terminal, not through the
+  agent:
+
+  ```bash
+  "$THEUSTAD_PYTHON" ~/code/theustad/theustad.py amend \
+    --repo "$HOME/code/disposable-target" \
+    --reason "added the negative-number case" --apply-set-aside
+  ```
+
+  It puts the agent's version back, shows the diff and asks you to type
+  `AMEND`. Any other answer restores the baseline.
+
+See `SECURITY.md` for what stays `TAMPERED` among new files and why.

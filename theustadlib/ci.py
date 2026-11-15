@@ -33,6 +33,7 @@ from typing import Any, Callable, Sequence
 
 from . import binding as bindings
 from . import census, signing
+from . import coverage as coverages
 from . import pristine as clean_copy
 from .chain import AuditChain
 from .freezer import (
@@ -550,6 +551,35 @@ def run_check(
         if protect and not _matches(protect, _normalize_patterns(policy.patterns)):
             policy = replace(policy, patterns=(*policy.patterns, protect))
             pin_added = (protect,)
+
+    # The census runs first, on the base commit: its report says which files
+    # the verifier collects tests from, and any the patterns miss is added
+    # before the change is compared against them (coverage.py).  The canary
+    # plugin must live outside the checkout under test.
+    canary_dir = state / "canary"
+    if canary_dir.resolve() == repository or repository in canary_dir.resolve().parents:
+        canary_dir = Path(tempfile.mkdtemp(prefix="theustad-canary-"))
+    canary_dir.mkdir(parents=True, exist_ok=True)
+    baseline, census_tests, census_detail, armed = _census_baseline(
+        repository, pristine, policy, state, verifier_runner, pinned, canary_dir
+    )
+    covered = coverages.Coverage()
+    if baseline is not None:
+        try:
+            covered = coverages.plan(
+                baseline,
+                [
+                    path
+                    for _, object_type, _, path in _tree_entries(repository, pristine)
+                    if object_type == "blob"
+                ],
+                policy.patterns,
+            )
+        except (OSError, ValueError) as error:
+            covered = coverages.Coverage(error=f"{type(error).__name__}: {error}")
+        if covered:
+            policy = replace(policy, patterns=(*policy.patterns, *covered.patterns))
+
     manifest: Manifest = freeze_commit(repository, pristine, policy.patterns, state / "base")
     changes = protected_changes(repository, pristine, head_commit, policy.patterns)
     protected_files = sum(
@@ -577,6 +607,7 @@ def run_check(
             "verifier": list(policy.verifier_argv),
             "patterns": list(policy.patterns),
             "protected_files": protected_files,
+            "coverage": covered.to_json(),
         },
     )
 
@@ -584,6 +615,9 @@ def run_check(
     output(f"POLICY {policy.source}")
     output(f"VERIFIER {' '.join(policy.verifier_argv)}")
     output(f"PROTECTED {protected_files} files from {pristine[:12]}")
+    for notice in covered.notices():
+        output(notice)
+    warnings.extend(covered.warnings())
     if acceptance_files == 0:
         warning = (
             "THEUSTAD_WARNING NO_PROTECTED_INPUTS: no test or verifier "
@@ -620,14 +654,6 @@ def run_check(
             },
         )
 
-    # The canary plugin must live outside the checkout under test.
-    canary_dir = state / "canary"
-    if canary_dir.resolve() == repository or repository in canary_dir.resolve().parents:
-        canary_dir = Path(tempfile.mkdtemp(prefix="theustad-canary-"))
-    canary_dir.mkdir(parents=True, exist_ok=True)
-    baseline, census_tests, census_detail, armed = _census_baseline(
-        repository, pristine, policy, state, verifier_runner, pinned, canary_dir
-    )
     canary_argv: list[str] | None = None
     if baseline is not None:
         output(f"CENSUS {census_tests} acceptance tests ran at {pristine[:12]}")

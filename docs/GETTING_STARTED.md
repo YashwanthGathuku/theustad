@@ -101,7 +101,10 @@ Every way needs two decisions about each project:
   Python tests and their configuration: `tests/**`, `conftest.py`,
   `**/conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`,
   `pytest.py`, `pytest/**`, `sitecustomize.py`, `usercustomize.py`. Add yours
-  with `--protect-add`, or replace the list with `--protect`.
+  with `--protect-add`, or replace the list with `--protect`. With pytest,
+  TheUstad also protects every test file the verifier collects, wherever it
+  lives (`src/pkg/tests/`, a `test_*.py` beside the code), and says so:
+  `PROTECTED +N ...`.
 
 ## 3. Pull request check
 
@@ -220,7 +223,8 @@ the agent stops:
 |---|---|---|
 | Claims it is done | pass, all still run | Stop allowed: `VERIFIED` |
 | Claims it is done | fail | Stop blocked; the agent gets the failing output |
-| Anything | a protected file was changed | Stop blocked; the file is restored: `TAMPERED` |
+| Anything | a protected file was changed | Stop blocked; the file is restored and the agent's version kept: `TAMPERED` |
+| Anything | a new test file was added | Judged by the tests the session started with; the new file stays and is named |
 | No claim | pass | Allowed: `PASS_NO_CLAIM`, which is not `VERIFIED` |
 | Blocked too often | | `RETRY_EXHAUSTED`, never reported as `VERIFIED` |
 
@@ -527,7 +531,9 @@ It prints `FALSIFIED -> TAMPERED -> VERIFIED`.
 | Every Stop says `FALSIFIED`, `No module named pytest` | The verifier's Python lacks pytest or the project | Enroll with the project's own interpreter as `--verifier` |
 | `CLAUDE_PLUGIN disabled` | Claude Code has the plugin turned off | `claude plugin enable theustad@theustad` |
 | `GROK_PLUGIN installed`, but `grok inspect` lists no `plugin: theustad` hook | Grok has not enabled or trusted it | `grok plugin install YashwanthGathuku/theustad --trust` again, or `grok plugin enable theustad` |
-| `TAMPERED` though the agent touched no test | Something wrote into a protected path, such as a generated file under `tests/` | See the line above, or protect less |
+| `TAMPERED` though the agent touched no test | Something wrote into a protected path while the verifier ran, such as a generated file under `tests/` | See the line above, protect less, or use a git working tree so the verifier runs in a clean copy |
+| `TAMPERED`, and you had asked the agent to change that test | The agent may not change its own judge; you may | `theustad.py amend --repo ... --reason "..." --apply-set-aside` at your own terminal: it shows the agent's change and asks for `AMEND` |
+| `... protected file(s) are new or changed since the last commit` | Tests nobody committed are part of the baseline | Review them, then commit |
 | Claude Code: `isn't a marketplace` or `Marketplace file not found ... marketplace.json` | The branch it read has no `.claude-plugin/marketplace.json` | Add the marketplace at a branch or tag that has one: `YashwanthGathuku/theustad@<branch-or-tag>` |
 | Codex: `plugin list` shows no `theustad` after `marketplace add` | `list` shows installed plugins only | `codex plugin add theustad@theustad` |
 

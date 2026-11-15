@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from .freezer import Manifest, _matches, _normalize_patterns
+from .freezer import Manifest, _beneath, _matches, _normalize_patterns
 
 STATE_FILE = "pristine.json"
 SCOPE_OUTSIDE = "SCOPE_OUTSIDE"
@@ -89,6 +89,34 @@ def unavailable(repo: Path) -> str | None:
     if inside != b"true":
         return "the repository is not a git working tree"
     return None
+
+
+def uncommitted(repo: Path, paths: Iterable[str]) -> list[str] | None:
+    """Which of ``paths`` are new or changed since the last commit.
+
+    A new file under a protected path is left where the agent put it
+    (``freezer.split_additions``), so it is in the tree when the next
+    baseline is taken and becomes part of the judge.  Nothing can tell an
+    agent's file from the owner's then, but git can say which protected
+    files nobody has committed, and the owner is told.
+
+    ``None`` when there is nothing to compare with: no git working tree, or
+    no commit yet.
+    """
+    wanted = set(paths)
+    if not wanted or unavailable(repo) is not None:
+        return None
+    try:
+        changed = _git(repo, "diff", "--name-only", "-z", "--relative", "HEAD", "--", ".")
+        untracked = _git(repo, "ls-files", "--others", "--exclude-standard", "-z")
+    except RuntimeError:
+        return None
+    found = {
+        os.fsdecode(item)
+        for item in (*changed.split(b"\0"), *untracked.split(b"\0"))
+        if item
+    }
+    return sorted(found & wanted)
 
 
 def listing(repo: Path) -> list[str]:
@@ -304,9 +332,31 @@ def build(
     state_dir: Path,
     editable: Iterable[str] = ("**",),
     carry: Iterable[str] = (),
+    leave_out: Iterable[str] = (),
 ) -> Copy:
-    """A fresh directory holding the baseline plus the agent's in-scope work."""
+    """A fresh directory holding the baseline plus the agent's in-scope work.
+
+    Under the protected patterns the copy holds the frozen snapshot and
+    nothing else.  A path there that the baseline did not have (a new test
+    file, whenever it appeared) stays in the working tree and is not copied:
+    a new test module is imported by the run that collects it, and could
+    replace what an existing test is about to call.  ``leave_out`` names
+    further paths to leave out.
+    """
     scope = _normalize_patterns(editable)
+    excluded = tuple(leave_out)
+    judged = _normalize_patterns(manifest.patterns)
+    environments = tuple(baseline.environments)
+
+    def new_under_protection(relative: str) -> bool:
+        # Decided here, from the patterns, not from a list made earlier: a
+        # file planted after the last tamper check is left out all the same.
+        return (
+            relative not in protected
+            and not _beneath(relative, environments)
+            and _matches(relative, judged)
+        )
+
     destination = Path(state_dir) / f"pristine-{uuid.uuid4().hex[:12]}"
     destination.mkdir(parents=True)
     copy = Copy(destination)
@@ -319,6 +369,8 @@ def build(
         }
         # Protected files are written whether or not git lists them.
         for relative in sorted(set(current) | set(baseline.files) | set(protected)):
+            if _beneath(relative, excluded) or new_under_protection(relative):
+                continue
             before, after = baseline.files.get(relative), current.get(relative)
             target = destination / relative
             if before != after:
@@ -360,6 +412,8 @@ def build(
             relative
             for relative in carried(repo, carry)
             if not os.path.lexists(destination / relative)
+            and not _beneath(relative, excluded)
+            and not new_under_protection(relative)
         ]
         carried_ids, carried_modes = _describe(repo, taken, write=False)
         for relative in taken:
@@ -447,6 +501,12 @@ def relocate(lines: Iterable[str], copy: Path, repo: Path) -> tuple[str, ...]:
     return tuple(line.replace(old, new) for line in lines)
 
 
+UNCOMMITTED = "UNCOMMITTED"
+UNCOMMITTED_PROTECTED = (
+    "{count} protected file(s) are new or changed since the last commit: "
+    "{paths}. They are part of this baseline as they are now. If an agent "
+    "wrote them in an earlier session, review them before relying on a verdict."
+)
 PRISTINE_UNAVAILABLE = (
     "TheUstad WARNING: the verifier will run in the working tree, not in a "
     "clean copy ({detail}); files git ignores can affect the result."

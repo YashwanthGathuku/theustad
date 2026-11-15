@@ -395,11 +395,14 @@ files: tests/generated.txt. They were put back, and the agent is not blamed
 for it. ...
 ```
 
-The verifier will usually write them again at every round, and a protected
-file changed during verification is `TAMPERED`, because it cannot be told
-from the agent's code rewriting a test as it runs. So no round can verify
-until the tests write somewhere else, or the protected patterns
-(`--protect`) leave those files out.
+What happens at each round depends on where the verifier runs. In a clean
+copy (a git working tree) the tests write into the copy, and nothing in the
+project changes. In the working tree the verifier will usually write them
+again at every round, and a protected file changed or created during
+verification is `TAMPERED`, because it cannot be told from the agent's code
+rewriting or planting a test as it runs. No round can verify then until the
+tests write somewhere else, or the protected patterns (`--protect`) leave
+those files out.
 
 ### What the census does not defend against
 
@@ -600,7 +603,10 @@ policy and the environment, and can be exported as an in-toto Statement
 (`theustad.py export --format intoto`, see
 [docs/ATTESTATION.md](docs/ATTESTATION.md)). Only the owner, at an
 interactive terminal, can change the acceptance tests mid-session
-(`theustad.py amend`).
+(`theustad.py amend`; `--apply-set-aside` brings back the change a
+`TAMPERED` verdict set aside). A new test file is not a changed test: it
+stays in place and is left out of the run that decides the verdict. See
+[SECURITY.md](SECURITY.md).
 
 ## License and attribution
 

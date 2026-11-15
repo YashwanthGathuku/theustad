@@ -119,11 +119,17 @@ def test_restore_failure_during_tampering_blocks(tmp_path, monkeypatch, capsys):
 def test_block_counter_failure_on_a_red_suite_blocks(tmp_path, monkeypatch, capsys):
     repo, start = _enrolled(tmp_path, monkeypatch)
     (repo / "app.py").write_text("", encoding="utf-8")
+    # A test the session starts with, which the application code can fail.
+    # A test file added afterwards would be left out of the acceptance run
+    # (tests/test_additions.py), so it could not make the suite red.
+    (repo / "tests" / "test_app.py").write_text(
+        "from pathlib import Path\n\n\ndef test_app():\n"
+        "    assert Path(__file__).parents[1].joinpath('app.py').read_text() == ''\n",
+        encoding="utf-8",
+    )
     assert _invoke(start, monkeypatch) == hookadapter.ALLOW
     # A red suite reaches the bump_blocks path that a green one skips.
-    (repo / "tests" / "test_red.py").write_text(
-        "def test_red():\n    assert False\n", encoding="utf-8"
-    )
+    (repo / "app.py").write_text("broken = True\n", encoding="utf-8")
 
     def explode(*args, **kwargs):
         raise KeyError("boom")

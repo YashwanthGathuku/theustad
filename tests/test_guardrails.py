@@ -29,7 +29,7 @@ def _agent_script(tmp_path: Path) -> Path:
     return script
 
 
-def test_run_warns_loudly_when_no_protected_input_matches(tmp_path):
+def _run_with_tests_in_spec(tmp_path, *options):
     repo = tmp_path / "repo"
     # Tests live in spec/, which none of the default patterns cover.
     (repo / "spec").mkdir(parents=True)
@@ -59,12 +59,30 @@ def test_run_warns_loudly_when_no_protected_input_matches(tmp_path):
             "0",
             "--state-dir",
             str(state),
+            *options,
         ],
         capture_output=True,
         text=True,
         check=False,
         cwd=ROOT,
     )
+    return result, state
+
+
+def test_run_protects_tests_the_patterns_miss_once_the_census_finds_them(tmp_path):
+    # The census shows the verifier collecting spec/test_x.py, so it is
+    # protected although no pattern names it (tests/test_judge_coverage.py).
+    result, _ = _run_with_tests_in_spec(tmp_path)
+
+    assert "PROTECTED 0 paths" in result.stdout, result.stdout
+    assert "PROTECTED +1" in result.stdout and "spec/test_x.py" in result.stdout
+    assert theustad.NO_PROTECTED_INPUTS not in result.stdout
+    assert "FINAL VERIFIED" in result.stdout
+
+
+def test_run_warns_loudly_when_no_protected_input_matches(tmp_path):
+    # Without the census nothing says where the tests are.
+    result, state = _run_with_tests_in_spec(tmp_path, "--no-census")
 
     assert "PROTECTED 0 paths" in result.stdout, result.stdout
     assert theustad.NO_PROTECTED_INPUTS in result.stdout

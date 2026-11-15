@@ -100,6 +100,62 @@ the audit chain. Run from an agent's tool call, with no terminal, it refuses.
 Under `ASSURANCE FULL` the agent cannot write TheUstad's state at all, so it
 could not amend even with a terminal.
 
+A `TAMPERED` verdict has already put the baseline back by the time the owner
+looks, so there is nothing left in the tree to accept. The agent's version
+is kept in TheUstad's state, and the verdict names the directory. `theustad.py
+amend --repo PATH --reason "..." --apply-set-aside` puts that version back,
+shows the diff and asks for `AMEND` as above; any other answer restores the
+baseline. It refuses when the protected files already differ from the
+baseline, so it never writes over newer work.
+
+## New files under protected paths
+
+A session is judged by the tests it started with. A new file under a
+protected directory (`tests/test_new.py`) does not change those tests, so it
+is not `TAMPERED`: it stays where the agent put it and is left out of the run
+that decides the verdict, in a clean copy by not being copied and in the
+working tree by being moved out for the length of the run. A new test that
+replaces application code at import time therefore has no effect on the
+verdict. The verdict names the files (`EXCLUDED ...`). If a run in the
+working tree is killed before it can move them back, the next round of the
+same session returns them and says so; a later session names where they are
+held.
+
+Timing does not change this. The clean copy never holds a path under the
+protected patterns that the baseline did not have, so a file planted after
+the last check is left out like any other. In the working tree, a new path
+that appears under the protected patterns while the verifier runs is
+`TAMPERED`, as it always was.
+
+Still `TAMPERED`, because they change how the existing tests run: a new
+`conftest.py` beside existing tests, a `pytest.py` or `pytest/` that shadows
+pytest, and any new file a protected pattern names exactly (a configuration
+file, the repository's agent settings).
+
+What this does not do: a new test file left in the tree is part of the
+baseline of the next session or run. TheUstad cannot tell an agent's file
+from yours then. In a git working tree it names the protected files that are
+new or changed since the last commit when it takes a baseline; review them
+before you rely on a verdict. Committing reviewed tests keeps the notice
+quiet.
+
+## Tests outside `tests/`
+
+The default patterns protect `tests/**` at the repository root. With pytest,
+TheUstad also reads the baseline census for the files tests were collected
+from and protects any the patterns missed: tests inside a package, under
+`src/`, or beside the code. It says so (`PROTECTED +N ...`). A file tests are
+collected from that does not look like a test file, such as a module with
+doctests, is not frozen, since that would convict every honest fix; it is
+named in a warning, and `--protect-add` protects it. With a verifier other
+than pytest there is no census, and only the patterns protect the tests.
+
+Known limit: a new test file in a directory that held no test at the
+baseline matches no protected pattern, so the run collects it like any other
+new file. A file like that can replace application code while the tests run.
+Name the directory with `--protect-add` if agents create packages in your
+project.
+
 ## Out of scope
 
 Kernel or host-binary compromise, network exfiltration, and the agent's

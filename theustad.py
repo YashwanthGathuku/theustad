@@ -42,11 +42,15 @@ from theustadlib.freezer import (
     DEFAULT_PATTERNS,
     Manifest,
     Tampering,
+    apply_set_aside,
     check,
     count_files,
     freeze,
+    latest_set_aside,
+    mark_applied,
     restore,
     revert,
+    split_additions,
 )
 from theustadlib.agents import PRESETS
 from theustadlib.guard import (
@@ -614,6 +618,12 @@ def build_hook_parser() -> argparse.ArgumentParser:
     amend_parser.add_argument("--reason", required=True, help="why the acceptance tests change")
     amend_parser.add_argument("--session-id", help="one session; default every live session here")
     amend_parser.add_argument("--vendor", default="claude")
+    amend_parser.add_argument(
+        "--apply-set-aside",
+        action="store_true",
+        help="first put back the agent's change to the protected files that the "
+        "last TAMPERED verdict set aside, so it can be reviewed and accepted",
+    )
 
     capture_parser = commands.add_parser(
         "capture",
@@ -679,6 +689,60 @@ def _protected_diff(manifest, changes, repo: Path) -> list[str]:
     return lines
 
 
+def _judge_changes(binding) -> tuple[Manifest, Tampering, list[str]]:
+    """A session's baseline, what tampers with it now, and the new files."""
+    manifest, changes = hookadapter.protected_changes(binding)
+    tampering, additions = split_additions(changes, manifest.patterns)
+    return manifest, tampering, additions
+
+
+def _apply_set_aside(sessions, repo: Path):
+    """Put the last set-aside change back into the tree for the owner to review.
+
+    A TAMPERED verdict restores the baseline, so by the time the owner
+    looks there is nothing left for plain ``amend`` to accept.  The agent's
+    version was kept (``freezer.keep_aside``); this re-applies it.  Returns
+    ``(session, set-aside directory)``, or an exit code when there is
+    nothing it can safely do.
+    """
+    held = [
+        (binding, kept)
+        for binding in sessions
+        if (kept := latest_set_aside(binding.state_dir)) is not None
+    ]
+    if not held:
+        _console_output(
+            f"THEUSTAD_ERROR nothing was set aside for a live session in {repo}; "
+            "plain `amend` accepts the protected files as they are now",
+            stream=sys.stderr,
+        )
+        return 2
+    if len(held) > 1:
+        _console_output(
+            "THEUSTAD_ERROR more than one live session set a change aside; name one "
+            "with --session-id: "
+            + ", ".join(f"{binding.vendor} {binding.session_id}" for binding, _ in held),
+            stream=sys.stderr,
+        )
+        return 2
+    binding, kept = held[0]
+    _, pending, _ = _judge_changes(binding)
+    if pending:
+        # Writing the kept copy over these would lose them, which is the
+        # very thing setting changes aside is there to stop.
+        _console_output(
+            "THEUSTAD_ERROR the protected files already differ from the baseline "
+            f"(modified {pending.modified}, deleted {pending.deleted}, added "
+            f"{pending.added}); --apply-set-aside would overwrite them. Plain "
+            "`amend` accepts them as they are.",
+            stream=sys.stderr,
+        )
+        return 2
+    touched = apply_set_aside(repo, kept)
+    _console_output(f"APPLIED_SET_ASIDE {kept}: {', '.join(touched) or 'nothing'}")
+    return binding, kept
+
+
 def _amend(args: argparse.Namespace) -> int:
     repo = args.repo.resolve(strict=True)
     if not args.reason.strip():
@@ -709,6 +773,11 @@ def _amend(args: argparse.Namespace) -> int:
             stream=sys.stderr,
         )
         return 2
+    applied = None
+    if args.apply_set_aside:
+        applied = _apply_set_aside(sessions, repo)
+        if isinstance(applied, int):
+            return applied
     changed_any = False
     for binding in sessions:
         manifest, changes = hookadapter.protected_changes(binding)
@@ -729,8 +798,28 @@ def _amend(args: argparse.Namespace) -> int:
         f"acceptance baseline ({args.reason.strip()}): "
     )
     if answer.strip() != AMEND_WORD:
+        if applied is not None:
+            # Declined: the tree goes back to what it was before the kept
+            # change was applied.  New files the agent added stay.
+            binding, _ = applied
+            manifest, _, additions = _judge_changes(binding)
+            restore(repo, manifest, keep=additions)
         _console_output("NOT_AMENDED")
         return 1
+    if applied is not None:
+        binding, kept = applied
+        _, still, _ = _judge_changes(binding)
+        if not still:
+            # A Stop that fired meanwhile has restored the baseline: what
+            # the owner approved is no longer what would be accepted.
+            _console_output(
+                "THEUSTAD_ERROR the protected files went back to the baseline while "
+                "you were deciding (a hook judged the session); nothing was amended. "
+                "Run the command again.",
+                stream=sys.stderr,
+            )
+            return 2
+        mark_applied(kept)
     for binding in sessions:
         record = hookadapter.amend_session(binding, args.reason)
         census_armed = (record.get("census") or {}).get("armed")
