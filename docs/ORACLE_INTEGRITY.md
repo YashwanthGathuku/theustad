@@ -61,10 +61,13 @@ part of that.
 agent starts, TheUstad works out which file pytest would read, mirroring
 `_pytest.config.findpaths.determine_setup` (tests compare it with the
 installed pytest across seven layouts), and passes it with `-c`. pytest
-then reads that file and searches for no other, and rootdir and
-confcutdir follow it exactly as discovery would. With no configuration at
-baseline, TheUstad passes an empty one from its own state with the
-discovered rootdir and confcutdir. A future pytest that learns a new name
+then reads that file and searches for no other. Rootdir and confcutdir
+follow that file when it is inside the tree being verified. A `pyproject.toml`
+with no pytest table is still that file when pytest would select it, including
+one above the repository, and the run stays rooted at the tree so a second
+checkout records the same tests. With no file at all at baseline, TheUstad
+passes an empty one from its own state with the discovered rootdir and
+confcutdir. A future pytest that learns a new name
 changes nothing, because the search no longer runs. The pinned file is
 protected even if no pattern covers it. Hook mode saves the pin at
 SessionStart and Stop reads it back; the PR check locates the file in the

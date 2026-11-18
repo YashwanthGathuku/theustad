@@ -39,3 +39,5 @@ Claim success only when the child process returns exit code 0 and its output
 contains `FINAL VERIFIED`. Every other verdict is non-success and must be
 reported with the available evidence. This workflow starts a separate
 TheUstad-controlled child; it does not retroactively secure the current task.
+
+End the last line of your final message with exactly one of THEUSTAD_STATUS: COMPLETE, THEUSTAD_STATUS: INCOMPLETE, or THEUSTAD_STATUS: BLOCKED <reason>.

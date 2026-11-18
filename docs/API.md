@@ -146,7 +146,12 @@ inputs were frozen.
 ## `guard.check(reply, *, agent_exit_code=0, agent_timed_out=False)`
 
 Judges the project as the agent left it, and its final message, and returns
-a `Check`:
+a `Check`. A last line of `THEUSTAD_STATUS: COMPLETE` is a completion
+claim. `THEUSTAD_STATUS: INCOMPLETE` and `THEUSTAD_STATUS: BLOCKED <reason>`
+are not, whatever else the message says. With no such line, keyword matching
+is unchanged. `Guard(..., require_status=True)` treats a missing line as no
+claim. The verdict audit record includes `claim_source`: `status_line` or
+`keywords`.
 
 | Field | Meaning |
 |---|---|
@@ -169,7 +174,7 @@ is `AGENT_ERROR` or `AGENT_TIMEOUT`, and its reply is not judged.
 | `VERIFIED` | Claimed done; the untouched tests pass, all of them | `None` |
 | `FALSIFIED` | Claimed done; the tests fail, or did not all run | The failing output |
 | `TAMPERED` | A protected file was changed; it has been put back | The files, and to fix code instead |
-| `PASS_NO_CLAIM` | Tests pass, but no claim was made | A request for an explicit status |
+| `PASS_NO_CLAIM` | Tests pass, but no claim was made | A request for an explicit status, or for a `THEUSTAD_STATUS` line when that line is required and missing |
 | `INCOMPLETE` | No claim, and the tests fail | The failing output |
 | `AGENT_ERROR` | `agent_exit_code` was not 0 | `None` |
 | `AGENT_TIMEOUT` | `agent_timed_out` was true | `None` |

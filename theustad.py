@@ -6,6 +6,7 @@ import json
 import math
 import os
 import shlex
+import shutil
 import sys
 import tempfile
 import time
@@ -37,7 +38,7 @@ from theustadlib.census import (
 from theustadlib.chain import AuditChain
 from theustadlib.chain import verify as verify_audit_chain
 from theustadlib.chain import load_public_key, verify_signed
-from theustadlib.claims import Claim, find_claims
+from theustadlib.claims import STATUS_INSTRUCTION, Claim, find_claims
 from theustadlib.freezer import (
     DEFAULT_PATTERNS,
     Manifest,
@@ -80,6 +81,7 @@ from theustadlib.verifier import (
     VerificationResult,
     default_argv,
     parse_command as parse_verifier_command,
+    preflight,
     run as run_verifier,
 )
 
@@ -134,6 +136,7 @@ class TheUstadRunner:
         census_runner: VerifierRunner | None = None,
         claim_finder: ClaimFinder = find_claims,
         output: Output = _console_output,
+        require_status: bool = False,
     ):
         if max_retries < 0:
             raise ValueError("max_retries cannot be negative")
@@ -167,7 +170,18 @@ class TheUstadRunner:
         # and only when it should" stays a checkable property.
         self.census_runner = census_runner or run_verifier
         self.claim_finder = claim_finder
+        self.require_status = require_status
         self.output = output
+
+    def _task_for_agent(self) -> str:
+        """The task text, with the status-line instruction on the first turn."""
+        task = self.task
+        if STATUS_INSTRUCTION in task:
+            return task
+        stripped = task.rstrip()
+        if not stripped:
+            return STATUS_INSTRUCTION
+        return f"{stripped}\n\n{STATUS_INSTRUCTION}"
 
     def _record_session(
         self,
@@ -211,6 +225,7 @@ class TheUstadRunner:
             verifier_runner=self.verifier_runner,
             census_runner=self.census_runner,
             claim_finder=self.claim_finder,
+            require_status=self.require_status,
         )
         rounds: list[RoundResult] = []
         resume_message: str | None = None
@@ -218,7 +233,9 @@ class TheUstadRunner:
 
         for round_number in range(1, self.max_retries + 2):
             if resume_message is None:
-                agent_result = self.session.start(self.task, on_line=self.output)
+                agent_result = self.session.start(
+                    self._task_for_agent(), on_line=self.output
+                )
             else:
                 guard.audit.append(
                     round_number=round_number,
@@ -404,6 +421,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--max-retries", type=_nonnegative, default=3)
     parser.add_argument("--timeout", type=_positive, default=600.0)
+    parser.add_argument(
+        "--require-status",
+        action="store_true",
+        help=(
+            "a final message with no THEUSTAD_STATUS line is not a completion "
+            "claim, even when it matches completion keywords"
+        ),
+    )
     parser.add_argument("--log", type=Path, help="directory for timestamped audit logs")
     parser.add_argument("--no-color", action="store_true")
     parser.add_argument(
@@ -506,9 +531,25 @@ def build_hook_parser() -> argparse.ArgumentParser:
         help="time the verifier first and refuse an unsafe hook timeout",
     )
     enroll_parser.add_argument(
+        "--force-verifier",
+        action="store_true",
+        help=(
+            "enroll even when the verifier cannot run the project's tests; "
+            "the refusal is stored on the policy"
+        ),
+    )
+    enroll_parser.add_argument(
         "--max-blocks", type=_positive_integer, default=5, metavar="N"
     )
     enroll_parser.add_argument("--require-claim", action="store_true")
+    enroll_parser.add_argument(
+        "--require-status",
+        action="store_true",
+        help=(
+            "a final message with no THEUSTAD_STATUS line is not a completion "
+            "claim, even when it matches completion keywords"
+        ),
+    )
     enroll_parser.add_argument(
         "--no-pristine",
         action="store_true",
@@ -1508,23 +1549,54 @@ def _enroll(args: argparse.Namespace) -> int:
                         "still verifying. Run `install-hooks` again first."
                     )
 
-    if args.calibrate:
-        p95, timed_out = _calibrate(repo, verifier_argv, args.timeout)
-        _console_output(f"CALIBRATE p95 {p95:.1f}s (slowest of 3 runs)")
-        if timed_out or p95 >= args.timeout:
-            raise ValueError(
-                f"verifier p95 {p95:.1f}s does not fit the {args.timeout:g}s "
-                "verifier deadline, so every Stop would time out and the run "
-                f"could never verify. Rerun with --timeout {math.ceil(p95) + 1} "
-                "or faster tests."
-            )
-        # The hook budget needs no separate check here: the static relation
-        # above already guarantees hook_timeout >= timeout + margin, and p95
-        # is now known to be under timeout.
-        _console_output(
-            f"CALIBRATE fits VERIFIER_DEADLINE {args.timeout:g}s and "
-            f"HOOK_TIMEOUT {hook_timeout:g}s"
-        )
+    # Always, not only with --calibrate: a pytest that exits 2, or the
+    # default interpreter failing to import the project, must not become a
+    # policy that falsifies every round without saying why.
+    # The run happens before any session baseline exists. Snapshot the
+    # protected paths and put them back, including when enrollment is
+    # refused: a test that writes one would otherwise be frozen later as
+    # the baseline.
+    scratch = Path(tempfile.mkdtemp(prefix="theustad-preflight-"))
+    try:
+        manifest = freeze(repo, _hook_patterns(args), scratch)
+        try:
+            report = preflight(verifier_argv, repo, args.timeout)
+            refusal = None
+            if not report.ok:
+                _console_output(
+                    f"VERIFIER_UNUSABLE {report.reason}", stream=sys.stderr
+                )
+                if report.hint:
+                    _console_output(report.hint, stream=sys.stderr)
+                if not args.force_verifier:
+                    return 2
+                refusal = {
+                    "exit_code": report.exit_code,
+                    "reason": report.reason,
+                    "hint": report.hint,
+                }
+
+            if args.calibrate:
+                p95, timed_out = _calibrate(repo, verifier_argv, args.timeout)
+                _console_output(f"CALIBRATE p95 {p95:.1f}s (slowest of 3 runs)")
+                if timed_out or p95 >= args.timeout:
+                    raise ValueError(
+                        f"verifier p95 {p95:.1f}s does not fit the {args.timeout:g}s "
+                        "verifier deadline, so every Stop would time out and the run "
+                        f"could never verify. Rerun with --timeout {math.ceil(p95) + 1} "
+                        "or faster tests."
+                    )
+                # The hook budget needs no separate check here: the static relation
+                # above already guarantees hook_timeout >= timeout + margin, and p95
+                # is now known to be under timeout.
+                _console_output(
+                    f"CALIBRATE fits VERIFIER_DEADLINE {args.timeout:g}s and "
+                    f"HOOK_TIMEOUT {hook_timeout:g}s"
+                )
+        finally:
+            revert(repo, manifest)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
     policy = enrollment.Policy(
         repo=str(repo),
@@ -1533,12 +1605,14 @@ def _enroll(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         max_blocks=args.max_blocks,
         require_claim=args.require_claim,
+        require_status=args.require_status,
         census=not args.no_census,
         strict=args.strict,
         pristine=not args.no_pristine,
         editable=tuple(args.editable or ("**",)),
         carry=tuple(args.carry or ()),
         hook_timeout=hook_timeout,
+        verifier_refusal=refusal,
     )
     policy_path = enrollment.save_policy(policy)
     _console_output(f"ENROLLED {repo}")
@@ -1648,6 +1722,7 @@ def _status(args: argparse.Namespace) -> int:
     _console_output(f"PROTECTED_PATTERNS {len(policy.patterns)}")
     _console_output(f"MAX_BLOCKS {policy.max_blocks}")
     _console_output(f"REQUIRE_CLAIM {str(policy.require_claim).lower()}")
+    _console_output(f"REQUIRE_STATUS {str(policy.require_status).lower()}")
     _console_output(f"CENSUS {str(policy.census).lower()}")
     _console_output(f"STRICT {str(policy.strict).lower()}")
     _console_output(f"PRISTINE {str(policy.pristine).lower()}")
@@ -2102,6 +2177,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             with_clean_copy=not getattr(args, "no_pristine", False),
             editable=tuple(getattr(args, "editable", None) or ("**",)),
             carry=tuple(getattr(args, "carry", None) or ()),
+            require_status=bool(getattr(args, "require_status", False)),
         )
         return runner.run().exit_code
     except Exception as error:

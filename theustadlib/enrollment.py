@@ -165,6 +165,8 @@ class Policy:
     timeout: float = 300.0
     max_blocks: int = 5
     require_claim: bool = False
+    # A missing THEUSTAD_STATUS line is not a claim, even when keywords match.
+    require_status: bool = False
     hook_timeout: float | None = None
     census: bool = True
     # At the block ceiling hook mode normally lets the stop through, loudly,
@@ -177,6 +179,9 @@ class Policy:
     pristine: bool = True
     editable: tuple[str, ...] = ("**",)
     carry: tuple[str, ...] = ()
+    # Set only by ``enroll --force-verifier`` when preflight refused the
+    # command. Absent on a policy whose verifier could run.
+    verifier_refusal: dict[str, Any] | None = None
     version: int = POLICY_VERSION
 
     def __post_init__(self) -> None:
@@ -217,6 +222,8 @@ class Policy:
             )
         if not isinstance(self.require_claim, bool):
             raise ValueError("require_claim must be boolean")
+        if not isinstance(self.require_status, bool):
+            raise ValueError("require_status must be boolean")
         if not isinstance(self.strict, bool):
             raise ValueError("strict must be boolean")
         hook_timeout = self.hook_timeout
@@ -242,6 +249,26 @@ class Policy:
                 "or lower --timeout."
             )
         object.__setattr__(self, "hook_timeout", hook_timeout)
+        refusal = self.verifier_refusal
+        if refusal is not None:
+            if not isinstance(refusal, dict):
+                raise ValueError("verifier_refusal must be an object")
+            reason = refusal.get("reason")
+            hint = refusal.get("hint")
+            exit_code = refusal.get("exit_code", None)
+            if not isinstance(reason, str) or not reason:
+                raise ValueError("verifier_refusal reason must be a string")
+            if not isinstance(hint, str):
+                raise ValueError("verifier_refusal hint must be a string")
+            if exit_code is not None and (
+                isinstance(exit_code, bool) or not isinstance(exit_code, int)
+            ):
+                raise ValueError("verifier_refusal exit_code must be an integer")
+            object.__setattr__(
+                self,
+                "verifier_refusal",
+                {"exit_code": exit_code, "reason": reason, "hint": hint},
+            )
         if isinstance(self.version, bool) or not isinstance(self.version, int):
             raise ValueError("policy version must be an integer")
         if self.version != POLICY_VERSION:
@@ -261,6 +288,7 @@ class Policy:
             verifier_argv = value["verifier_argv"]
             patterns = value.get("patterns", list(HOOK_PATTERNS))
             require_claim = value.get("require_claim", False)
+            require_status = value.get("require_status", False)
             supervise = value.get("census", True)
             strict = value.get("strict", False)
             clean = value.get("pristine", True)
@@ -281,10 +309,15 @@ class Policy:
                 raise ValueError("patterns must be a string array")
             if not isinstance(require_claim, bool):
                 raise ValueError("require_claim must be boolean")
+            if not isinstance(require_status, bool):
+                raise ValueError("require_status must be boolean")
             if not isinstance(supervise, bool):
                 raise ValueError("census must be boolean")
             if not isinstance(strict, bool):
                 raise ValueError("strict must be boolean")
+            refusal = value.get("verifier_refusal")
+            if refusal is not None and not isinstance(refusal, dict):
+                raise ValueError("verifier_refusal must be an object")
             return cls(
                 repo=str(value["repo"]),
                 verifier_argv=tuple(verifier_argv),
@@ -292,6 +325,7 @@ class Policy:
                 timeout=float(value.get("timeout", 300.0)),
                 max_blocks=int(value.get("max_blocks", 5)),
                 require_claim=require_claim,
+                require_status=require_status,
                 census=supervise,
                 strict=strict,
                 pristine=clean,
@@ -302,6 +336,7 @@ class Policy:
                     if value.get("hook_timeout") is not None
                     else None
                 ),
+                verifier_refusal=refusal,
                 version=int(value.get("version", POLICY_VERSION)),
             )
         except (KeyError, TypeError, ValueError) as error:

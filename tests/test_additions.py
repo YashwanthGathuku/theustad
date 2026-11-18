@@ -765,7 +765,10 @@ def test_a_new_session_names_files_another_session_left_out(tmp_path):
     started = session._hook("SessionStart", {**session._start(), "session_id": "second-session"})
 
     assert started.returncode == 0, started.stderr
-    assert "tests/test_more.py" in started.stdout and str(held.parents[1]) in started.stdout
+    # stdout is the hook's JSON. A Windows path is escaped there; the
+    # message the host shows is the decoded systemMessage.
+    message = json.loads(started.stdout)["systemMessage"]
+    assert "tests/test_more.py" in message and str(held.parents[1]) in message
     # Named, not moved: the other session may still be verifying.
     assert held.is_file() and not (session.repo / "tests" / "test_more.py").exists()
 

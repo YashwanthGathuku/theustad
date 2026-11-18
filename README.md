@@ -228,6 +228,16 @@ instead of writing a policy that cannot work. A verifier that exceeds its
 deadline at run time is killed by process group and reported as
 `VERIFIER_TIMEOUT` with exit code 2, which blocks.
 
+`enroll` also runs the verifier once, every time, and refuses (exit 2) when a
+pytest command cannot run the project's tests: exit 3, 4 or 5, a timeout, or
+`No module named` for pytest or for a module that is in the repository. Exit
+2 is accepted when pytest itself stopped the run. Protected files that run writes are put
+back before the policy is saved. The default command is the Python running
+TheUstad with `-I -m pytest`, which usually cannot import the project. The
+message names the fix, the project's own interpreter. `--force-verifier`
+records that refusal and enrolls anyway. The wrapper, hook mode and the pull
+request check warn with `THEUSTAD_WARNING VERIFIER_UNUSABLE` and do not block.
+
 The hook entry point refuses `--verifier`, `--repo`, `--protect`, timeout, and
 state arguments. It binds the initial `session_id` to the enrolled repository,
 preserves the original baseline across resume/compact `SessionStart` events,

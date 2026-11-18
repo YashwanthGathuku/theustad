@@ -25,3 +25,5 @@ python3 "${CLAUDE_PLUGIN_ROOT}/theustad.py" status --repo "${CLAUDE_PROJECT_DIR}
 Do not run `enroll`, `unenroll`, `install-hooks`, or `uninstall-hooks`
 yourself. They set the policy that judges your own work, so a person runs
 them.
+
+End the last line of your final message with exactly one of THEUSTAD_STATUS: COMPLETE, THEUSTAD_STATUS: INCOMPLETE, or THEUSTAD_STATUS: BLOCKED <reason>.

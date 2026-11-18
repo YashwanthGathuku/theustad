@@ -21,7 +21,14 @@ For each pull request, TheUstad:
 5. Runs the base commit's tests on the base commit to record which tests
    exist (the [test census](../README.md#test-census)), then runs them on the
    change and requires every one to run again.
-6. Writes a verdict, a job summary and a SHA-256 audit chain.
+6. Runs the verifier once on the base commit before trusting it. A pytest
+   command that exits 3, 4 or 5, times out, or prints `No module named` for
+   pytest or for a module that is in the repository is
+   `THEUSTAD_WARNING VERIFIER_UNUSABLE` in the job output and an audit
+   warning. Exit 2 is accepted when pytest itself stopped the run. The check
+   still judges the change. A command that is not pytest is warned only when
+   it could not be started.
+7. Writes a verdict, a job summary and a SHA-256 audit chain.
 
 | Verdict | Meaning | Exit |
 |---|---|---|
@@ -206,10 +213,13 @@ the action uses.
   the pull request's code and is weaker for it. A plain `pip install .`, a
   flat layout, or `--no-census` avoids that.
 - **`pyproject.toml`, `setup.cfg` and `tox.ini` are protected** by default,
-  because each can carry pytest configuration. A pull request that only
-  changes dependencies there is still reported as `TAMPERED`. If that is
-  normal for your project, move the pytest configuration to `pytest.ini` and
-  set `protect` in `.theustad.json`.
+  because each can carry pytest configuration. A pull request that changes
+  a table that decides how the tests run (`tool.pytest`, `tool.coverage.*`,
+  `tool.tox`, `tool:pytest`, `coverage:*`, `pytest`, `testenv*`), or that
+  leaves the file unparseable, is `TAMPERED` and the base copy is restored.
+  A change outside those tables, such as adding a dependency, is kept and
+  reported as `CONFIG_EDITED`. On Python 3.10, `pyproject.toml` is still
+  compared as a whole file.
 - **New tests are not run by this check.** They are excluded so they cannot
   influence the existing ones; your ordinary CI still runs them.
 - **Tests that write into protected paths while running** (snapshot tests

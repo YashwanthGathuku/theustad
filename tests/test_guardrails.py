@@ -282,7 +282,12 @@ def test_both_oracles_refuse_a_symlinked_audit_path(tmp_path):
     chain = AuditChain(tmp_path)
     chain.append(round_number=1, kind="verdict", data={"v": "X"})
     link = tmp_path / "linked.jsonl"
-    link.symlink_to(chain.path)
+    try:
+        link.symlink_to(chain.path)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("native Windows process lacks symlink privilege")
+        raise
 
     result = _oracle(link)
 

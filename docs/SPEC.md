@@ -73,7 +73,7 @@ theustad.py (CLI + round loop)
   ├── theustadlib/events.py     JSONL adapters and thread id
   ├── theustadlib/claims.py     final-message completion classifier
   ├── theustadlib/freezer.py    protected manifest, snapshot, diff, restore
-  ├── theustadlib/verifier.py   trusted argv execution and timeout
+  ├── theustadlib/verifier.py   trusted argv execution, timeout, and preflight
   ├── theustadlib/session.py    spawn/resume, streaming, process group
   └── theustadlib/chain.py      SHA-256 hash chain
 
@@ -171,11 +171,53 @@ The classifier is a deterministic heuristic, not semantic proof. TheUstad
 verifies only the configured invariant, not every possible meaning in
 the agent's prose.
 
+A status line on the last non-empty line of that message decides before
+the keywords do. `find_status` reads only that line. The match is
+case-sensitive and exact, including one space after the colon:
+
+| Last non-empty line | Completion claim? |
+|---|---|
+| `THEUSTAD_STATUS: COMPLETE` | yes |
+| `THEUSTAD_STATUS: INCOMPLETE` | no, whatever the prose says |
+| `THEUSTAD_STATUS: BLOCKED <reason>` | no; the reason is kept. An empty reason is not a status line |
+| anything else, including a different case or spacing | no status line; keywords run as above |
+
+A line inside a code fence, a fence marker, or a markdown quote (`>`) is
+not read. `decide_claim` returns the claim, `source` (`status_line` or
+`keywords`), and the status. Verdict records in the wrapper and in hook
+mode carry `claim_source` with that source. The pull request check never
+sees an agent message, so it does not read a status line and its verdict
+record has no `claim_source`.
+
+The wrapper appends one sentence to the task text. Hook mode adds that
+same sentence to the SessionStart message and to every block message.
+The skill files carry it too: `skills/audit/SKILL.md`,
+`skills/doctor/SKILL.md`, `skills/run/SKILL.md`, and
+`claude-code/skills/status/SKILL.md`.
+
+`enroll --require-status` (and the wrapper's `--require-status`) treats a
+missing line as no claim. Keywords are not used. A passing verifier is
+`PASS_NO_CLAIM`, and the message asks for the line. `INCOMPLETE` and
+`BLOCKED` stay non-claims. The keyword request for an explicit completion
+status is unchanged when the line is not required.
+
 ### 4.3 `freezer.py`
 
 - `freeze(repo, patterns, state_dir) -> Manifest`.
 - `check(repo, manifest) -> Tampering` reports modified, deleted, and
-  newly added protected paths.
+  newly added protected paths. `pyproject.toml`, `setup.cfg` and `tox.ini`
+  are compared by the tables that decide how the tests run, parsed, not by
+  bytes. Judged tables: `tool.pytest` (including `tool.pytest.ini_options`),
+  `tool.coverage.*` and `tool.tox` in `pyproject.toml`; `tool:pytest` and
+  `coverage:*` in `setup.cfg`; `pytest` and `testenv*` in `tox.ini`. On
+  Python 3.10, `pyproject.toml` stays a whole-file comparison because
+  `tomllib` is missing. A change only outside those tables is not
+  tampering: the file stays, and `config_edits` names the tables
+  (`CONFIG_EDITED <file>: <tables>` on the console and as an audit
+  warning). A judged-table change, or a file that no longer parses, is
+  tampering: the whole file is restored and `keep_aside` keeps the agent's
+  version. The clean copy uses the agent's file when only unjudged tables
+  changed. The pull request check uses the same rule for modified files.
 - `restore(repo, manifest, keep=())` restores originals and removes planted
   protected paths, except the new paths named in `keep`.
 - `split_additions(tampering, patterns)` separates new files under protected
@@ -308,6 +350,11 @@ Round order:
 | one or more | nonzero | `FALSIFIED` | no |
 | none | 0 | `PASS_NO_CLAIM` | no; resume once asking for explicit status |
 | none | nonzero | `INCOMPLETE` | no |
+
+A `THEUSTAD_STATUS: COMPLETE` line counts as a claim. `INCOMPLETE` and
+`BLOCKED` count as none. With no status line the keyword column applies.
+`--require-status` with no line is the "none" row, and the resume message
+asks for the line.
 
 11. Only `VERIFIED` exits 0. All other terminal outcomes exit nonzero.
 12. Log `final` and print the root hash.

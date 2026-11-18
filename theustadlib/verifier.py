@@ -1,6 +1,8 @@
 """Trusted verifier command parsing and execution."""
 
+import errno
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -210,6 +212,32 @@ def _is_env(token: str) -> bool:
     if name.endswith(".exe"):
         name = name[: -len(".exe")]
     return name == "env"
+
+
+def command_after_noop_env(argv: Sequence[str]) -> list[str] | None:
+    """The command a no-op ``env`` would launch, or ``None``.
+
+    ``env -- python -m pytest`` changes nothing about the environment. Where
+    ``env`` itself is not installed, that command is still the one that was
+    named. An ``env`` that ignores, unsets, assigns or changes directory is
+    not this case: skipping it would run a different command.
+    """
+    if not argv or not _is_env(argv[0]):
+        return None
+    if any(True for _ in _launcher_actions(argv, len(argv))):
+        return None
+    index = 1
+    options = True
+    while index < len(argv):
+        token = argv[index]
+        if options and token == "--":
+            options = False
+            index += 1
+            continue
+        if options and (token.startswith("-") or "=" in token):
+            return None
+        return list(argv[index:])
+    return None
 
 
 def _env_index(argv: Sequence[str], before: int) -> int | None:
@@ -611,6 +639,32 @@ def with_fresh_bytecode(argv: Sequence[str], prefix: str) -> list[str]:
     return command
 
 
+def _missing_program(error: OSError) -> bool:
+    return isinstance(error, FileNotFoundError) or error.errno == errno.ENOENT
+
+
+def _open_verifier(
+    command: Sequence[str],
+    repo: str | os.PathLike[str],
+    environment: dict[str, str],
+    bytecode_prefix: str,
+    pass_fds: Sequence[int],
+) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        with_fresh_bytecode(command, bytecode_prefix),
+        cwd=Path(repo),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        shell=False,
+        start_new_session=os.name == "posix",
+        env=environment,
+        pass_fds=tuple(pass_fds),
+    )
+
+
 def run(
     argv: Sequence[str] | None,
     repo: str | os.PathLike[str],
@@ -642,19 +696,17 @@ def run(
         prefix="theustad-bytecode-", ignore_cleanup_errors=True
     ) as fresh:
         environment[PYCACHE_PREFIX_VARIABLE] = fresh
-        process = subprocess.Popen(
-            with_fresh_bytecode(command, fresh),
-            cwd=Path(repo),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            shell=False,
-            start_new_session=os.name == "posix",
-            env=environment,
-            pass_fds=tuple(pass_fds),
-        )
+        try:
+            process = _open_verifier(command, repo, environment, fresh, pass_fds)
+        except OSError as error:
+            # ``env -- command`` is the command. Windows has no env, and a
+            # launcher that changes nothing must not make the verifier
+            # unstartable.
+            fallback = command_after_noop_env(command)
+            if fallback is None or not _missing_program(error):
+                raise
+            command = fallback
+            process = _open_verifier(command, repo, environment, fresh, pass_fds)
         try:
             output, _ = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -682,3 +734,139 @@ def run(
         timed_out=timed_out,
         warning=warning,
     )
+
+
+@dataclass(frozen=True)
+class Preflight:
+    """Whether a verifier can run the project's tests at all.
+
+    ``ok`` means the command started and, for pytest, collected or ran
+    something. Exit 2 is included when pytest itself stopped the run. A
+    usage error, a timeout, or an interpreter that cannot import the project
+    is not a verdict: it is a verifier that cannot judge the work.
+    """
+
+    ok: bool
+    exit_code: int | None
+    reason: str
+    hint: str
+
+
+# pytest's own exit codes, from its documentation. 0 and 1 mean the run
+# happened. 3, 4 and 5 mean it did not. 2 means pytest itself stopped:
+# ``pytest.exit()`` or a collection error, which the census already records,
+# unless this interpreter could not import the project.
+_PYTEST_UNUSABLE = {
+    2: "interrupted",
+    3: "internal error",
+    4: "usage error",
+    5: "no tests collected",
+}
+# The bang line pytest prints when it stops. The Exit form is pytest.exit();
+# "Interrupted:" is a collection error. A command that only exits 2 prints
+# neither. Same Exit shape as census._EXIT_MARKER.
+_PYTEST_STOPPED = re.compile(
+    r"^!+ (?:_pytest\.outcomes\.)?Exit(?:: .*| !+)?$"
+    r"|^!+ Interrupted:",
+    re.MULTILINE,
+)
+_MISSING_MODULE = re.compile(r"No module named ['\"]([^'\"]+)['\"]")
+INTERPRETER_HINT = (
+    "use the project's own interpreter, for example "
+    '--verifier "/path/to/project/.venv/bin/python -m pytest -q"'
+)
+UNUSABLE_WARNING = "THEUSTAD_WARNING VERIFIER_UNUSABLE"
+
+
+def _module_is_in_repo(repo: Path, module: str) -> bool:
+    """Whether ``module`` is a top-level package or module of ``repo``.
+
+    ``src/widget`` counts: that layout is exactly what an isolated interpreter
+    fails to import. A name that does not exist in the tree is the project's
+    own broken import, which the verifier did run.
+    """
+    top = module.split(".", 1)[0]
+    if not top.isidentifier():
+        return False
+    for root in (repo, repo / "src"):
+        if (root / f"{top}.py").is_file():
+            return True
+        package = root / top
+        if not package.is_dir():
+            continue
+        if (package / "__init__.py").is_file() or any(package.glob("*.py")):
+            return True
+    return False
+
+
+def _interpreter_import_line(output: str, repo: Path) -> str | None:
+    """A line showing this interpreter cannot see the project, or pytest."""
+    for line in output.splitlines():
+        match = _MISSING_MODULE.search(line)
+        if match is None:
+            continue
+        module = match.group(1)
+        top = module.split(".", 1)[0]
+        if top == "pytest" or _module_is_in_repo(repo, module):
+            return line.strip()
+    return None
+
+
+def unusable_warning(report: Preflight) -> str:
+    """The one line Guard, hook mode and CI print for an unusable verifier."""
+    message = f"{UNUSABLE_WARNING}: {report.reason}"
+    if report.hint:
+        message = f"{message}. {report.hint}"
+    return message
+
+
+def preflight(
+    argv: Sequence[str],
+    repo: str | os.PathLike[str],
+    timeout: float,
+) -> Preflight:
+    """Run ``argv`` once and say whether it can judge ``repo``.
+
+    A pytest command is usable on exit 0 or 1, and on exit 2 when pytest
+    itself stopped the run (``pytest.exit()`` or a collection error). Exit
+    3, 4 and 5, a timeout, and ``No module named`` for pytest or for a module
+    that is in the repository are not: that last case is this interpreter
+    failing to see the project. Any other command is refused only when it
+    cannot be started.
+    """
+    # Imported here: census imports this module to recognise a pytest command.
+    from .census import is_pytest_verifier
+
+    try:
+        result = run(argv, repo, timeout)
+    except FileNotFoundError:
+        return Preflight(False, None, "could not be started", "")
+    except OSError as error:
+        if _missing_program(error):
+            return Preflight(False, None, "could not be started", "")
+        raise
+
+    if not is_pytest_verifier(result.argv):
+        return Preflight(True, result.exit_code, "", "")
+
+    output = result.output or ""
+    repository = Path(repo)
+    unimportable = _interpreter_import_line(output, repository)
+    hint = INTERPRETER_HINT if unimportable or result.exit_code == 5 else ""
+    if result.timed_out:
+        return Preflight(False, result.exit_code, "timed out", hint)
+    if result.exit_code == 5:
+        return Preflight(False, result.exit_code, "no tests collected", hint)
+    if unimportable:
+        return Preflight(
+            False,
+            result.exit_code,
+            f"could not import a module: {unimportable}",
+            hint,
+        )
+    if result.exit_code in (0, 1) or (
+        result.exit_code == 2 and _PYTEST_STOPPED.search(output)
+    ):
+        return Preflight(True, result.exit_code, "", "")
+    reason = _PYTEST_UNUSABLE.get(result.exit_code, f"exit {result.exit_code}")
+    return Preflight(False, result.exit_code, reason, hint)

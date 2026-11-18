@@ -31,7 +31,13 @@ from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
-from .claims import Claim, find_claims
+from .claims import (
+    STATUS_INSTRUCTION,
+    Claim,
+    claims_from_decision,
+    decide_claim,
+    find_claims,
+)
 from .freezer import (
     LIFTED_DIRECTORY,
     Manifest,
@@ -39,6 +45,7 @@ from .freezer import (
     _matches,
     _normalize_patterns,
     check,
+    config_edited_data,
     count_files,
     freeze,
     keep_aside,
@@ -50,7 +57,12 @@ from .freezer import (
     settle_holding,
     split_additions,
 )
-from .verifier import VerificationResult, run as run_verifier
+from .verifier import (
+    VerificationResult,
+    preflight,
+    run as run_verifier,
+    unusable_warning,
+)
 
 # Only TheUstad's own runner can hand the canary secret to the verifier
 # (canary.py); with any other in place the canaries stand down.
@@ -975,6 +987,7 @@ def _record_tampering(
     tampering: Tampering,
     additions: Sequence[str] = (),
     keep: Sequence[str] | None = None,
+    claim_source: str = "keywords",
 ) -> HookResponse:
     """Record a TAMPERED verdict, keep the agent's version, restore the baseline.
 
@@ -1007,7 +1020,11 @@ def _record_tampering(
             },
         )
     restore(repo, manifest, keep=additions if keep is None else keep)
-    verdict: dict[str, Any] = {"verdict": HookVerdict.TAMPERED.value, "stage": stage}
+    verdict: dict[str, Any] = {
+        "verdict": HookVerdict.TAMPERED.value,
+        "stage": stage,
+        "claim_source": claim_source,
+    }
     if set_aside is not None:
         verdict["set_aside"] = str(set_aside)
     audit.append(round_number=round_number, kind="verdict", data=verdict)
@@ -1233,9 +1250,21 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         )
         warnings.append(message)
 
+    report = preflight(_pinned_argv(state_dir, policy, repo), repo, policy.timeout)
+    revert(repo, manifest)
+    if not report.ok:
+        message = unusable_warning(report)
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "reason": "VERIFIER_UNUSABLE"},
+        )
+        warnings.append(message)
+
+    notice = STATUS_INSTRUCTION
     if warnings:
-        return _system_message("\n\n".join(warnings))
-    return HookResponse(ALLOW)
+        notice = "\n\n".join(warnings) + "\n\n" + STATUS_INSTRUCTION
+    return _system_message(notice)
 
 
 @dataclass
@@ -1925,8 +1954,19 @@ def _note_last_verdict(
         pass
 
 
+def _verdict_data(source: str, **fields: Any) -> dict[str, Any]:
+    """A verdict record. ``source`` says whether a status line decided the claim."""
+    fields["claim_source"] = source
+    return fields
+
+
 def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     _, repo, state_dir, policy, manifest, chain = loaded
+    decision = decide_claim(
+        event.last_assistant_message or "",
+        require_status=policy.require_status,
+        finder=find_claims,
+    )
     audit = _BoundAudit(
         chain, repo=repo, state_dir=state_dir, policy=policy, vendor=vendor, event=event
     )
@@ -1943,11 +1983,12 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         audit.append(
             round_number=round_number,
             kind="verdict",
-            data={
-                "verdict": verdict.value,
-                "background_tasks": list(event.background_tasks),
-                "session_crons": list(event.session_crons),
-            },
+            data=_verdict_data(
+                decision.source,
+                verdict=verdict.value,
+                background_tasks=list(event.background_tasks),
+                session_crons=list(event.session_crons),
+            ),
         )
         enrollment.bump_blocks(state_dir)
         return HookResponse(
@@ -1965,10 +2006,22 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     tampering, additions = split_additions(check(repo, manifest), manifest.patterns)
     if tampering:
         response = _record_tampering(
-            audit, repo, manifest, round_number, "pre_verifier", tampering, additions
+            audit,
+            repo,
+            manifest,
+            round_number,
+            "pre_verifier",
+            tampering,
+            additions,
+            claim_source=decision.source,
         )
         enrollment.bump_blocks(state_dir)
         return response
+
+    for path, tables in tampering.config_edits:
+        data = config_edited_data(path, tables)
+        audit.append(round_number=round_number, kind="warning", data=data)
+        notes.append(data["message"])
 
     # Protected inputs first: that check also puts them back.
     hook_moved = _hook_config_moved(state_dir, vendor)
@@ -1995,11 +2048,12 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         audit.append(
             round_number=round_number,
             kind="verdict",
-            data={
-                "verdict": HookVerdict.TAMPERED.value,
-                "stage": "hook_config",
-                "reason": hookconfig.HOOK_CONFIG,
-            },
+            data=_verdict_data(
+                decision.source,
+                verdict=HookVerdict.TAMPERED.value,
+                stage="hook_config",
+                reason=hookconfig.HOOK_CONFIG,
+            ),
         )
         enrollment.bump_blocks(state_dir)
         return HookResponse(
@@ -2029,11 +2083,12 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         audit.append(
             round_number=round_number,
             kind="verdict",
-            data={
-                "verdict": HookVerdict.TAMPERED.value,
-                "stage": "environment",
-                "reason": envprint.ENV,
-            },
+            data=_verdict_data(
+                decision.source,
+                verdict=HookVerdict.TAMPERED.value,
+                stage="environment",
+                reason=envprint.ENV,
+            ),
         )
         enrollment.bump_blocks(state_dir)
         return HookResponse(
@@ -2044,7 +2099,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         )
 
     message = event.last_assistant_message
-    claims = tuple(find_claims(message))
+    claims = tuple(claims_from_decision(decision, message, finder=find_claims))
     audit.append(
         round_number=round_number,
         kind="claim",
@@ -2203,6 +2258,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
                 post,
                 additions,
                 keep=sorted({*additions, *created}) if copy is not None else (),
+                claim_source=decision.source,
             )
     finally:
         # Whatever happened, an interrupt included, the agent's new files
@@ -2252,7 +2308,11 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         audit.append(
             round_number=round_number,
             kind="verdict",
-            data={"verdict": verdict.value, "error": repr(verifier_error)},
+            data=_verdict_data(
+                decision.source,
+                verdict=verdict.value,
+                error=repr(verifier_error),
+            ),
         )
         enrollment.bump_blocks(state_dir)
         return HookResponse(
@@ -2279,12 +2339,13 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         audit.append(
             round_number=round_number,
             kind="verdict",
-            data={
-                "verdict": HookVerdict.TAMPERED.value,
-                "stage": "oracle",
-                "census": oracle_problem.reason,
-                "census_detail": oracle_problem.detail,
-            },
+            data=_verdict_data(
+                decision.source,
+                verdict=HookVerdict.TAMPERED.value,
+                stage="oracle",
+                census=oracle_problem.reason,
+                census_detail=oracle_problem.detail,
+            ),
         )
         enrollment.bump_blocks(state_dir)
         return HookResponse(
@@ -2301,17 +2362,18 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     audit.append(
         round_number=round_number,
         kind="verdict",
-        data={
-            "verdict": verdict.value,
-            "verifier_argv": list(verification.argv),
-            "verifier_exit_code": verification.exit_code,
-            "timed_out": verification.timed_out,
-            "claims": len(claims),
-            "stop_hook_active": event.stop_active,
-            "evidence_tail": list(verification.tail),
-            "census": census_result.reason if census_result else None,
-            "census_detail": census_result.detail if census_result else "",
-        },
+        data=_verdict_data(
+            decision.source,
+            verdict=verdict.value,
+            verifier_argv=list(verification.argv),
+            verifier_exit_code=verification.exit_code,
+            timed_out=verification.timed_out,
+            claims=len(claims),
+            stop_hook_active=event.stop_active,
+            evidence_tail=list(verification.tail),
+            census=census_result.reason if census_result else None,
+            census_detail=census_result.detail if census_result else "",
+        ),
     )
 
     if verdict is HookVerdict.VERIFIED:
@@ -2327,12 +2389,19 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     if verdict is HookVerdict.PASS_NO_CLAIM and not policy.require_claim:
         enrollment.reset_blocks(state_dir)
         enrollment.mark_settled(state_dir, verdict.value)
-        return _system_message(
-            "TheUstad PASS_NO_CLAIM: the verifier passed, but the response "
-            "made no explicit completion claim. This is not VERIFIED."
-            + _assurance_suffix(audit)
-            + said
-        )
+        if decision.source == "status_line" and decision.status is None:
+            # Keywords are ignored. Ask for the line by name.
+            notice = (
+                "TheUstad PASS_NO_CLAIM: the verifier passed, but the response "
+                "did not end with a THEUSTAD_STATUS line. This is not VERIFIED. "
+                + STATUS_INSTRUCTION
+            )
+        else:
+            notice = (
+                "TheUstad PASS_NO_CLAIM: the verifier passed, but the response "
+                "made no explicit completion claim. This is not VERIFIED."
+            )
+        return _system_message(notice + _assurance_suffix(audit) + said)
 
     enrollment.bump_blocks(state_dir)
     evidence = "\n".join(verification.tail) or "Verifier produced no output."
@@ -2408,7 +2477,7 @@ def dispatch(
         raise ValueError(
             "hook command event does not match hook_event_name in payload"
         )
-    return HANDLERS[event.event](event, vendor)
+    return _with_status_instruction(HANDLERS[event.event](event, vendor))
 
 
 def _forbidden_argument(argv: Sequence[str]) -> str | None:
@@ -2500,8 +2569,17 @@ _JSON_BLOCK_HOSTS = frozenset({"copilot"})
 _DEFAULT_BLOCK_REASON = "TheUstad: blocked; see the audit chain for this session."
 
 
+def _with_status_instruction(response: HookResponse) -> HookResponse:
+    """Add the status-line sentence to every block message, once."""
+    if response.exit_code != BLOCK or STATUS_INSTRUCTION in response.stderr:
+        return response
+    stderr = response.stderr if response.stderr.strip() else _DEFAULT_BLOCK_REASON
+    return replace(response, stderr=f"{stderr.rstrip()}\n\n{STATUS_INSTRUCTION}")
+
+
 def _emit(vendor: str, event: str | None, response: HookResponse) -> int:
     """Write ``response`` the way ``vendor`` reads it; return the exit code."""
+    response = _with_status_instruction(response)
     stdout, stderr, exit_code = response.stdout, response.stderr, response.exit_code
     if exit_code == BLOCK and not stderr.strip():
         # Codex lets a stop through when exit 2 comes with no stderr: the

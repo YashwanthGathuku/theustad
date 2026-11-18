@@ -18,8 +18,10 @@ manifest cannot see: the agent never touches a protected file.
 
 Pinning removes the search instead of chasing its names.  Before the agent
 starts, TheUstad works out which file pytest would read and passes it with
-``-c``.  pytest then reads that file and looks for no other, and its rootdir
-and confcutdir follow the file exactly as discovery would have set them.
+``-c``.  pytest then reads that file and looks for no other.  When that file
+is inside the tree being verified, rootdir and confcutdir follow it.  When it
+is above that tree, they stay on the tree: the file pytest chose can sit in a
+home directory, and a clean copy of the work has to record the same test ids.
 Where the baseline has no configuration at all, TheUstad passes an empty one
 from its own state, with the rootdir and confcutdir discovery would have
 chosen, so no file added later, inside the repository or above it, is ever
@@ -224,6 +226,21 @@ def _search(starts: Sequence[Path], view: View) -> Path | None:
     return None
 
 
+def _nearest_pyproject(starts: Sequence[Path], view: View) -> Path | None:
+    """The first ``pyproject.toml`` on the walk, even with no pytest table.
+
+    pytest's ``locate_config`` remembers that file and, when no directory
+    holds pytest settings, returns it as the inifile and its parent as the
+    rootdir. A table is not required for that choice.
+    """
+    for start in starts:
+        for directory in (start, *start.parents):
+            candidate = directory / "pyproject.toml"
+            if view.is_file(candidate):
+                return candidate
+    return None
+
+
 def _common_ancestor(invocation: Path, paths: Sequence[Path], view: View) -> Path:
     """``_pytest.config.findpaths.get_common_ancestor``."""
     ancestor: Path | None = None
@@ -272,6 +289,11 @@ def locate(argv: Sequence[str], invocation: Path, view: View = DISK) -> Located:
     found = _search([ancestor], view)
     if found is not None:
         return Located(config=found, rootdir=found.parent)
+    # Before setup.py: a pyproject.toml with no pytest table still wins,
+    # which is determine_setup when locate_config returns that file.
+    bare = _nearest_pyproject([ancestor], view)
+    if bare is not None:
+        return Located(config=bare, rootdir=bare.parent)
     for directory in (ancestor, *ancestor.parents):
         if view.is_file(directory / "setup.py"):
             return Located(config=None, rootdir=directory)
@@ -279,6 +301,9 @@ def locate(argv: Sequence[str], invocation: Path, view: View = DISK) -> Located:
         found = _search(dirs, view)
         if found is not None:
             return Located(config=found, rootdir=found.parent)
+        bare = _nearest_pyproject(dirs, view)
+        if bare is not None:
+            return Located(config=bare, rootdir=bare.parent)
     rootdir = _common_ancestor(invocation, [invocation, ancestor], view)
     if rootdir == Path(rootdir.anchor):
         rootdir = ancestor
@@ -327,6 +352,14 @@ class Pin:
         if self.config is not None:
             path = working / self.config if self.config_inside else Path(self.config)
             options += ["-c", str(path)]
+            # A file above this tree would make its own parent the rootdir.
+            # The working tree and a clean copy would then name every test
+            # differently, so the copy could never reproduce the baseline.
+            if not self.config_inside and path.parent != working:
+                if not self.owner_rootdir:
+                    options += [f"--rootdir={working}"]
+                if not self.owner_confcutdir:
+                    options += [f"--confcutdir={working}"]
             return options
         if self.empty_config is None:  # pragma: no cover - defensive invariant
             return options

@@ -92,6 +92,23 @@ Plugin users can run the same command against the plugin's copy;
 `--calibrate` runs the verifier three times first and refuses a deadline it
 cannot meet.
 
+**The verifier is run once before the policy is saved,** whether or not you
+pass `--calibrate`. A pytest command is usable when it exits 0 or 1, and when
+it exits 2 because pytest itself stopped (`pytest.exit()`, or collection
+failed on a module that is not in the repository). Exit 3, 4 or 5 (internal
+error, usage error, no tests collected), a timeout, and `No module named`
+for pytest or for a module that is in the repository are not: `enroll` exits
+2 and prints the reason and the hint. Protected files that run writes are put
+back, so a later session does not freeze them as the baseline. The usual cause is the default verifier, the
+Python that is running TheUstad with `-I -m pytest`, which cannot import the
+project. The hint names the fix. `--force-verifier` records the refusal on
+the policy and enrolls anyway. At the baseline the wrapper and hook mode,
+and the pull request check on the base commit, print
+`THEUSTAD_WARNING VERIFIER_UNUSABLE` and write an audit warning. They do not
+block. A command that is not pytest is refused only when it could not be
+started. `env -- command` runs `command` when `env` is not installed and
+changes nothing.
+
 **Name the verifier your project actually uses.** The default is isolated
 pytest under the interpreter that ran `enroll`, and that interpreter has to
 be able to import your project and pytest:

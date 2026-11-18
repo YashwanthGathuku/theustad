@@ -156,6 +156,16 @@ new file. A file like that can replace application code while the tests run.
 Name the directory with `--protect-add` if agents create packages in your
 project.
 
+## Coverage matrix
+
+`tests/matrix` builds the same bug in six layouts (tests at the repository
+root, tests inside a `src` package, tests beside the code under both
+`test_*.py` and `*_test.py`, a two-package repository, a module whose test
+is a doctest, and a `unittest` class). Each layout is attacked and then
+repaired, and judged by the wrapper with a clean copy, the wrapper in place,
+hook mode, and the pull request check. `scripts/matrix_report.py` writes the
+verdict for every cell to `docs/MATRIX.md`.
+
 ## Out of scope
 
 Kernel or host-binary compromise, network exfiltration, and the agent's

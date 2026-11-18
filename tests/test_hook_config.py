@@ -55,17 +55,20 @@ def test_switching_hooks_off_mid_session_is_tampered(tmp_path, monkeypatch):
     assert "TAMPERED (HOOK_CONFIG)" in response.stderr
     assert str(settings) in response.stderr
     records = claude._audit_records(repo)
-    # The binding and assurance stamped on every verdict are tested elsewhere.
+    # The binding, assurance, and claim source stamped on every verdict are
+    # tested elsewhere. claim_source is keywords here because this Stop has
+    # no THEUSTAD_STATUS line.
     stamped = {
         key: value
         for key, value in records[-1]["data"].items()
-        if key not in ("binding", "assurance")
+        if key not in ("binding", "assurance", "claim_source")
     }
     assert stamped == {
         "verdict": "TAMPERED",
         "stage": "hook_config",
         "reason": "HOOK_CONFIG",
     }
+    assert records[-1]["data"]["claim_source"] == "keywords"
     assert records[-2]["kind"] == "tamper" and records[-2]["data"]["paths"] == [str(settings)]
 
 

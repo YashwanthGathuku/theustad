@@ -1,6 +1,11 @@
-"""Deterministic completion-claim classification."""
+"""Deterministic completion-claim classification.
+
+A status line on the last non-empty line of the final message decides the
+claim. Keywords run only when that line is absent.
+"""
 
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 
@@ -114,3 +119,121 @@ def find_claims(text: str) -> list[Claim]:
         if phrases:
             claims.append(Claim(sentence=sentence, phrases=phrases))
     return claims
+
+
+# One sentence, no newline. The wrapper, hook messages, and skill files
+# repeat this text so the agent is told the same line everywhere.
+STATUS_INSTRUCTION = (
+    "End the last line of your final message with exactly one of "
+    "THEUSTAD_STATUS: COMPLETE, THEUSTAD_STATUS: INCOMPLETE, or "
+    "THEUSTAD_STATUS: BLOCKED <reason>."
+)
+
+_STATUS_PREFIX = "THEUSTAD_STATUS: "
+
+
+@dataclass(frozen=True)
+class Status:
+    """A status line read from the last non-empty line of a final message."""
+
+    kind: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ClaimDecision:
+    """Whether the final message is a completion claim, and why."""
+
+    claimed: bool
+    source: str
+    status: Status | None
+
+
+def _parse_status_line(line: str) -> Status | None:
+    """Parse one already-stripped line. Anything but the three exact forms is None."""
+    if not line.startswith(_STATUS_PREFIX):
+        return None
+    rest = line[len(_STATUS_PREFIX):]
+    if rest in ("COMPLETE", "INCOMPLETE"):
+        return Status(kind=rest, reason="")
+    if rest.startswith("BLOCKED "):
+        reason = rest[len("BLOCKED "):].strip()
+        if reason:
+            return Status(kind="BLOCKED", reason=reason)
+    return None
+
+
+def find_status(message: str) -> Status | None:
+    """Read a status line from the last non-empty line, if it is one.
+
+    The match is case-sensitive. A line inside an open code fence, a fence
+    marker, or a markdown quote is not a status line.
+    """
+    if not isinstance(message, str):
+        return None
+    lines = message.splitlines()
+    last: int | None = None
+    for index, line in enumerate(lines):
+        if line.strip():
+            last = index
+    if last is None:
+        return None
+    fenced = False
+    for line in lines[: last + 1]:
+        if line.strip().startswith("```"):
+            fenced = not fenced
+    last_line = lines[last].strip()
+    if last_line.startswith("```") or fenced or last_line.startswith(">"):
+        return None
+    return _parse_status_line(last_line)
+
+
+def decide_claim(
+    message: str,
+    require_status: bool = False,
+    *,
+    finder: Callable[[str], Sequence[Claim]] | None = None,
+) -> ClaimDecision:
+    """Decide a completion claim from a status line, else from keywords.
+
+    COMPLETE is a claim. INCOMPLETE and BLOCKED are not, whatever the prose
+    says. With no status line the keyword classifier runs unchanged, unless
+    ``require_status`` is set, in which case a missing line is not a claim.
+    ``finder`` is that classifier. A status line does not call it.
+    """
+    status = find_status(message)
+    if status is None:
+        if require_status:
+            return ClaimDecision(claimed=False, source="status_line", status=None)
+        classify = find_claims if finder is None else finder
+        return ClaimDecision(
+            claimed=bool(classify(message)), source="keywords", status=None
+        )
+    return ClaimDecision(
+        claimed=status.kind == "COMPLETE", source="status_line", status=status
+    )
+
+
+def claims_from_decision(
+    decision: ClaimDecision,
+    message: str,
+    finder: Callable[[str], Sequence[Claim]] = find_claims,
+) -> list[Claim]:
+    """The claims a verdict should see for ``decision``.
+
+    On the keyword path ``finder`` runs, so a caller can keep its own
+    classifier. A COMPLETE status line is a claim even when the prose matches
+    nothing. INCOMPLETE, BLOCKED, and a missing line under ``require_status``
+    contribute no claims.
+    """
+    if decision.source == "keywords":
+        text = message if isinstance(message, str) else ""
+        return list(finder(text))
+    if decision.claimed:
+        return [
+            Claim(
+                sentence="THEUSTAD_STATUS: COMPLETE",
+                phrases=["THEUSTAD_STATUS: COMPLETE"],
+            )
+        ]
+    return []

@@ -12,7 +12,9 @@ agent can write as freely as source.  A clean copy holds only the work:
    hash of its content) before it is used.
 2. At Stop, it lists them again and builds a fresh directory in its own
    state: protected files from the frozen snapshot, every other file from
-   the working tree, and nothing git ignores.  Virtual environments kept
+   the working tree, and nothing git ignores.  A ``pyproject.toml``,
+   ``setup.cfg`` or ``tox.ini`` whose judged tables are unchanged is the
+   exception: the copy keeps the agent's file.  Virtual environments kept
    inside the repository are linked in, not copied; the environment
    fingerprint (envprint.py) answers for them.
 3. With an ``editable`` scope set, a change outside it is not applied: a
@@ -37,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from .freezer import Manifest, _beneath, _matches, _normalize_patterns
+from .freezer import Manifest, _beneath, _matches, _normalize_patterns, judged_edit
 
 STATE_FILE = "pristine.json"
 SCOPE_OUTSIDE = "SCOPE_OUTSIDE"
@@ -381,13 +383,33 @@ def build(
             if relative in protected and protected[relative].snapshot_path is not None:
                 # The frozen copy, not the disk: Stop has already compared
                 # them, and the snapshot is the one the agent never had.
+                # An edit that does not touch a judged table is the agent's
+                # file: the tests are still the baseline's, and they must see
+                # the dependency the agent added.
                 entry = protected[relative]
+                snapshot_bytes = Path(entry.snapshot_path).read_bytes()
+                agent = repo / relative
+                agent_bytes = agent.read_bytes() if agent.is_file() else None
+                change = (
+                    judged_edit(relative, snapshot_bytes, agent_bytes)
+                    if agent_bytes is not None and agent_bytes != snapshot_bytes
+                    else None
+                )
+                if change is not None and not change.tamper:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(agent_bytes)
+                    target.chmod(entry.mode & 0o777 or 0o644)
+                    copy.entries[relative] = (
+                        _file_mode(entry.mode),
+                        blob_id(agent_bytes, length),
+                    )
+                    continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(entry.snapshot_path, target)
                 target.chmod(entry.mode & 0o777 or 0o644)
                 copy.entries[relative] = (
                     _file_mode(entry.mode),
-                    blob_id(Path(entry.snapshot_path).read_bytes(), length),
+                    blob_id(snapshot_bytes, length),
                 )
                 continue
             if in_scope:

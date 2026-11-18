@@ -67,7 +67,13 @@ def test_the_pin_finds_the_file_pytest_would_read(tmp_path, files, expected):
 
     located = pin.locate(PY, repo)
 
-    assert (located.config.name if located.config else None) == expected
+    if expected is None:
+        # Nothing placed in this directory is pytest configuration. pytest
+        # may still bind a pyproject.toml above the directory.
+        chosen = located.config
+        assert chosen is None or (chosen.parent != repo and repo not in chosen.parents)
+    else:
+        assert (located.config.name if located.config else None) == expected
 
 
 def _pytest_choice(repo: Path, args: list[str]) -> tuple[Path, Path | None]:
@@ -146,7 +152,15 @@ def test_a_configuration_added_above_a_repository_without_one_is_not_read(tmp_pa
     _write(repo / "tests/test_a.py", "def test_a():\n    pass\n")
     pinned = pin.resolve(PY, repo, tmp_path / "state")
     argv = pinned.apply(PY, repo)
-    assert pinned.config is None and pinned.empty_config is not None
+    # No file in the repository. pytest may still have selected a
+    # pyproject.toml above it; the pin must name that same file, and only
+    # an empty configuration when pytest itself found nothing.
+    _, baseline = _pytest_choice(repo, [])
+    if baseline is None:
+        assert pinned.config is None and pinned.empty_config is not None
+    else:
+        assert pinned.config is not None
+        assert Path(pinned.config) == baseline
 
     _write(tmp_path / "pytest.toml", '[pytest]\naddopts = ["-k", "nothing_matches"]\n')
 

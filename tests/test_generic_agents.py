@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from theustadlib.agents import PRESETS
+from theustadlib.claims import STATUS_INSTRUCTION
 from theustadlib.session import AgentSession
 
 
@@ -78,7 +79,7 @@ def test_a_custom_agent_is_sent_back_with_the_task_and_the_findings(world):
     assert "ROUND 1 TAMPERED" in completed.stdout, completed.stdout + completed.stderr
     assert "FINAL VERIFIED" in completed.stdout and completed.returncode == 0
     first, second = json.loads(log.read_text())
-    assert first == ["--tamper", "Fix the parser."]
+    assert first == ["--tamper", "Fix the parser.\n\n" + STATUS_INSTRUCTION]
     assert second[-1].startswith("Fix the parser.")
     assert "tests/test_guard.py" in second[-1]
     assert (repo / "tests" / "test_guard.py").is_file()

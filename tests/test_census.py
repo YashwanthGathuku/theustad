@@ -269,7 +269,12 @@ def test_a_symlinked_report_is_refused(tmp_path):
     real = tmp_path / "real.xml"
     real.write_text("<testsuite/>", encoding="utf-8")
     link = tmp_path / "link.xml"
-    link.symlink_to(real)
+    try:
+        link.symlink_to(real)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("native Windows process lacks symlink privilege")
+        raise
 
     assert census.parse_report(link) is None
 
@@ -513,7 +518,12 @@ def test_clearing_a_report_removes_a_symlink_rather_than_its_target(tmp_path):
     target = tmp_path / "elsewhere.xml"
     target.write_text("<testsuite/>", encoding="utf-8")
     link = tmp_path / "census-1.xml"
-    link.symlink_to(target)
+    try:
+        link.symlink_to(target)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("native Windows process lacks symlink privilege")
+        raise
 
     census.clear_report(link)
 

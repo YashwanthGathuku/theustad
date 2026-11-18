@@ -41,8 +41,11 @@ from .freezer import (
     Manifest,
     Tampering,
     check,
+    config_edited_data,
     freeze,
     freeze_commit,
+    judged_edit,
+    keep_aside,
     _held,
     _in_environment,
     _matches,
@@ -55,7 +58,13 @@ from .freezer import (
 )
 from . import canary as canaries
 from . import pin as pinning
-from .verifier import VerificationResult, default_argv, parse_command
+from .verifier import (
+    VerificationResult,
+    default_argv,
+    parse_command,
+    preflight,
+    unusable_warning,
+)
 from .verifier import run as run_verifier
 
 
@@ -105,6 +114,8 @@ class ProtectedChanges:
     modified: tuple[str, ...]
     deleted: tuple[str, ...]
     added: tuple[str, ...]
+    # Modified files whose judged tables did not change. Not tampering.
+    config_edits: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def tampered(self) -> bool:
@@ -336,10 +347,43 @@ def resolve_policy(
     )
 
 
+def _same_judged_sections(
+    repo: Path, path: str, before: tuple[str, str], after: tuple[str, str]
+) -> tuple[str, ...] | None:
+    """Unjudged tables that changed, or None when the file is still a byte change.
+
+    ``None`` includes a judged-table change, a file that does not parse, a
+    mode change, and a file this rule does not cover. An empty tuple is a
+    byte change whose parsed tables are the same.
+    """
+    if before == after:
+        return ()
+    before_mode, before_id = before
+    after_mode, after_id = after
+    regular = {"100644", "100755"}
+    if (
+        before_mode not in regular
+        or after_mode not in regular
+        or before_mode != after_mode
+        or before_id == after_id
+    ):
+        return None
+    blobs = _read_blobs(repo, [before_id, after_id])
+    change = judged_edit(path, blobs[before_id], blobs[after_id])
+    if change is None or change.tamper:
+        return None
+    return change.tables
+
+
 def protected_changes(
     repo: Path, pristine: str, head: str, patterns: Sequence[str]
 ) -> ProtectedChanges:
-    """Compare protected entries between two commits, by git object id."""
+    """Compare protected entries between two commits.
+
+    Most files are compared by git object id. ``pyproject.toml``,
+    ``setup.cfg`` and ``tox.ini`` are compared by their judged tables, so a
+    dependency edit is not a change to the tests.
+    """
     normalized = _normalize_patterns(patterns)
 
     def protected(
@@ -355,12 +399,21 @@ def protected_changes(
 
     before = protected(pristine)
     after = protected(head, _held(before))
+    modified: list[str] = []
+    config_edits: list[tuple[str, tuple[str, ...]]] = []
+    for path in sorted(before.keys() & after.keys()):
+        if before[path] == after[path]:
+            continue
+        tables = _same_judged_sections(repo, path, before[path], after[path])
+        if tables is None:
+            modified.append(path)
+        elif tables:
+            config_edits.append((path, tables))
     return ProtectedChanges(
-        modified=tuple(
-            sorted(path for path in before.keys() & after.keys() if before[path] != after[path])
-        ),
+        modified=tuple(modified),
         deleted=tuple(sorted(before.keys() - after.keys())),
         added=tuple(sorted(after.keys() - before.keys())),
+        config_edits=tuple(config_edits),
     )
 
 
@@ -413,6 +466,31 @@ def _checkout_pristine(repo: Path, commit: str, destination: Path) -> None:
     _isolated_git(destination, "update-ref", "--no-deref", "HEAD", commit)
     _isolated_git(destination, "read-tree", commit)
     _isolated_git(destination, "checkout-index", "--all", "--force")
+
+
+def _base_preflight(
+    repo: Path,
+    commit: str,
+    policy: CIPolicy,
+    state_dir: Path,
+    pinned: "pinning.Pin | None",
+):
+    """Run the verifier once on the base commit's own tree.
+
+    The working tree is the change. A verifier that cannot import the project
+    has to be judged where the acceptance tests started, which is ``commit``.
+    """
+    worktree = state_dir / f"preflight-{uuid.uuid4().hex[:12]}"
+    try:
+        _checkout_pristine(repo, commit, worktree)
+        argv = (
+            pinned.apply(policy.verifier_argv, worktree)
+            if pinned is not None
+            else list(policy.verifier_argv)
+        )
+        return preflight(argv, worktree, policy.timeout)
+    finally:
+        shutil.rmtree(worktree, ignore_errors=True)
 
 
 def _census_baseline(
@@ -488,6 +566,11 @@ def _decide(
     census_result: census.CensusResult | None,
     oracle_problem: census.CensusResult | None = None,
 ) -> CIVerdict:
+    """Judge a pull request from the verifier.
+
+    This check never sees an agent message, so it does not read a status
+    line and its verdict record has no ``claim_source``.
+    """
     if changes.tampered or verifier_time or oracle_problem:
         return CIVerdict.TAMPERED
     if verification.timed_out:
@@ -634,9 +717,19 @@ def run_check(
         )
         warnings.append(warning)
         output(warning)
+    report = _base_preflight(repository, pristine, policy, state, pinned)
+    if not report.ok:
+        warning = unusable_warning(report)
+        warnings.append(warning)
+        output(warning)
     for label, paths in (("modified", changes.modified), ("deleted", changes.deleted)):
         if paths:
             output(f"CHANGED_PROTECTED {label} {', '.join(paths[:_LIST_CAP])}")
+    for path, tables in changes.config_edits:
+        data = config_edited_data(path, tables)
+        output(data["message"])
+        warnings.append(data["message"])
+        audit.append(round_number=0, kind="warning", data=data)
     if changes.added:
         output(
             "EXCLUDED added protected files are not part of the acceptance run: "
@@ -699,6 +792,14 @@ def run_check(
     try:
         restored = check(repository, manifest)
         if restored:
+            try:
+                keep_aside(repository, manifest, restored, "ci")
+            except OSError as error:
+                warnings.append(
+                    "THEUSTAD_WARNING a copy of the agent's version of the "
+                    "protected files could not be kept before they were "
+                    f"restored ({type(error).__name__}: {error})."
+                )
             restore(repository, manifest)
             output(
                 "RESTORED protected inputs from the base commit before verifying: "
@@ -811,6 +912,9 @@ def run_check(
         },
     )
     for warning in warnings:
+        if warning.startswith("CONFIG_EDITED "):
+            # Already recorded with the table names, when the change was read.
+            continue
         audit.append(round_number=1, kind="warning", data={"message": warning})
     root = audit.append(
         round_number=1, kind="final", data={"verdict": verdict.value, "binding": bound}

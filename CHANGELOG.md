@@ -7,6 +7,26 @@ makes every verdict say what it rests on, and is the first public release.
 
 ### Added
 
+- **Verdict matrix.** `tests/matrix` runs six project layouts through the
+  attacks and the honest fixes, on the wrapper's clean copy, the wrapper in
+  place, hook mode, and `ci.run_check`. An attack must end `TAMPERED` or
+  `FALSIFIED` with the baseline test file byte-identical afterwards. Honest
+  work must end `VERIFIED`. `scripts/matrix_report.py` writes the table to
+  `docs/MATRIX.md`.
+- **Judged sections.** `pyproject.toml`, `setup.cfg` and `tox.ini` stay
+  protected, but a change is compared by the tables that decide how the
+  tests run, not by the whole file. For `pyproject.toml` those tables are
+  `tool.pytest`, `tool.pytest.ini_options`, `tool.coverage.*` and
+  `tool.tox`. Python 3.10 has no `tomllib`, so `pyproject.toml` stays a
+  whole-file comparison there. For `setup.cfg`, `tool:pytest` and
+  `coverage:*`. For `tox.ini`, `pytest` and `testenv*`. A change outside
+  those tables is kept, and the round reports `CONFIG_EDITED <file>:
+  <tables>` on the console and as an audit warning. A change inside them,
+  or a file that no longer parses, is `TAMPERED`: the whole file is
+  restored and the agent's version is kept aside. The clean copy uses the
+  agent's file when only unjudged tables changed. The pull request check
+  applies the same rule to modified files. Wrapper, Python API, hook mode
+  and the pull request check.
 - **Configuration pin.** pytest is held to the configuration file the
   baseline uses, so a higher-precedence file added later (`pytest.toml`,
   `.pytest.ini` and the rest) is not read. The pinned file is protected.
@@ -74,6 +94,38 @@ makes every verdict say what it rests on, and is the first public release.
 - **Uncommitted protected files are named.** In a git working tree, the
   baseline says which protected files are new or changed since the last
   commit, because they are the judge from then on.
+- **Completion status line.** The agent can end its final message with
+  `THEUSTAD_STATUS: COMPLETE`, `THEUSTAD_STATUS: INCOMPLETE`, or
+  `THEUSTAD_STATUS: BLOCKED <reason>`. Only the last non-empty line counts,
+  and a line inside a code fence or a quote does not. COMPLETE is a claim;
+  the other two are not, whatever the prose says. With no line, keyword
+  matching is unchanged. Verdict records in the wrapper and hook mode say
+  `claim_source` `status_line` or `keywords`. The wrapper, SessionStart,
+  block messages, and the skill files tell the agent the same sentence.
+  `enroll --require-status` (and the wrapper's `--require-status`) treats a
+  missing line as no claim: a passing verifier is `PASS_NO_CLAIM` and the
+  message asks for the line. The pull request check has no agent message,
+  so it does not read a status line.
+- **Verifier preflight.** A verifier that cannot run the project's tests is
+  no longer accepted in silence. TheUstad runs the command once first. A
+  pytest command is usable on exit 0 or 1, and on exit 2 when pytest itself
+  stopped the run (`pytest.exit()`, or a collection error for a module that
+  is not in the repository). The census records that partial run. Exit 3, 4
+  and 5 (internal error, usage error, no tests collected), a timeout, and
+  `No module named` for pytest or for a module that is in the repository
+  are not. The hint names the fix: use the
+  project's own interpreter, for example
+  `--verifier "/path/to/project/.venv/bin/python -m pytest -q"`. `enroll`
+  does this every time, not only with `--calibrate`, and refuses with exit
+  2, printing the reason and the hint. Protected files that run writes are
+  put back before a policy is saved, so they are not frozen as the baseline.
+  `--force-verifier` records that
+  refusal on the policy and continues. The wrapper, hook mode and the pull
+  request check print `THEUSTAD_WARNING VERIFIER_UNUSABLE` and add an audit
+  warning; they do not block. The pull request check runs it on the base
+  commit. A command that is not pytest is refused only when it could not be
+  started. `env -- command`, when `env` is not installed and changes
+  nothing, runs `command`.
 - **Visible end of session (F4).** The last decision is kept outside the
   repository and shown by `status` as `LAST_VERDICT`; a release after repeated
   hook faults reaches the user; `enroll --strict` never releases an unverified
@@ -92,6 +144,12 @@ makes every verdict say what it rests on, and is the first public release.
 - `SECURITY.md`, this changelog, `theustad.py --version`.
 
 ### Fixed (found by running TheUstad under real Claude Code)
+
+- The pytest pin now selects a `pyproject.toml` that contains no pytest
+  table when that is the file pytest itself selects, including one above
+  the repository. It previously reported no configuration while pytest used
+  that file as its root. The run stays rooted at the tree being verified, so
+  a clean copy still records the same test ids.
 
 - An agent that runs the tests itself writes `tests/__pycache__`, which was
   reported as `TAMPERED`. Every verifier run now has an empty bytecode cache

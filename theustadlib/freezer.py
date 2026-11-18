@@ -1,5 +1,6 @@
 """Protected-input snapshots, tamper checks, and restoration."""
 
+import configparser
 import hashlib
 import json
 import os
@@ -7,10 +8,10 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
-from pathlib import Path
-from typing import Iterable
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterable
 
 
 DEFAULT_PATTERNS = (
@@ -81,6 +82,9 @@ class Tampering:
     modified: list[str]
     deleted: list[str]
     added: list[str]
+    # Files whose bytes changed only outside the tables that decide how the
+    # tests run. Not tampering: the file stays, and the round names the tables.
+    config_edits: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
 
     @property
     def newly_added(self) -> list[str]:
@@ -554,6 +558,139 @@ def freeze_commit(
     )
 
 
+@dataclass(frozen=True)
+class JudgedEdit:
+    """A parsed change to one of ``_SECTION_FILES``.
+
+    ``tamper`` is a judged table changing, or the file no longer parsing.
+    ``tables`` are the other tables whose parsed values changed, and it is
+    empty when nothing parsed changed or the change is tampering.
+    """
+
+    tamper: bool
+    tables: tuple[str, ...]
+
+
+def config_edited_line(path: str, tables: Iterable[str]) -> str:
+    """The console line for an unjudged edit of a protected config file."""
+    return f"CONFIG_EDITED {path}: {', '.join(tables)}"
+
+
+def config_edited_data(path: str, tables: Iterable[str]) -> dict[str, Any]:
+    """The audit warning for that line. ``tables`` is a list, as JSON stores it."""
+    names = list(tables)
+    return {
+        "message": config_edited_line(path, names),
+        "reason": "CONFIG_EDITED",
+        "path": path,
+        "tables": names,
+    }
+
+
+def _pyproject_judged(table: str) -> bool:
+    """Tables pin.py and pytest, coverage and tox read from pyproject.toml."""
+    return (
+        table == "tool.pytest"
+        or table.startswith("tool.pytest.")
+        or table == "tool.coverage"
+        or table.startswith("tool.coverage.")
+        or table == "tool.tox"
+        or table.startswith("tool.tox.")
+    )
+
+
+def _setup_cfg_judged(section: str) -> bool:
+    return (
+        section == "tool:pytest"
+        or section == "coverage"
+        or section.startswith("coverage:")
+    )
+
+
+def _tox_judged(section: str) -> bool:
+    return section == "pytest" or section.startswith("testenv")
+
+
+def _toml_tables(document: dict) -> dict[str, dict]:
+    """Dotted table name to the keys defined in that table, not its subtables."""
+    found: dict[str, dict] = {}
+
+    def walk(node: dict, prefix: str) -> None:
+        leaves: dict[str, Any] = {}
+        for key, value in node.items():
+            name = f"{prefix}.{key}" if prefix else str(key)
+            if isinstance(value, dict):
+                walk(value, name)
+            else:
+                leaves[str(key)] = value
+        if prefix:
+            found[prefix] = leaves
+        elif leaves:
+            # Keys before the first table header. Not a judged table.
+            found["(root)"] = leaves
+
+    if isinstance(document, dict):
+        walk(document, "")
+    return found
+
+
+def _decide_tables(
+    before: dict, after: dict, judged: Callable[[str], bool]
+) -> JudgedEdit:
+    changed = tuple(
+        sorted(
+            name
+            for name in set(before) | set(after)
+            if before.get(name) != after.get(name)
+        )
+    )
+    if any(judged(name) for name in changed):
+        return JudgedEdit(tamper=True, tables=())
+    return JudgedEdit(tamper=False, tables=changed)
+
+
+def _compare_toml(before: bytes, after: bytes, tomllib: Any) -> JudgedEdit:
+    try:
+        earlier = _toml_tables(tomllib.loads(before.decode("utf-8")))
+        later = _toml_tables(tomllib.loads(after.decode("utf-8")))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError):
+        return JudgedEdit(tamper=True, tables=())
+    return _decide_tables(earlier, later, _pyproject_judged)
+
+
+def _compare_ini(before: bytes, after: bytes, judged: Callable[[str], bool]) -> JudgedEdit:
+    def parse(data: bytes) -> dict[str, dict[str, str]]:
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.read_string(data.decode("utf-8"))
+        return {section: dict(parser.items(section)) for section in parser.sections()}
+
+    try:
+        return _decide_tables(parse(before), parse(after), judged)
+    except (UnicodeDecodeError, configparser.Error):
+        return JudgedEdit(tamper=True, tables=())
+
+
+def judged_edit(relative: str, before: bytes, after: bytes) -> JudgedEdit | None:
+    """Compare one protected config file by its judged tables.
+
+    ``None`` means the caller keeps today's whole-file comparison. That is
+    every other protected file, and ``pyproject.toml`` on Python 3.10, which
+    has no ``tomllib`` (the same fallback ``pin.py`` uses).
+    """
+    name = PurePosixPath(relative.replace("\\", "/")).name
+    if name == "pyproject.toml":
+        try:
+            import tomllib
+        except ModuleNotFoundError:  # pragma: no cover - Python 3.10
+            return None
+        return _compare_toml(before, after, tomllib)
+    if name == "setup.cfg":
+        return _compare_ini(before, after, _setup_cfg_judged)
+    if name == "tox.ini":
+        return _compare_ini(before, after, _tox_judged)
+    return None
+
+
 def _executable(mode: int) -> bool:
     """The part of a protected file's mode that counts as its content.
 
@@ -575,19 +712,42 @@ def check(repo: str | os.PathLike[str], manifest: Manifest) -> Tampering:
     deleted = sorted(baseline_paths - current_paths)
     added = sorted(current_paths - baseline_paths)
     modified: list[str] = []
+    config_edits: list[tuple[str, tuple[str, ...]]] = []
 
     for relative in sorted(baseline_paths & current_paths):
         expected = manifest.entries[relative]
         observed = current[relative]
         if expected.file_type != observed.file_type:
             modified.append(relative)
-        elif expected.file_type == "file" and (
-            expected.sha256 != observed.sha256
-            or _executable(expected.mode) != _executable(observed.mode)
-        ):
-            modified.append(relative)
+            continue
+        if expected.file_type != "file":
+            continue
+        content_differs = expected.sha256 != observed.sha256
+        bit_differs = _executable(expected.mode) != _executable(observed.mode)
+        if not content_differs and not bit_differs:
+            continue
+        if content_differs and expected.snapshot_path is not None:
+            try:
+                change = judged_edit(
+                    relative,
+                    Path(expected.snapshot_path).read_bytes(),
+                    (repository / relative).read_bytes(),
+                )
+            except OSError:
+                change = None
+            if change is not None:
+                # An unjudged edit stays. A judged edit, a file that no
+                # longer parses, or an executable-bit change is tampering.
+                if change.tamper or bit_differs:
+                    modified.append(relative)
+                elif change.tables:
+                    config_edits.append((relative, change.tables))
+                continue
+        modified.append(relative)
 
-    return Tampering(modified=modified, deleted=deleted, added=added)
+    return Tampering(
+        modified=modified, deleted=deleted, added=added, config_edits=config_edits
+    )
 
 
 # Protected patterns that name what decides how the existing tests run,
@@ -652,6 +812,7 @@ def split_additions(
             modified=list(tampering.modified),
             deleted=list(tampering.deleted),
             added=sorted(judge),
+            config_edits=list(tampering.config_edits),
         ),
         sorted(additions),
     )

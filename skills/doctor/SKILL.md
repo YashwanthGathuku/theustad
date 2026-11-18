@@ -22,3 +22,5 @@ Run TheUstad's read-only prerequisite check without editing the target repositor
 
 Do not bypass a native Windows rejection. TheUstad requires Linux, macOS, or WSL 2
 because its completion contract includes process-group termination.
+
+End the last line of your final message with exactly one of THEUSTAD_STATUS: COMPLETE, THEUSTAD_STATUS: INCOMPLETE, or THEUSTAD_STATUS: BLOCKED <reason>.

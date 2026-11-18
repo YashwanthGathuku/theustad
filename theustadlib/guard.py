@@ -15,10 +15,13 @@ any other program can drive its own agent the same way::
 
 Creating a ``Guard`` freezes the protected files (tests and test
 configuration) outside the repository and, for a pytest verifier, records
-which tests exist.  ``check`` then restores anything protected the agent
+which tests exist.  ``check`` then restores a protected file the agent
 changed, runs the verifier, and decides: ``VERIFIED`` only when the reply
-claims completion and the untouched tests pass.  Every step goes into a
-SHA-256 audit chain; ``root`` is its head.
+claims completion and the untouched tests pass.  ``pyproject.toml``,
+``setup.cfg`` and ``tox.ini`` are restored only when a table that decides
+how the tests run changed, or the file no longer parses.  Any other edit
+of those files is kept and reported as ``CONFIG_EDITED``.  Every step goes
+into a SHA-256 audit chain; ``root`` is its head.
 """
 
 from __future__ import annotations
@@ -40,7 +43,13 @@ from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
-from .claims import Claim, find_claims
+from .claims import (
+    STATUS_INSTRUCTION,
+    Claim,
+    claims_from_decision,
+    decide_claim,
+    find_claims,
+)
 from .freezer import (
     DEFAULT_PATTERNS,
     Manifest,
@@ -48,6 +57,7 @@ from .freezer import (
     _matches,
     _normalize_patterns,
     check,
+    config_edited_data,
     count_files,
     freeze,
     LIFTED_DIRECTORY,
@@ -65,7 +75,9 @@ from .verifier import (
     bytecode_conflict,
     default_argv,
     parse_command as parse_verifier_command,
+    preflight,
     run as run_verifier,
+    unusable_warning,
 )
 
 
@@ -107,6 +119,14 @@ EXTERNAL_PREFIX = "external:"
 STATUS_REQUEST = (
     "The trusted verifier passed, but your final message made no explicit "
     "completion claim. Reply once with an explicit completion status."
+)
+
+# Used only when a policy requires the status line and the message has none.
+# The keyword request above stays as it is for every other PASS_NO_CLAIM.
+STATUS_LINE_REQUEST = (
+    "The trusted verifier passed, but your final message did not end with a "
+    "THEUSTAD_STATUS line. "
+    + STATUS_INSTRUCTION
 )
 
 NOT_RESTORED = (
@@ -317,6 +337,7 @@ class Guard:
         census_runner: VerifierRunner | None = None,
         claim_finder: ClaimFinder = find_claims,
         external: ExternalInputs | None = None,
+        require_status: bool = False,
     ):
         if timeout <= 0:
             raise ValueError("timeout must be positive")
@@ -381,6 +402,7 @@ class Guard:
         # and only when it should" stays a checkable property.
         self.census_runner = census_runner or run_verifier
         self.claim_finder = claim_finder
+        self.require_status = require_status
         self.output = output or _silent
         self.warnings: list[str] = []
         self.checks: list[Check] = []
@@ -424,6 +446,13 @@ class Guard:
         self.audit = AuditChain(self.log_dir, signer=signing.load_signer(self.repo))
         self._say_stranded(0, *stranded)
         self.output(f"PROTECTED {len(manifest.entries)} paths")
+        # The command the rounds will actually run, pinned configuration
+        # included. A verifier that cannot import the project would otherwise
+        # falsify every round and never say why.
+        report = preflight(self.run_argv, self.repo, self.timeout)
+        revert(self.repo, manifest)
+        if not report.ok:
+            self._warn(unusable_warning(report), reason="VERIFIER_UNUSABLE")
         if self.with_environment:
             self._fingerprint_environment()
         if self.pin is not None:
@@ -792,6 +821,7 @@ class Guard:
             modified=[*found.modified, *(EXTERNAL_PREFIX + n for n in modified)],
             deleted=[*found.deleted, *(EXTERNAL_PREFIX + n for n in deleted)],
             added=list(found.added),
+            config_edits=list(found.config_edits),
         )
 
     @property
@@ -856,6 +886,14 @@ class Guard:
                 self.warnings.append(NOT_RESTORED.format(names=unrestored))
                 self.output(NOT_RESTORED.format(names=unrestored))
 
+    def _note_config_edits(self, round_number: int, tampering: Tampering) -> None:
+        """An unjudged edit is kept. Say which tables changed."""
+        for path, tables in tampering.config_edits:
+            data = config_edited_data(path, tables)
+            self.audit.append(round_number=round_number, kind="warning", data=data)
+            self.warnings.append(data["message"])
+            self.output(data["message"])
+
     def check(
         self,
         reply: str | None,
@@ -880,6 +918,8 @@ class Guard:
         self._round_tree = None
         self._set_aside = None
         self._return_stranded(round_number)
+        message = reply or ""
+        decision = decide_claim(message, require_status=self.require_status)
         claims: tuple[Claim, ...] = ()
         verification: VerificationResult | None = None
         census_result: census.CensusResult | None = None
@@ -898,8 +938,9 @@ class Guard:
         elif agent_exit_code != 0:
             verdict = Verdict.AGENT_ERROR
         else:
-            message = reply or ""
-            claims = tuple(self.claim_finder(message))
+            claims = tuple(
+                claims_from_decision(decision, message, self.claim_finder)
+            )
             self.audit.append(
                 round_number=round_number,
                 kind="claim",
@@ -923,6 +964,7 @@ class Guard:
                 )
                 self.output(f"TAMPERED {envprint.ENV} {census_result.detail}")
             else:
+                self._note_config_edits(round_number, tampering)
                 holding, lifted = self._lift_additions(round_number, additions)
                 try:
                     verdict, verification, census_result, tampering = self._verify(
@@ -955,6 +997,12 @@ class Guard:
             self._set_aside,
             additions,
         )
+        if (
+            verdict is Verdict.PASS_NO_CLAIM
+            and decision.source == "status_line"
+            and decision.status is None
+        ):
+            feedback = STATUS_LINE_REQUEST
         if verdict is Verdict.TAMPERED and self.not_restored:
             feedback = f"{NOT_RESTORED.format(names=self.not_restored)}\n\n{feedback or ''}".strip()
         result = Check(
@@ -977,6 +1025,7 @@ class Guard:
                 "binding": self._last_binding,
                 "verdict": verdict.value,
                 "claims": len(claims),
+                "claim_source": decision.source,
                 "agent_exit_code": agent_exit_code,
                 "verifier_exit_code": (
                     verification.exit_code if verification is not None else None

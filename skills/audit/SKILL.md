@@ -23,3 +23,5 @@ Verify a completed TheUstad audit without changing the target repository.
 A `VALID` result proves internal SHA-256 chain consistency. State that later
 rewriting is detectable only relative to a root anchored outside the log; do
 not claim signing, HMAC, or remote attestation.
+
+End the last line of your final message with exactly one of THEUSTAD_STATUS: COMPLETE, THEUSTAD_STATUS: INCOMPLETE, or THEUSTAD_STATUS: BLOCKED <reason>.
