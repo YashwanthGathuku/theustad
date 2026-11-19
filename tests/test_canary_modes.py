@@ -12,7 +12,6 @@ its state directory does not help.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -23,10 +22,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_hook_census as hooks  # noqa: E402  (the hook-mode session driver)
 
 from theustadlib import canary, ci  # noqa: E402
-
-pytestmark = pytest.mark.skipif(
-    os.name != "posix", reason="the canary secret is passed through a POSIX pipe"
-)
 
 # Writes a report in which both acceptance tests passed, then exits 0
 # before pytest writes anything.

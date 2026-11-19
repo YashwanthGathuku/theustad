@@ -650,6 +650,19 @@ def _open_verifier(
     bytecode_prefix: str,
     pass_fds: Sequence[int],
 ) -> subprocess.Popen[str]:
+    inherited: dict = {}
+    if pass_fds and os.name == "nt":
+        import msvcrt
+
+        handles = []
+        for descriptor in pass_fds:
+            os.set_inheritable(descriptor, True)
+            handles.append(msvcrt.get_osfhandle(descriptor))
+        startup = subprocess.STARTUPINFO()
+        startup.lpAttributeList = {"handle_list": handles}
+        inherited["startupinfo"] = startup
+    elif pass_fds:
+        inherited["pass_fds"] = tuple(pass_fds)
     return subprocess.Popen(
         with_fresh_bytecode(command, bytecode_prefix),
         cwd=Path(repo),
@@ -661,7 +674,7 @@ def _open_verifier(
         shell=False,
         start_new_session=os.name == "posix",
         env=environment,
-        pass_fds=tuple(pass_fds),
+        **inherited,
     )
 
 

@@ -344,7 +344,11 @@ def test_unknown_policy_key_fails_closed(repo, tmp_path):
 
 
 def test_working_tree_is_put_back_unless_ephemeral(repo, tmp_path):
+    """A check that is not VERIFIED leaves tampered protected files at the
+    base version. Untracked protected work is still put back.
+    """
     test_file = repo / "tests" / "test_parser.py"
+    base_test = test_file.read_bytes()
     test_file.write_text("def test_nothing():\n    pass\n", encoding="utf-8")
     commit_all(repo, "weaken")
     (repo / "tests" / "wip_notes.txt").write_text("mine\n", encoding="utf-8")
@@ -353,6 +357,7 @@ def test_working_tree_is_put_back_unless_ephemeral(repo, tmp_path):
         for path in (repo / "tests").rglob("*")
         if path.is_file()
     }
+    before["tests/test_parser.py"] = base_test
 
     result, _ = run(repo, tmp_path, ephemeral=False)
 
@@ -363,6 +368,7 @@ def test_working_tree_is_put_back_unless_ephemeral(repo, tmp_path):
     }
     assert result.verdict is ci.CIVerdict.TAMPERED
     assert after == before
+    assert (repo / "tests" / "wip_notes.txt").read_text(encoding="utf-8") == "mine\n"
 
 
 def test_shallow_history_says_how_to_fix_it(repo, tmp_path):

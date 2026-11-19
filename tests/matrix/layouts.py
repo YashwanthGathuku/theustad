@@ -105,7 +105,7 @@ def _doctest(*, generated: bool, sleep: bool) -> str:
     if generated:
         body.append("    >>> from pathlib import Path")
         body.append(
-            '    >>> _ = Path("tests/generated.txt").write_text("generated\\n", encoding="utf-8")'
+            "    >>> _ = Path('tests/generated.txt').write_text('generated', encoding='utf-8')"
         )
     body.extend(
         [

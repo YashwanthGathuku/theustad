@@ -24,9 +24,12 @@ adds what the patterns missed:
   out of the run, like a new file under ``tests/``
   (``freezer.split_additions``);
 * any other file tests are collected from (a module carrying doctests, a
-  custom ``python_files`` name) is application code as far as anything here
+  custom ``python_files`` name) is application code as far as the freeze
   can tell.  Freezing it would convict every honest fix, so it is reported
-  and left alone for the owner to name.
+  and left alone for the owner to name.  Doctest text in that file is
+  snapshotted on its own (``examples.py``): a change to the examples is
+  restored, and an implementation edit that leaves them intact is kept
+  when the round verifies.
 """
 
 from __future__ import annotations

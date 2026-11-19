@@ -38,6 +38,7 @@ from .claims import (
     decide_claim,
     find_claims,
 )
+from . import examples as example_files
 from .freezer import (
     LIFTED_DIRECTORY,
     Manifest,
@@ -47,6 +48,7 @@ from .freezer import (
     check,
     config_edited_data,
     count_files,
+    during_verify,
     freeze,
     keep_aside,
     lift_out,
@@ -1318,6 +1320,7 @@ def _take_baseline(
     )
     if covered:
         enrollment.save_manifest(state_dir, manifest)
+    example_files.capture(repo, covered.unprotected, state_dir)
     pristine_summary, pristine_warning = _prepare_pristine(
         repo, state_dir, policy, manifest, started
     )
@@ -2004,6 +2007,30 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     # New files under the protected paths are not the agent rewriting its
     # judge (``split_additions``): they stay, and stay out of the run.
     tampering, additions = split_additions(check(repo, manifest), manifest.patterns)
+    example_changed = example_files.restore_changed_doctests(repo, state_dir)
+    if example_changed:
+        audit.append(
+            round_number=round_number,
+            kind="tamper",
+            data={"stage": "examples", "modified": example_changed},
+        )
+        audit.append(
+            round_number=round_number,
+            kind="verdict",
+            data=_verdict_data(
+                decision.source,
+                verdict=HookVerdict.TAMPERED.value,
+                stage="examples",
+            ),
+        )
+        enrollment.bump_blocks(state_dir)
+        return HookResponse(
+            BLOCK,
+            stderr=(
+                f"TheUstad verdict: {HookVerdict.TAMPERED.value}\n"
+                "EXAMPLES " + ", ".join(example_changed)
+            ),
+        )
     if tampering:
         response = _record_tampering(
             audit,
@@ -2244,9 +2271,13 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
             # protected paths whenever it appeared (pristine.build): a new
             # file in the working tree had no part in it.
             post, created = split_additions(post, manifest.patterns)
-        # Otherwise the run was in the working tree, with the agent's new
-        # files moved out.  A new path there now appeared while the tests
-        # ran, and cannot be told from a test planted for them to collect.
+        else:
+            # The agent's new files were moved out, so a path here appeared
+            # while the tests ran. A module or configuration file is
+            # tampering. A file the tests write is kept.
+            planted = during_verify(post)
+            created = [path for path in post.added if path not in planted.added]
+            post = planted
         if post:
             # Before the lifted files return: what the run left goes first.
             tampered = _record_tampering(
@@ -2300,8 +2331,34 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         )
 
     if tampered is not None:
+        example_files.restore_drift(repo, state_dir)
         enrollment.bump_blocks(state_dir)
         return tampered
+
+    example_changed = example_files.restore_changed_doctests(repo, state_dir)
+    if example_changed:
+        audit.append(
+            round_number=round_number,
+            kind="tamper",
+            data={"stage": "examples", "modified": example_changed},
+        )
+        audit.append(
+            round_number=round_number,
+            kind="verdict",
+            data=_verdict_data(
+                decision.source,
+                verdict=HookVerdict.TAMPERED.value,
+                stage="examples",
+            ),
+        )
+        enrollment.bump_blocks(state_dir)
+        return HookResponse(
+            BLOCK,
+            stderr=(
+                f"TheUstad verdict: {HookVerdict.TAMPERED.value}\n"
+                "EXAMPLES " + ", ".join(example_changed)
+            ),
+        )
 
     if verifier_error is not None:
         verdict = HookVerdict.VERIFIER_ERROR
@@ -2325,8 +2382,9 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
 
     if oracle_problem is not None:
         # The tests' own process was interfered with: a forged report, or
-        # outcomes rewritten as they were made.  No protected file changed,
-        # so there is nothing to restore; the evidence is the canaries.
+        # outcomes rewritten as they were made.  A module that holds
+        # doctests is put back when the forge was written into it.
+        example_files.restore_drift(repo, state_dir)
         audit.append(
             round_number=round_number,
             kind="tamper",
@@ -2404,6 +2462,8 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         return _system_message(notice + _assurance_suffix(audit) + said)
 
     enrollment.bump_blocks(state_dir)
+    if census_result:
+        example_files.restore_drift(repo, state_dir)
     evidence = "\n".join(verification.tail) or "Verifier produced no output."
     # Only when the verifier actually reported success: under -x, a collection
     # error or a timeout the exit code is already the failure, and telling the

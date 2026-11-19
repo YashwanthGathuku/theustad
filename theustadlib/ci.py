@@ -34,6 +34,7 @@ from typing import Any, Callable, Sequence
 from . import binding as bindings
 from . import census, signing
 from . import coverage as coverages
+from . import examples as example_files
 from . import pristine as clean_copy
 from .chain import AuditChain
 from .freezer import (
@@ -42,6 +43,7 @@ from .freezer import (
     Tampering,
     check,
     config_edited_data,
+    during_verify,
     freeze,
     freeze_commit,
     judged_edit,
@@ -55,6 +57,7 @@ from .freezer import (
     _tree_environments,
     git_output,
     restore,
+    restore_paths,
 )
 from . import canary as canaries
 from . import pin as pinning
@@ -565,13 +568,14 @@ def _decide(
     verifier_time: Tampering,
     census_result: census.CensusResult | None,
     oracle_problem: census.CensusResult | None = None,
+    example_tamper: bool = False,
 ) -> CIVerdict:
     """Judge a pull request from the verifier.
 
     This check never sees an agent message, so it does not read a status
     line and its verdict record has no ``claim_source``.
     """
-    if changes.tampered or verifier_time or oracle_problem:
+    if changes.tampered or verifier_time or oracle_problem or example_tamper:
         return CIVerdict.TAMPERED
     if verification.timed_out:
         return CIVerdict.VERIFIER_TIMEOUT
@@ -662,6 +666,17 @@ def run_check(
             covered = coverages.Coverage(error=f"{type(error).__name__}: {error}")
         if covered:
             policy = replace(policy, patterns=(*policy.patterns, *covered.patterns))
+    example_blobs: dict[str, bytes] = {}
+    if covered.unprotected:
+        wanted = set(covered.unprotected)
+        listed = {
+            path: object_id
+            for _, object_type, object_id, path in _tree_entries(repository, pristine)
+            if object_type == "blob" and path in wanted
+        }
+        raw = _read_blobs(repository, list(listed.values()))
+        example_blobs = {path: raw[object_id] for path, object_id in listed.items() if object_id in raw}
+    example_files.save(state, example_blobs)
 
     manifest: Manifest = freeze_commit(repository, pristine, policy.patterns, state / "base")
     changes = protected_changes(repository, pristine, head_commit, policy.patterns)
@@ -789,8 +804,12 @@ def run_check(
     oracle_problem: census.CensusResult | None = None
     verified_tree: str | None = None
     run_argv: list[str] = list(policy.verifier_argv)
+    base_restored = Tampering([], [], [])
+    example_tamper = False
+    verifier_time = Tampering([], [], [])
     try:
         restored = check(repository, manifest)
+        base_restored = restored
         if restored:
             try:
                 keep_aside(repository, manifest, restored, "ci")
@@ -806,6 +825,10 @@ def run_check(
                 f"{len(restored.modified)} modified, {len(restored.deleted)} deleted, "
                 f"{len(restored.added)} removed"
             )
+        changed_examples = example_files.restore_changed_doctests(repository, state)
+        if changed_examples:
+            example_tamper = True
+            output("TAMPERED EXAMPLES " + ", ".join(changed_examples))
         report = state / "census-report.xml"
         census.clear_report(report)
         run_argv = (
@@ -833,7 +856,11 @@ def run_check(
             verified_tree = clean_copy.working_tree(repository)
         except Exception:
             verified_tree = None
-        verifier_time = check(repository, manifest)
+        verifier_time = during_verify(check(repository, manifest))
+        changed_examples = example_files.restore_changed_doctests(repository, state)
+        if changed_examples:
+            example_tamper = True
+            output("TAMPERED EXAMPLES " + ", ".join(changed_examples))
         if verifier_time:
             output(
                 "TAMPERED_DURING_VERIFY "
@@ -879,7 +906,26 @@ def run_check(
     if census_result:
         output(f"CENSUS_FAILED {census_result.reason}: {census_result.detail}")
 
-    verdict = _decide(changes, verification, verifier_time, census_result, oracle_problem)
+    verdict = _decide(
+        changes,
+        verification,
+        verifier_time,
+        census_result,
+        oracle_problem,
+        example_tamper,
+    )
+    if verdict is not CIVerdict.VERIFIED and (
+        example_tamper or census_result or oracle_problem or verdict is CIVerdict.TAMPERED
+    ):
+        example_files.restore_drift(repository, state)
+    if put_back is not None and verdict is not CIVerdict.VERIFIED and (
+        base_restored.modified or base_restored.deleted
+    ):
+        restore_paths(
+            repository,
+            manifest,
+            [*base_restored.modified, *base_restored.deleted],
+        )
     bound = bindings.make(
         tree=verified_tree,
         tree_basis="working_tree",

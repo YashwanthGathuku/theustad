@@ -30,8 +30,9 @@ makes every verdict say what it rests on, and is the first public release.
 - **Configuration pin.** pytest is held to the configuration file the
   baseline uses, so a higher-precedence file added later (`pytest.toml`,
   `.pytest.ini` and the rest) is not read. The pinned file is protected.
-- **Secret canary tests (POSIX).** Each run includes must-fail tests named
-  from a per-run secret passed through an inherited pipe. A forged report or
+- **Secret canary tests.** Each run includes must-fail tests named
+  from a per-run secret passed through an inherited pipe. On Windows the
+  child receives the pipe's OS handle. A forged report or
   rewritten outcomes cannot know which tests must fail, so they show:
   `TAMPERED` with `CANARY_EXIT`, `CANARY_MISSING` or `CANARY_ALTERED`. In the
   wrapper, the Python API, hook mode and the pull request check.
@@ -159,6 +160,24 @@ makes every verdict say what it rests on, and is the first public release.
   both for one stop in parallel and they broke the audit chain. Each copy
   now takes a per-session lock, and an event is judged once.
 - pytest's progress line no longer shows the hidden canary tests.
+
+### Fixed
+
+- Canary tests arm on Windows. The secret is the pipe's OS handle, handed
+  to the verifier through the process handle list. A forged report is
+  `TAMPERED` there the same way it is elsewhere.
+- Doctest examples in a module that is also the code under test are put
+  back when they change. The rest of that file stays, so an honest fix of
+  the implementation still verifies. When a round is already not
+  `VERIFIED` because the run was interfered with, the snapshotted file is
+  put back whole.
+- A file the tests write while the verifier runs, such as
+  `tests/generated.txt`, is not `TAMPERED`. A new `.py` file or a
+  configuration file that appears during that run still is.
+- When `ci.run_check` is not `VERIFIED`, protected files that differed
+  from the base stay at the base version. Untracked protected files are
+  still put back. A `VERIFIED` check still puts every protected file back.
+  `--ephemeral` still skips that snapshot.
 
 ### Changed
 

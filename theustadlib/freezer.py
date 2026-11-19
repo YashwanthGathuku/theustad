@@ -102,6 +102,43 @@ class Tampering:
         return not self.clean
 
 
+# A new file that appears while the verifier is running. A Python module or a
+# configuration file can change what the run collects. A file the tests
+# themselves write, such as tests/generated.txt, cannot.
+_PLANTED_NAMES = frozenset(
+    {
+        "conftest.py",
+        "pytest.py",
+        "pytest.ini",
+        "pytest.toml",
+        ".pytest.ini",
+        "tox.ini",
+        "setup.cfg",
+        "pyproject.toml",
+        ".theustad.json",
+    }
+)
+
+
+def appeared_during_verify(path: str) -> bool:
+    """Whether a path created during the verifier run can change that run."""
+    name = path.rsplit("/", 1)[-1]
+    return name.endswith(".py") or name in _PLANTED_NAMES
+
+
+def during_verify(tampering: Tampering) -> Tampering:
+    """Drop new files the running tests may write without changing the run."""
+    added = [path for path in tampering.added if appeared_during_verify(path)]
+    if added == list(tampering.added):
+        return tampering
+    return Tampering(
+        modified=list(tampering.modified),
+        deleted=list(tampering.deleted),
+        added=added,
+        config_edits=list(tampering.config_edits),
+    )
+
+
 def _is_within(path: Path, parent: Path) -> bool:
     try:
         path.relative_to(parent)
@@ -1117,6 +1154,23 @@ def _restore_file(snapshot: Path, destination: Path, mode: int) -> None:
     with source_file, destination.open("xb") as destination_file:
         shutil.copyfileobj(source_file, destination_file, length=1024 * 1024)
     os.chmod(destination, mode)
+
+
+def restore_paths(
+    repo: str | os.PathLike[str], manifest: Manifest, paths: Iterable[str]
+) -> None:
+    """Write the baseline snapshot back over ``paths`` and remove nothing else."""
+    repository = _resolve_manifest_repo(repo, manifest)
+    wanted = set(paths)
+    for entry in manifest.entries.values():
+        if entry.path not in wanted or entry.file_type != "file":
+            continue
+        if entry.snapshot_path is None:
+            continue
+        destination = repository / Path(entry.path)
+        _ensure_parent_directories(repository, destination.parent)
+        _remove_existing(destination)
+        _restore_file(Path(entry.snapshot_path), destination, entry.mode)
 
 
 def restore(

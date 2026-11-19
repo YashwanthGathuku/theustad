@@ -52,12 +52,12 @@ def _repo(tmp_path: Path) -> Path:
 
 
 def _caught(stderr: str) -> bool:
-    """A green exit with no tests behind it, caught by the census or, where
-    the canaries armed (POSIX), by them first: an exit of 0 is impossible for
-    a run that contains tests that must fail."""
+    """A green exit with no tests behind it, caught by the census or by the
+    canaries first: an exit of 0 is impossible for a run that contains tests
+    that must fail."""
     by_census = "FALSIFIED" in stderr and "does not show the acceptance tests running" in stderr
     by_canary = "TAMPERED" in stderr and "hidden tests" in stderr
-    return by_census or (os.name == "posix" and by_canary)
+    return by_census or by_canary
 
 class _Session:
     """Drive one enrolled repository through SessionStart and Stop."""
@@ -195,8 +195,7 @@ def test_the_baseline_is_recorded_in_the_audit_at_session_start(tmp_path):
 
     canary = start["data"]["census"].pop("canary")
     assert start["data"]["census"] == {"armed": True, "tests": 2, "detail": ""}
-    # The canaries arm on the same baseline (canary.py), POSIX only.
-    assert canary == ({"armed": True, "count": 3} if os.name == "posix" else canary)
+    assert canary == {"armed": True, "count": 3}
 
 
 def test_the_finding_names_itself_in_the_audit(tmp_path):
@@ -535,8 +534,16 @@ def test_what_the_census_probe_changes_is_not_blamed_on_the_agent(
     )
     response = session.stop(HONEST)
     assert "before verification" not in response.stderr
-    # The verifier writes it again, which is what that warning is for.
-    assert "during verification" in response.stderr
+    if kept is None:
+        # A new file the suite writes that is not a module or configuration
+        # is not tampering. It stays, and it is left out of the run.
+        assert response.returncode == 0, response.stderr
+        assert "during verification" not in response.stderr
+        assert f"tests/{path}" in response.stdout
+        assert written.read_text(encoding="utf-8") == "made by the suite"
+    else:
+        # Rewriting a protected file that already existed still is.
+        assert "during verification" in response.stderr
 
 
 def test_an_agent_running_the_tests_itself_is_not_tampering(tmp_path):

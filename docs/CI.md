@@ -194,10 +194,12 @@ python theustad.py ci --base origin/main
 ```
 
 It compares `HEAD` with its merge base and restores the base commit's tests
-while the tests run. Afterwards it puts every protected file back exactly as
-it was, untracked files included. In a disposable checkout, add `--ephemeral`
-to skip that step. `--json FILE` and `--summary FILE` write the same results
-the action uses.
+while the tests run. Afterwards, when the check is not `VERIFIED`, protected
+files that differed from the base stay at the base version, and untracked
+protected files are put back. A `VERIFIED` check puts every protected file
+back exactly as it was, untracked files included. In a disposable checkout,
+add `--ephemeral` to skip that snapshot. `--json FILE` and `--summary FILE`
+write the same results the action uses.
 
 ## What it does not do
 

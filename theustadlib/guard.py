@@ -38,6 +38,7 @@ from . import canary as canaries
 from . import binding as bindings
 from . import census, envprint, pristine, signing
 from . import coverage as coverages
+from . import examples as example_files
 from . import census as census_module  # __init__'s ``census`` flag shadows the module
 from . import pin as pinning
 from .canary import CANARY_FEEDBACK, CANARY_UNARMED
@@ -59,6 +60,7 @@ from .freezer import (
     check,
     config_edited_data,
     count_files,
+    during_verify,
     freeze,
     LIFTED_DIRECTORY,
     keep_aside,
@@ -581,6 +583,7 @@ class Guard:
         """
         manifest, found = coverages.cover(self.repo, manifest, baseline)
         self.coverage = found
+        example_files.capture(self.repo, found.unprotected, self.state_dir)
         if found:
             self.audit.append(
                 round_number=0,
@@ -793,6 +796,23 @@ class Guard:
     def protected_external(self) -> int:
         return len(self.external_baseline)
 
+    def _doctests_tampered(self, round_number: int) -> bool:
+        """Restore a module whose doctest text changed, and record it.
+
+        The implementation in the same file is left alone until this says
+        the examples themselves moved.
+        """
+        changed = example_files.restore_changed_doctests(self.repo, self.state_dir)
+        if not changed:
+            return False
+        self.audit.append(
+            round_number=round_number,
+            kind="tamper",
+            data={"stage": "examples", "modified": changed},
+        )
+        self.output("TAMPERED EXAMPLES " + ", ".join(changed))
+        return True
+
     def _tampering(self, during_run_in_place: bool = False) -> Tampering:
         """Protected files, then external inputs, against their baselines.
 
@@ -806,7 +826,12 @@ class Guard:
         """
         found = check(self.repo, self.manifest)
         if during_run_in_place:
-            self._additions = []
+            # The agent's own new files were moved out before this run, so a
+            # path here appeared while the tests ran. A module or a
+            # configuration file is tampering. A file the tests write is not.
+            kept = during_verify(found)
+            self._additions = [path for path in found.added if path not in kept.added]
+            found = kept
         else:
             found, self._additions = split_additions(found, self.manifest.patterns)
         if self.external is None:
@@ -930,8 +955,9 @@ class Guard:
         additions = tuple(self._additions)
         if record is not None:
             record(self.audit, round_number)
-        if tampering:
-            self._restore(round_number, "post_agent", tampering)
+        if self._doctests_tampered(round_number) or tampering:
+            if tampering:
+                self._restore(round_number, "post_agent", tampering)
             verdict = Verdict.TAMPERED
         elif agent_timed_out:
             verdict = Verdict.AGENT_TIMEOUT
@@ -949,8 +975,9 @@ class Guard:
             tampering = self._tampering()
             additions = tuple(self._additions)
             env_changes = [] if tampering else self._environment_changes()
-            if tampering:
-                self._restore(round_number, "pre_verifier", tampering)
+            if self._doctests_tampered(round_number) or tampering:
+                if tampering:
+                    self._restore(round_number, "pre_verifier", tampering)
                 verdict = Verdict.TAMPERED
             elif env_changes:
                 verdict = Verdict.TAMPERED
@@ -974,7 +1001,13 @@ class Guard:
                     # What the run itself left under the protected paths is
                     # an addition too; it is there for the next round.
                     additions = tuple(sorted({*additions, *self._additions}))
-                    self._return_additions(round_number, holding, lifted)
+                if self._doctests_tampered(round_number):
+                    verdict = Verdict.TAMPERED
+                elif verdict is not Verdict.VERIFIED and (
+                    census_result or verdict is Verdict.TAMPERED
+                ):
+                    example_files.restore_drift(self.repo, self.state_dir)
+                self._return_additions(round_number, holding, lifted)
 
         if additions:
             # Said on every round they are there, TAMPERED ones included:

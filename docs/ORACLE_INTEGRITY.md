@@ -155,9 +155,8 @@ stand down:
   pull request check (armed on the base commit). The plugin is rewritten
   from TheUstad's code before every run, so editing it in the state
   directory does not help.
-- **Platform.** The secret travels through an inherited POSIX pipe, so on
-  native Windows the canaries stand down with a warning. The pin works
-  everywhere.
+- **Platform.** The secret travels through an inherited pipe. On Windows
+  the child receives the pipe's OS handle. The pin works everywhere.
 - **Same-user boundary.** This is unchanged, as documented in SPEC.
 
 ## What I would do next
@@ -166,8 +165,7 @@ stand down:
    cargo-nextest), so the census and the canaries reach projects that are
    not Python.
 2. A hook-mode end-to-end test for the pin, matching the CI one.
-3. Canaries on native Windows (hand the pipe through the child's handle
-   list).
+3. Canaries for a verifier that is not pytest.
 
 ## Update, November 5, 2026: hook mode and the pull request check
 

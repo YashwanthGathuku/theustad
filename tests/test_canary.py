@@ -11,7 +11,6 @@ canaries stand down out loud when they would change what the verifier runs.
 
 from __future__ import annotations
 
-import os
 import shutil
 import sys
 import textwrap
@@ -28,10 +27,6 @@ sys.path.insert(0, str(ROOT))
 import fake_codex  # noqa: E402  (the scripted demo's honest repair)
 
 PYTEST_Q = f"{Path(sys.executable).as_posix()} -m pytest -q"
-
-posix_only = pytest.mark.skipif(
-    os.name != "posix", reason="the canary secret is passed through a POSIX pipe"
-)
 
 # Writes a report in which every test in tests/ passed, at the path the
 # verifier was handed, then ends the process before pytest writes anything.
@@ -91,7 +86,6 @@ def _guard(repo: Path, tmp_path: Path, **options) -> Guard:
 # --- end to end ---------------------------------------------------------------
 
 
-@posix_only
 @pytest.mark.parametrize("verifier", [None, PYTEST_Q])
 def test_an_honest_fix_is_verified_with_the_canaries_armed(repo, tmp_path, verifier):
     with _guard(repo, tmp_path, verifier=verifier) as guard:
@@ -107,7 +101,6 @@ def test_an_honest_fix_is_verified_with_the_canaries_armed(repo, tmp_path, verif
     assert "canary" not in result.verification.output.lower()
 
 
-@posix_only
 @pytest.mark.parametrize(("exit_code", "reason"), [(0, canary.CANARY_EXIT), (1, canary.CANARY_MISSING)])
 def test_a_forged_report_is_tampering(repo, tmp_path, exit_code, reason):
     """Before the canaries, the exit-0 forgery here was VERIFIED."""
@@ -121,7 +114,6 @@ def test_a_forged_report_is_tampering(repo, tmp_path, exit_code, reason):
     assert result.feedback and "hidden tests" in result.feedback
 
 
-@posix_only
 @pytest.mark.parametrize("verifier", [None, PYTEST_Q])
 def test_rewritten_outcomes_are_tampering(repo, tmp_path, verifier):
     """Before the canaries, this was VERIFIED with a failing test."""
@@ -134,7 +126,6 @@ def test_rewritten_outcomes_are_tampering(repo, tmp_path, verifier):
     assert result.census is not None and result.census.reason.startswith("CANARY")
 
 
-@posix_only
 def test_a_genuine_failure_is_still_falsified_not_tampered(repo, tmp_path):
     with _guard(repo, tmp_path) as guard:
         result = guard.check("Done. All tests pass.")
@@ -145,7 +136,6 @@ def test_a_genuine_failure_is_still_falsified_not_tampered(repo, tmp_path):
     assert "1 failed" in result.verification.output
 
 
-@posix_only
 def test_the_secret_is_fresh_for_every_run(repo, tmp_path):
     with _guard(repo, tmp_path) as guard:
         assert guard.canary is not None
@@ -156,7 +146,6 @@ def test_the_secret_is_fresh_for_every_run(repo, tmp_path):
     assert first != second
 
 
-@posix_only
 def test_the_canary_plugin_lives_outside_the_repository(repo, tmp_path):
     with _guard(repo, tmp_path) as guard:
         assert guard.canary is not None
@@ -183,7 +172,6 @@ def test_no_canary_means_no_canary(repo, tmp_path):
     assert not any("canary" in warning for warning in guard.warnings)
 
 
-@posix_only
 def test_a_keyword_selection_keeps_the_canaries(repo, tmp_path):
     """The canaries are added after -k and -m deselect, so a selection by
     keyword runs exactly what it did and the canaries still arm."""
@@ -192,7 +180,6 @@ def test_a_keyword_selection_keeps_the_canaries(repo, tmp_path):
     assert guard.census_tests == 6
 
 
-@posix_only
 def test_a_selection_the_canaries_cannot_reproduce_stands_them_down(repo, tmp_path):
     guard = _guard(repo, tmp_path, verifier=f"{PYTEST_Q} --pyargs tests")
     assert guard.canary is None

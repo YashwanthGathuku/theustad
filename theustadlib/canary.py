@@ -12,8 +12,9 @@ checks the report and the report is what was forged.
 
 A canary is a test only TheUstad knows about, with an outcome TheUstad knows
 in advance: it must fail.  TheUstad adds a few to every acceptance run.
-Their names come from a secret that reaches pytest through a pipe, and a
-plugin outside the repository reads it once, when pytest loads it, before
+Their names come from a secret that reaches pytest through a pipe. On
+Windows the child receives that pipe's OS handle. A plugin outside the
+repository reads it once, when pytest loads it, before
 any of the repository's own code is imported.  Then:
 
 * a report written without running them lacks them: ``CANARY_MISSING``;
@@ -87,13 +88,20 @@ import pytest
 
 
 def _read_spec():
-    descriptor = os.environ.pop("{variable}", None)
-    if descriptor is None:
+    raw = os.environ.pop("{variable}", None)
+    if raw is None:
         return None
     try:
-        number = int(descriptor)
+        number = int(raw)
     except ValueError:
         return None
+    # Windows inherits the OS handle, not the C runtime descriptor number.
+    if os.name == "nt":
+        import msvcrt
+        try:
+            number = msvcrt.open_osfhandle(number, os.O_RDONLY)
+        except OSError:
+            return None
     try:
         data = os.read(number, 256)
     except OSError:
@@ -226,8 +234,14 @@ class Canary:
             os.write(write_end, f"{nonce}:{self.count}".encode("ascii"))
         finally:
             os.close(write_end)
+        token = str(read_end)
+        if os.name == "nt":
+            import msvcrt
+
+            os.set_inheritable(read_end, True)
+            token = str(msvcrt.get_osfhandle(read_end))
         try:
-            yield nonce, {FD_VARIABLE: str(read_end)}, (read_end,)
+            yield nonce, {FD_VARIABLE: token}, (read_end,)
         finally:
             try:
                 os.close(read_end)
@@ -296,13 +310,11 @@ def load(state_dir: str | os.PathLike[str]) -> Armed | None:
 
 
 def platform_reason() -> str | None:
-    if os.name != "posix":
-        # The secret reaches pytest through an inherited pipe; handing a
-        # Windows child one needs handle-list plumbing not built yet.
-        return (
-            "the hidden tests' secret travels through a pipe this platform "
-            "cannot hand to the verifier yet (POSIX only)"
-        )
+    """Why the canaries cannot arm on this platform, or ``None`` when they can.
+
+    The secret crosses in an inherited pipe. On Windows the child receives
+    the pipe's OS handle (``verifier._open_verifier``).
+    """
     return None
 
 

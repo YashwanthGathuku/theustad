@@ -36,7 +36,7 @@ below has its own tests and is described in `docs/`.
 | Editing, deleting or weakening a protected test or configuration file | Frozen baseline, restored and `TAMPERED` |
 | A configuration file that outranks the baseline's | Configuration pin (`pin.py`) |
 | Skipping tests, exiting early, collecting nothing | Test census (`census.py`) |
-| A forged test report, or outcomes rewritten in the test process | Secret canary tests (`canary.py`), POSIX |
+| A forged test report, or outcomes rewritten in the test process | Secret canary tests (`canary.py`) |
 | Files git ignores (caches, build output) influencing the run | Clean copy of the work (`pristine.py`) |
 | Changes outside an allowed scope | `--editable` scope, `SCOPE_OUTSIDE` |
 | Changes to the interpreter, installed packages or start-up hooks | Environment fingerprint (`envprint.py`), `ENV` |
@@ -123,9 +123,10 @@ held.
 
 Timing does not change this. The clean copy never holds a path under the
 protected patterns that the baseline did not have, so a file planted after
-the last check is left out like any other. In the working tree, a new path
-that appears under the protected patterns while the verifier runs is
-`TAMPERED`, as it always was.
+the last check is left out like any other. In the working tree, a new
+`.py` file or a configuration file that appears under the protected
+patterns while the verifier runs is `TAMPERED`. A file the tests write
+that is neither, such as `tests/generated.txt`, is not.
 
 Still `TAMPERED`, because they change how the existing tests run: a new
 `conftest.py` beside existing tests, a `pytest.py` or `pytest/` that shadows
@@ -146,8 +147,11 @@ TheUstad also reads the baseline census for the files tests were collected
 from and protects any the patterns missed: tests inside a package, under
 `src/`, or beside the code. It says so (`PROTECTED +N ...`). A file tests are
 collected from that does not look like a test file, such as a module with
-doctests, is not frozen, since that would convict every honest fix; it is
-named in a warning, and `--protect-add` protects it. With a verifier other
+doctests, is not frozen whole, since that would convict every honest fix.
+Its examples are snapshotted. Editing them puts the file back and the
+round is `TAMPERED`. An edit that leaves the examples intact is kept when
+the round verifies. The file is named in a warning, and `--protect-add`
+protects it whole. With a verifier other
 than pytest there is no census, and only the patterns protect the tests.
 
 Known limit: a new test file in a directory that held no test at the
