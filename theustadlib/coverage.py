@@ -26,10 +26,11 @@ adds what the patterns missed:
 * any other file tests are collected from (a module carrying doctests, a
   custom ``python_files`` name) is application code as far as the freeze
   can tell.  Freezing it would convict every honest fix, so it is reported
-  and left alone for the owner to name.  Doctest text in that file is
-  snapshotted on its own (``examples.py``): a change to the examples is
-  restored, and an implementation edit that leaves them intact is kept
-  when the round verifies.
+  and left alone for the owner to name.  The doctest examples in it are
+  checked another way: the canary plugin fingerprints what each collected
+  doctest is about to run (``canary.py``), so examples changed in the file
+  or at import are ``DOCTEST_CHANGED``, and the file itself is never
+  written to.
 """
 
 from __future__ import annotations

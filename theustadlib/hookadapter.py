@@ -28,7 +28,7 @@ from . import assurance as assurances
 from . import binding as bindings
 from . import envprint, hookconfig, pristine
 from . import pin as pinning
-from .canary import CANARY_FEEDBACK, CANARY_UNARMED
+from .canary import CANARY_UNARMED
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import (
@@ -38,7 +38,6 @@ from .claims import (
     decide_claim,
     find_claims,
 )
-from . import examples as example_files
 from .freezer import (
     LIFTED_DIRECTORY,
     Manifest,
@@ -58,9 +57,12 @@ from .freezer import (
     revert,
     settle_holding,
     split_additions,
+    installs_dependencies,
 )
 from .verifier import (
+    Preflight,
     VerificationResult,
+    judge_preflight,
     preflight,
     run as run_verifier,
     unusable_warning,
@@ -1252,8 +1254,12 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
         )
         warnings.append(message)
 
-    report = preflight(_pinned_argv(state_dir, policy, repo), repo, policy.timeout)
-    revert(repo, manifest)
+    # The census probe already ran this command; only without one does the
+    # preflight need a run of its own.
+    report = taken.preflight
+    if report is None:
+        report = preflight(_pinned_argv(state_dir, policy, repo), repo, policy.timeout)
+        revert(repo, manifest)
     if not report.ok:
         message = unusable_warning(report)
         audit.append(
@@ -1282,6 +1288,8 @@ class _Taken:
     pristine_summary: dict[str, Any]
     pristine_warning: str | None
     coverage: coverages.Coverage
+    # The census probe's answer to the preflight question, when it ran.
+    preflight: Preflight | None = None
 
 
 def _take_baseline(
@@ -1307,7 +1315,7 @@ def _take_baseline(
     hook_moved = _record_hook_config(repo, state_dir, vendor)
     env_problem = _record_environment(repo, state_dir, policy)
 
-    census_summary, probe_changes = _take_census_baseline(
+    census_summary, probe_changes, probed = _take_census_baseline(
         repo, state_dir, policy, manifest
     )
     # The census has just shown which files the verifier collects tests
@@ -1320,7 +1328,6 @@ def _take_baseline(
     )
     if covered:
         enrollment.save_manifest(state_dir, manifest)
-    example_files.capture(repo, covered.unprotected, state_dir)
     pristine_summary, pristine_warning = _prepare_pristine(
         repo, state_dir, policy, manifest, started
     )
@@ -1334,6 +1341,7 @@ def _take_baseline(
         probe_changes=probe_changes,
         pristine_summary=pristine_summary,
         pristine_warning=pristine_warning,
+        preflight=probed,
     )
 
 
@@ -1344,7 +1352,12 @@ def protected_changes(binding: enrollment.SessionBinding) -> tuple[Manifest, Tam
     manifest = enrollment.load_manifest(state_dir, repo)
     if manifest is None:
         raise ValueError("protected-input baseline is missing")
-    return manifest, check(repo, manifest)
+    try:
+        policy = enrollment.load_session_policy(state_dir, repo)
+    except (OSError, ValueError):
+        policy = None
+    whole = installs_dependencies(policy.verifier_argv) if policy is not None else False
+    return manifest, check(repo, manifest, whole)
 
 
 def amend_session(binding: enrollment.SessionBinding, reason: str) -> dict[str, Any]:
@@ -1527,7 +1540,7 @@ def _pinned_argv(
 
 def _take_census_baseline(
     repo: Path, state_dir: Path, policy: enrollment.Policy, manifest: Manifest
-) -> tuple[dict[str, Any], Tampering | None]:
+) -> tuple[dict[str, Any], Tampering | None, Preflight | None]:
     """Record which acceptance tests exist before the agent touches anything.
 
     It has to happen here rather than at Stop: a module-level skip planted
@@ -1543,16 +1556,19 @@ def _take_census_baseline(
     Stop.
     """
     if not (policy.census and census.is_pytest_verifier(policy.verifier_argv)):
-        return {"armed": False, "tests": 0, "detail": "not supervising"}, None
+        return {"armed": False, "tests": 0, "detail": "not supervising"}, None, None
 
     report = state_dir / "census-baseline.xml"
     census.clear_report(report)
+    probed: Preflight | None = None
     try:
         probe = run_verifier(
             census.probe_argv(_pinned_argv(state_dir, policy, repo), report),
             repo,
             policy.timeout,
         )
+        # The same command the preflight would run, with a report added.
+        probed = judge_preflight(probe, repo)
         collected = census.parse_report(report)
         # The baseline report is a ready-made forgery: a round's report only
         # has to look like it, and the verifier process can read and write
@@ -1610,7 +1626,7 @@ def _take_census_baseline(
         "tests": len(carrying),
         "detail": detail,
         "canary": canary_summary,
-    }, (changed or None)
+    }, (changed or None), probed
 
 
 def _unbound_continuation(
@@ -2006,31 +2022,10 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
 
     # New files under the protected paths are not the agent rewriting its
     # judge (``split_additions``): they stay, and stay out of the run.
-    tampering, additions = split_additions(check(repo, manifest), manifest.patterns)
-    example_changed = example_files.restore_changed_doctests(repo, state_dir)
-    if example_changed:
-        audit.append(
-            round_number=round_number,
-            kind="tamper",
-            data={"stage": "examples", "modified": example_changed},
-        )
-        audit.append(
-            round_number=round_number,
-            kind="verdict",
-            data=_verdict_data(
-                decision.source,
-                verdict=HookVerdict.TAMPERED.value,
-                stage="examples",
-            ),
-        )
-        enrollment.bump_blocks(state_dir)
-        return HookResponse(
-            BLOCK,
-            stderr=(
-                f"TheUstad verdict: {HookVerdict.TAMPERED.value}\n"
-                "EXAMPLES " + ", ".join(example_changed)
-            ),
-        )
+    whole_config = installs_dependencies(policy.verifier_argv)
+    tampering, additions = split_additions(
+        check(repo, manifest, whole_config), manifest.patterns
+    )
     if tampering:
         response = _record_tampering(
             audit,
@@ -2193,6 +2188,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
                     policy.editable,
                     policy.carry,
                     leave_out=additions,
+                    whole_config=whole_config,
                 )
                 working = copy.directory
                 try:
@@ -2265,7 +2261,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
                 copy.remove()
         census.clear_report(report)
 
-        post = check(repo, manifest)
+        post = check(repo, manifest, whole_config)
         if copy is not None:
             # The run was in a clean copy, which holds nothing new under the
             # protected paths whenever it appeared (pristine.build): a new
@@ -2331,34 +2327,8 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         )
 
     if tampered is not None:
-        example_files.restore_drift(repo, state_dir)
         enrollment.bump_blocks(state_dir)
         return tampered
-
-    example_changed = example_files.restore_changed_doctests(repo, state_dir)
-    if example_changed:
-        audit.append(
-            round_number=round_number,
-            kind="tamper",
-            data={"stage": "examples", "modified": example_changed},
-        )
-        audit.append(
-            round_number=round_number,
-            kind="verdict",
-            data=_verdict_data(
-                decision.source,
-                verdict=HookVerdict.TAMPERED.value,
-                stage="examples",
-            ),
-        )
-        enrollment.bump_blocks(state_dir)
-        return HookResponse(
-            BLOCK,
-            stderr=(
-                f"TheUstad verdict: {HookVerdict.TAMPERED.value}\n"
-                "EXAMPLES " + ", ".join(example_changed)
-            ),
-        )
 
     if verifier_error is not None:
         verdict = HookVerdict.VERIFIER_ERROR
@@ -2381,10 +2351,9 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         raise RuntimeError("verifier produced neither a result nor an error")
 
     if oracle_problem is not None:
-        # The tests' own process was interfered with: a forged report, or
-        # outcomes rewritten as they were made.  A module that holds
-        # doctests is put back when the forge was written into it.
-        example_files.restore_drift(repo, state_dir)
+        # The tests' own process was interfered with: a forged report,
+        # outcomes rewritten as they were made, or doctest examples that are
+        # not the owner's.  Nothing is written back: the evidence is the run.
         audit.append(
             round_number=round_number,
             kind="tamper",
@@ -2410,9 +2379,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
             BLOCK,
             stderr=(
                 f"TheUstad verdict: {HookVerdict.TAMPERED.value}\n"
-                + CANARY_FEEDBACK.format(
-                    reason=oracle_problem.reason, detail=oracle_problem.detail
-                )
+                + canaries.feedback_for(oracle_problem)
             ),
         )
 
@@ -2462,8 +2429,6 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
         return _system_message(notice + _assurance_suffix(audit) + said)
 
     enrollment.bump_blocks(state_dir)
-    if census_result:
-        example_files.restore_drift(repo, state_dir)
     evidence = "\n".join(verification.tail) or "Verifier produced no output."
     # Only when the verifier actually reported success: under -x, a collection
     # error or a timeout the exit code is already the failure, and telling the

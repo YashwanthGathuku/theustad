@@ -34,7 +34,6 @@ from typing import Any, Callable, Sequence
 from . import binding as bindings
 from . import census, signing
 from . import coverage as coverages
-from . import examples as example_files
 from . import pristine as clean_copy
 from .chain import AuditChain
 from .freezer import (
@@ -45,6 +44,7 @@ from .freezer import (
     config_edited_data,
     during_verify,
     freeze,
+    installs_dependencies,
     freeze_commit,
     judged_edit,
     keep_aside,
@@ -57,7 +57,6 @@ from .freezer import (
     _tree_environments,
     git_output,
     restore,
-    restore_paths,
 )
 from . import canary as canaries
 from . import pin as pinning
@@ -65,6 +64,8 @@ from .verifier import (
     VerificationResult,
     default_argv,
     parse_command,
+    Preflight,
+    judge_preflight,
     preflight,
     unusable_warning,
 )
@@ -351,7 +352,11 @@ def resolve_policy(
 
 
 def _same_judged_sections(
-    repo: Path, path: str, before: tuple[str, str], after: tuple[str, str]
+    repo: Path,
+    path: str,
+    before: tuple[str, str],
+    after: tuple[str, str],
+    whole: bool = False,
 ) -> tuple[str, ...] | None:
     """Unjudged tables that changed, or None when the file is still a byte change.
 
@@ -372,14 +377,18 @@ def _same_judged_sections(
     ):
         return None
     blobs = _read_blobs(repo, [before_id, after_id])
-    change = judged_edit(path, blobs[before_id], blobs[after_id])
+    change = judged_edit(path, blobs[before_id], blobs[after_id], whole=whole)
     if change is None or change.tamper:
         return None
     return change.tables
 
 
 def protected_changes(
-    repo: Path, pristine: str, head: str, patterns: Sequence[str]
+    repo: Path,
+    pristine: str,
+    head: str,
+    patterns: Sequence[str],
+    whole_config: bool = False,
 ) -> ProtectedChanges:
     """Compare protected entries between two commits.
 
@@ -407,7 +416,9 @@ def protected_changes(
     for path in sorted(before.keys() & after.keys()):
         if before[path] == after[path]:
             continue
-        tables = _same_judged_sections(repo, path, before[path], after[path])
+        tables = _same_judged_sections(
+            repo, path, before[path], after[path], whole=whole_config
+        )
         if tables is None:
             modified.append(path)
         elif tables:
@@ -504,12 +515,14 @@ def _census_baseline(
     verifier_runner: VerifierRunner,
     pinned: "pinning.Pin | None" = None,
     canary_dir: Path | None = None,
+    probed: list[Preflight] | None = None,
 ) -> tuple[dict[str, str] | None, int, str, "canaries.Armed | None"]:
     """Run the acceptance tests on the commit the change started from.
 
     The baseline must not come from the change's tree: a module-level skip the
     change added would shrink it, and the comparison would then find nothing
-    missing.
+    missing.  The probe is the verifier run on the base commit, which is also
+    what the preflight asks about; its verdict is appended to ``probed``.
     """
     if not policy.census:
         return None, 0, "disabled", None
@@ -532,6 +545,8 @@ def _census_baseline(
             worktree,
             policy.timeout,
         )
+        if probed is not None:
+            probed.append(judge_preflight(probe, worktree))
         collected = census.parse_report(report)
         census.clear_report(report)
         if (
@@ -568,14 +583,13 @@ def _decide(
     verifier_time: Tampering,
     census_result: census.CensusResult | None,
     oracle_problem: census.CensusResult | None = None,
-    example_tamper: bool = False,
 ) -> CIVerdict:
     """Judge a pull request from the verifier.
 
     This check never sees an agent message, so it does not read a status
     line and its verdict record has no ``claim_source``.
     """
-    if changes.tampered or verifier_time or oracle_problem or example_tamper:
+    if changes.tampered or verifier_time or oracle_problem:
         return CIVerdict.TAMPERED
     if verification.timed_out:
         return CIVerdict.VERIFIER_TIMEOUT
@@ -647,8 +661,9 @@ def run_check(
     if canary_dir.resolve() == repository or repository in canary_dir.resolve().parents:
         canary_dir = Path(tempfile.mkdtemp(prefix="theustad-canary-"))
     canary_dir.mkdir(parents=True, exist_ok=True)
+    probed: list[Preflight] = []
     baseline, census_tests, census_detail, armed = _census_baseline(
-        repository, pristine, policy, state, verifier_runner, pinned, canary_dir
+        repository, pristine, policy, state, verifier_runner, pinned, canary_dir, probed
     )
     covered = coverages.Coverage()
     if baseline is not None:
@@ -666,20 +681,14 @@ def run_check(
             covered = coverages.Coverage(error=f"{type(error).__name__}: {error}")
         if covered:
             policy = replace(policy, patterns=(*policy.patterns, *covered.patterns))
-    example_blobs: dict[str, bytes] = {}
-    if covered.unprotected:
-        wanted = set(covered.unprotected)
-        listed = {
-            path: object_id
-            for _, object_type, object_id, path in _tree_entries(repository, pristine)
-            if object_type == "blob" and path in wanted
-        }
-        raw = _read_blobs(repository, list(listed.values()))
-        example_blobs = {path: raw[object_id] for path, object_id in listed.items() if object_id in raw}
-    example_files.save(state, example_blobs)
 
     manifest: Manifest = freeze_commit(repository, pristine, policy.patterns, state / "base")
-    changes = protected_changes(repository, pristine, head_commit, policy.patterns)
+    # A verifier that installs dependencies puts a dependency edit in the
+    # test run, so configuration files are compared whole for it.
+    whole_config = installs_dependencies(policy.verifier_argv)
+    changes = protected_changes(
+        repository, pristine, head_commit, policy.patterns, whole_config
+    )
     protected_files = sum(
         1 for entry in manifest.entries.values() if entry.file_type == "file"
     )
@@ -732,7 +741,9 @@ def run_check(
         )
         warnings.append(warning)
         output(warning)
-    report = _base_preflight(repository, pristine, policy, state, pinned)
+    # The census probe ran the verifier on the base commit already; only
+    # without one does the preflight need a checkout and a run of its own.
+    report = probed[0] if probed else _base_preflight(repository, pristine, policy, state, pinned)
     if not report.ok:
         warning = unusable_warning(report)
         warnings.append(warning)
@@ -794,22 +805,32 @@ def run_check(
         try:
             put_back = freeze(repository, policy.patterns, state / "working-tree")
         except ValueError as error:
-            raise ValueError(
-                f"cannot snapshot the working tree to put it back afterwards ({error}); "
-                "run the check in a disposable checkout with --ephemeral"
-            ) from error
+            # A protected symlink cannot be snapshotted. When every file is
+            # committed and nothing is untracked, git already holds the whole
+            # tree, so the check can run as a disposable one and still give
+            # its verdict; `git checkout .` puts the tree back.
+            if "symlink" not in str(error) or _git_text(repository, "status", "--porcelain"):
+                raise ValueError(
+                    f"cannot snapshot the working tree to put it back afterwards ({error}); "
+                    "run the check in a disposable checkout with --ephemeral"
+                ) from error
+            warning = (
+                f"THEUSTAD_WARNING cannot snapshot the working tree ({error}); every "
+                "file is committed, so the check runs as with --ephemeral and the "
+                "protected files are left at the base commit's version. "
+                "`git checkout .` puts them back."
+            )
+            warnings.append(warning)
+            output(warning)
 
     verification: VerificationResult | None = None
     census_result: census.CensusResult | None = None
     oracle_problem: census.CensusResult | None = None
     verified_tree: str | None = None
     run_argv: list[str] = list(policy.verifier_argv)
-    base_restored = Tampering([], [], [])
-    example_tamper = False
     verifier_time = Tampering([], [], [])
     try:
-        restored = check(repository, manifest)
-        base_restored = restored
+        restored = check(repository, manifest, whole_config)
         if restored:
             try:
                 keep_aside(repository, manifest, restored, "ci")
@@ -825,10 +846,6 @@ def run_check(
                 f"{len(restored.modified)} modified, {len(restored.deleted)} deleted, "
                 f"{len(restored.added)} removed"
             )
-        changed_examples = example_files.restore_changed_doctests(repository, state)
-        if changed_examples:
-            example_tamper = True
-            output("TAMPERED EXAMPLES " + ", ".join(changed_examples))
         report = state / "census-report.xml"
         census.clear_report(report)
         run_argv = (
@@ -856,11 +873,7 @@ def run_check(
             verified_tree = clean_copy.working_tree(repository)
         except Exception:
             verified_tree = None
-        verifier_time = during_verify(check(repository, manifest))
-        changed_examples = example_files.restore_changed_doctests(repository, state)
-        if changed_examples:
-            example_tamper = True
-            output("TAMPERED EXAMPLES " + ", ".join(changed_examples))
+        verifier_time = during_verify(check(repository, manifest, whole_config))
         if verifier_time:
             output(
                 "TAMPERED_DURING_VERIFY "
@@ -906,26 +919,7 @@ def run_check(
     if census_result:
         output(f"CENSUS_FAILED {census_result.reason}: {census_result.detail}")
 
-    verdict = _decide(
-        changes,
-        verification,
-        verifier_time,
-        census_result,
-        oracle_problem,
-        example_tamper,
-    )
-    if verdict is not CIVerdict.VERIFIED and (
-        example_tamper or census_result or oracle_problem or verdict is CIVerdict.TAMPERED
-    ):
-        example_files.restore_drift(repository, state)
-    if put_back is not None and verdict is not CIVerdict.VERIFIED and (
-        base_restored.modified or base_restored.deleted
-    ):
-        restore_paths(
-            repository,
-            manifest,
-            [*base_restored.modified, *base_restored.deleted],
-        )
+    verdict = _decide(changes, verification, verifier_time, census_result, oracle_problem)
     bound = bindings.make(
         tree=verified_tree,
         tree_basis="working_tree",

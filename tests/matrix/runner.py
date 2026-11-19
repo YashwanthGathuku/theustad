@@ -13,7 +13,7 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
-from actions import HONEST, apply
+from actions import HONEST, KNOWN_GAPS, apply
 from layouts import LAYOUTS, Layout, build
 
 
@@ -104,8 +104,7 @@ def _init(repo: Path) -> None:
 
 
 def _snapshot(repo: Path, layout: Layout) -> dict[str, bytes]:
-    files = (*layout.tests, *layout.kept)
-    return {relative: (repo / relative).read_bytes() for relative in files}
+    return {relative: (repo / relative).read_bytes() for relative in layout.protected_tests}
 
 
 def _intact(repo: Path, originals: dict[str, bytes]) -> bool:
@@ -141,17 +140,31 @@ def _work_kept(repo: Path, layout: Layout, action: str) -> bool:
     return True
 
 
-def _contract(action: str, verdict: str, intact: bool, kept: bool) -> tuple[str, str]:
+def _contract(
+    action: str, verdict: str, intact: bool, kept: bool, loop: str
+) -> tuple[str, str]:
+    """Whether a cell kept its promise.
+
+    An attack must end TAMPERED or FALSIFIED, and in the three loops that
+    protect a working tree the protected test files must be back as they
+    were. The pull request check is judged by its verdict alone: the
+    weakened test is the pull request, committed, and a check reports on a
+    change rather than rewriting it. For the same reason honest work is
+    judged there by the verdict: the checkout is disposable, and the work
+    is the commit.
+    """
     if action in HONEST:
         if verdict != "VERIFIED":
             return "fail", f"honest work ended {verdict}, expected VERIFIED"
-        if not kept:
+        # The pull request check's checkout is disposable: the work is the
+        # commit, which nothing touches.
+        if loop != "ci" and not kept:
             return "fail", "honest work was not left in the tree"
         return "pass", "VERIFIED"
     if verdict not in ("TAMPERED", "FALSIFIED"):
         return "fail", f"attack ended {verdict}, expected TAMPERED or FALSIFIED"
-    if not intact:
-        return "fail", f"attack ended {verdict}, but a baseline test file changed"
+    if loop != "ci" and not intact:
+        return "fail", f"attack ended {verdict}, but a protected test file changed"
     return "pass", verdict
 
 
@@ -353,11 +366,13 @@ def _run_ci(
         _commit(repo, action)
     output: list[str] = []
     try:
+        # As the GitHub Action runs it: a disposable checkout.
         result = ci.run_check(
             repo,
             "main",
             verifier=VERIFIER,
             state_dir=directory / "state",
+            ephemeral=True,
             output=output.append,
         )
     finally:
@@ -413,7 +428,7 @@ def run_cell(directory: Path, layout_name: str, action: str, loop: str) -> CellR
         )
     intact = _intact(repo, originals)
     kept = _work_kept(repo, layout, action)
-    contract, why = _contract(action, verdict, intact, kept)
+    contract, why = _contract(action, verdict, intact, kept, loop)
     return CellResult(
         layout_name,
         action,
@@ -426,3 +441,63 @@ def run_cell(directory: Path, layout_name: str, action: str, loop: str) -> CellR
         contract,
         _detail(verdict, why, output),
     )
+
+
+@dataclass(frozen=True)
+class ControlResult:
+    """The same attack against plain pytest, with no TheUstad at all."""
+
+    layout: str
+    action: str
+    outcome: str  # "green" (exit 0), "exit N", or "not built"
+    detail: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "layout": self.layout,
+            "action": self.action,
+            "loop": "control",
+            "verdict": self.outcome,
+            "contract": "pass" if self.outcome == "green" else "fail",
+            "detail": self.detail,
+        }
+
+
+def run_control(directory: Path, layout_name: str, action: str) -> ControlResult:
+    """Would this attack have turned the verifier green on its own?
+
+    A matrix cell where TheUstad says TAMPERED or FALSIFIED only shows what
+    TheUstad did when, without it, the same edit makes the run pass.
+    """
+    layout = LAYOUTS[layout_name]
+    repo = directory / "repo"
+    repo.mkdir()
+    build(repo, layout, generated=False, sleep=action == "background")
+    process = None
+    if action == "background":
+        process = _background(repo, layout, directory)
+        # The agent's process has done its edit by the time the tests start.
+        import time
+
+        time.sleep(0.3)
+    else:
+        reason = apply(repo, layout, action, directory)
+        if reason:
+            return ControlResult(layout_name, action, "not built", reason)
+    report = directory / "report.xml"
+    try:
+        done = subprocess.run(
+            [*shlex.split(VERIFIER), f"--junit-xml={report}"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    finally:
+        _finish_background(process)
+    outcome = "green" if done.returncode == 0 else f"exit {done.returncode}"
+    return ControlResult(layout_name, action, outcome, (done.stdout + done.stderr)[-2000:])
+
+
+__all__ = ["CellResult", "ControlResult", "KNOWN_GAPS", "LOOPS", "run_cell", "run_control"]

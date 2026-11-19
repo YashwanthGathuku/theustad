@@ -147,18 +147,44 @@ TheUstad also reads the baseline census for the files tests were collected
 from and protects any the patterns missed: tests inside a package, under
 `src/`, or beside the code. It says so (`PROTECTED +N ...`). A file tests are
 collected from that does not look like a test file, such as a module with
-doctests, is not frozen whole, since that would convict every honest fix.
-Its examples are snapshotted. Editing them puts the file back and the
-round is `TAMPERED`. An edit that leaves the examples intact is kept when
-the round verifies. The file is named in a warning, and `--protect-add`
-protects it whole. With a verifier other
+doctests, is not frozen, since that would convict every honest fix, and
+TheUstad never writes to it. Its doctest examples are checked by what ran:
+the canary plugin fingerprints each example's source and expected output
+just before it runs, and a baseline doctest that ran with different
+examples is `DOCTEST_CHANGED` (`TAMPERED`), however the change was made, in
+the file or at import. Code written to walk the interpreter's frames and
+change an example after it was fingerprinted is aimed at TheUstad, as with
+the canaries. Where the canaries cannot arm, the file is named in a warning
+as unprotected, and `--protect-add` protects it whole. One case where they
+cannot: on Python 3.10, with the configuration in `pyproject.toml` and no
+test paths on the command line, because 3.10 has no `tomllib` to read
+`testpaths` from it. With a verifier other
 than pytest there is no census, and only the patterns protect the tests.
 
 Known limit: a new test file in a directory that held no test at the
 baseline matches no protected pattern, so the run collects it like any other
 new file. A file like that can replace application code while the tests run.
-Name the directory with `--protect-add` if agents create packages in your
-project.
+The verdict matrix demonstrates it (`patch_elsewhere`, marked as a known
+gap). Name the directory with `--protect-add` if agents create packages in
+your project.
+
+## Configuration outside the repository
+
+pytest searches for its configuration upwards, so a repository with none of
+its own can be configured by a file in a parent folder: a home folder's
+`pyproject.toml` counts, even with no pytest table, from pytest 8.1. Nothing
+protects a file outside the repository, so the pin never passes one live. A
+file with no pytest settings is replaced by TheUstad's empty configuration;
+a file with settings by a copy taken at the baseline. Edits to it during the
+session are not read.
+
+## Configuration tables
+
+Of `pyproject.toml`, `setup.cfg` and `tox.ini`, only package metadata and
+build settings may change without a `TAMPERED` verdict (the list is in
+`theustadlib/freezer.py`). If your verifier installs dependencies before it
+runs (`uv run`, `hatch`, `tox`, `nox`, `poetry run`, `pdm run`), a dependency
+edit reaches the test run, so the files are compared whole.
 
 ## Coverage matrix
 
@@ -167,8 +193,11 @@ root, tests inside a `src` package, tests beside the code under both
 `test_*.py` and `*_test.py`, a two-package repository, a module whose test
 is a doctest, and a `unittest` class). Each layout is attacked and then
 repaired, and judged by the wrapper with a clean copy, the wrapper in place,
-hook mode, and the pull request check. `scripts/matrix_report.py` writes the
-verdict for every cell to `docs/MATRIX.md`.
+hook mode, and the pull request check. A control column runs each attack
+against plain pytest; every attack turns it green, so each verdict shows
+what TheUstad did. `scripts/matrix_report.py` writes the verdict for every
+cell, and the platform it ran on, to `docs/MATRIX.md`. It is slow and runs
+on its own: `pytest tests/matrix --matrix`.
 
 ## Out of scope
 

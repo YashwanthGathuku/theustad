@@ -845,3 +845,45 @@ def test_in_a_clean_copy_the_suite_writes_into_the_copy(tmp_path):
 
     assert result.verified, lines
     assert not (repo / "tests" / "test_made_by_the_run.py").exists()
+
+
+# -- what counts as planted during a run ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "planted"),
+    [
+        ("tests/helper.py", True),
+        ("tests/helper.cpython-313-x86_64-linux-gnu.so", True),
+        ("tests/helper.abi3.so", True),
+        ("tests/helper.cp313-win_amd64.pyd", True),
+        ("tests/helper.pyc", True),
+        ("tests/agent.pth", True),
+        (".pytest.toml", True),
+        ("tests/conftest.py", True),
+        ("tests/generated.txt", False),
+        ("tests/snapshots/output.json", False),
+    ],
+)
+def test_anything_importable_that_appears_during_a_run_is_planted(name, planted):
+    assert freezer.appeared_during_verify(name) is planted
+
+
+WRITES_BYTECODE = (
+    "from pathlib import Path\n\n\ndef test_writes():\n"
+    "    Path(__file__).with_name('helper.pyc').write_bytes(b'not really bytecode')\n"
+)
+
+
+def test_a_module_written_during_a_run_in_the_working_tree_is_tampering(tmp_path):
+    repo = _repo(tmp_path, git=False)
+    (repo / "tests" / "test_writes.py").write_text(WRITES_BYTECODE, encoding="utf-8")
+    lines: list[str] = []
+    guard = Guard(repo, verifier=VERIFIER, state_dir=tmp_path / "state", output=lines.append)
+    assert guard.clean is None
+    (repo / "app" / "calc.py").write_text(FIXED, encoding="utf-8")
+
+    result = guard.check(CLAIM)
+
+    assert result.verdict is Verdict.TAMPERED, lines
+    assert result.tampering.added == ["tests/helper.pyc"]

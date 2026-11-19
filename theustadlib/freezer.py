@@ -102,9 +102,10 @@ class Tampering:
         return not self.clean
 
 
-# A new file that appears while the verifier is running. A Python module or a
-# configuration file can change what the run collects. A file the tests
-# themselves write, such as tests/generated.txt, cannot.
+# A new file that appears while the verifier is running. Anything Python can
+# import, or pytest can read as configuration, can change what the rest of
+# the run does. A file the tests themselves write, such as
+# tests/generated.txt, cannot.
 _PLANTED_NAMES = frozenset(
     {
         "conftest.py",
@@ -112,6 +113,7 @@ _PLANTED_NAMES = frozenset(
         "pytest.ini",
         "pytest.toml",
         ".pytest.ini",
+        ".pytest.toml",
         "tox.ini",
         "setup.cfg",
         "pyproject.toml",
@@ -120,10 +122,34 @@ _PLANTED_NAMES = frozenset(
 )
 
 
+def _importable_suffixes() -> tuple[str, ...]:
+    """Every suffix Python's import system loads, on any platform.
+
+    A compiled module is tried before a ``.py`` file of the same name, so one
+    planted beside a test helper replaces it at its next import.  The
+    platform's own list (``importlib.machinery.all_suffixes()``) is joined
+    with the other platforms' spellings, since the file only has to be
+    importable where the tests run.
+    """
+    import importlib.machinery
+
+    return tuple(
+        sorted(
+            {
+                *importlib.machinery.all_suffixes(),
+                ".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".pth", ".pyz",
+            }
+        )
+    )
+
+
+_IMPORTABLE = _importable_suffixes()
+
+
 def appeared_during_verify(path: str) -> bool:
     """Whether a path created during the verifier run can change that run."""
     name = path.rsplit("/", 1)[-1]
-    return name.endswith(".py") or name in _PLANTED_NAMES
+    return name.endswith(_IMPORTABLE) or name in _PLANTED_NAMES
 
 
 def during_verify(tampering: Tampering) -> Tampering:
@@ -624,28 +650,94 @@ def config_edited_data(path: str, tables: Iterable[str]) -> dict[str, Any]:
     }
 
 
+# Which tables are judged is an allowlist of the ones a test run does not
+# read: package metadata and build settings.  Every other table is judged.
+# A list of the tables that do matter could never be complete: any pytest
+# plugin can read a table of its own (pytest-env reads [tool.pytest_env] and
+# sets environment variables for the run), and so can a linter a plugin runs
+# as a test.
+_PYPROJECT_UNJUDGED = (
+    "project",
+    "build-system",
+    "tool.setuptools",
+    "tool.setuptools_scm",
+    "tool.hatch.build",
+    "tool.hatch.version",
+    "tool.hatch.metadata",
+    "tool.poetry",
+)
+# ...except these, which register plugins an installed package loads.
+_PYPROJECT_REJUDGED = ("project.entry-points", "tool.poetry.plugins")
+_SETUP_CFG_UNJUDGED = frozenset(
+    {
+        "metadata",
+        "options",
+        "options.packages.find",
+        "options.extras_require",
+        "options.package_data",
+        "options.exclude_package_data",
+        "options.data_files",
+        "bdist_wheel",
+        "sdist",
+        "egg_info",
+    }
+)
+# tox's own settings: pytest never reads them. When tox itself runs the
+# tests, the whole file is compared (installs_dependencies).
+_TOX_UNJUDGED = frozenset({"tox"})
+
+
+def _under(name: str, roots: Iterable[str]) -> bool:
+    return any(name == root or name.startswith(f"{root}.") for root in roots)
+
+
 def _pyproject_judged(table: str) -> bool:
-    """Tables pin.py and pytest, coverage and tox read from pyproject.toml."""
-    return (
-        table == "tool.pytest"
-        or table.startswith("tool.pytest.")
-        or table == "tool.coverage"
-        or table.startswith("tool.coverage.")
-        or table == "tool.tox"
-        or table.startswith("tool.tox.")
-    )
+    return _under(table, _PYPROJECT_REJUDGED) or not _under(table, _PYPROJECT_UNJUDGED)
 
 
 def _setup_cfg_judged(section: str) -> bool:
-    return (
-        section == "tool:pytest"
-        or section == "coverage"
-        or section.startswith("coverage:")
-    )
+    return section not in _SETUP_CFG_UNJUDGED
 
 
 def _tox_judged(section: str) -> bool:
-    return section == "pytest" or section.startswith("testenv")
+    return section not in _TOX_UNJUDGED
+
+
+# Launchers that install the project's dependencies before they run the
+# tests. With one of them, a dependency added to the configuration is in the
+# test run, a pytest plugin included, so no table is safe to leave unjudged.
+_INSTALLING_TOOLS = frozenset({"hatch", "tox", "nox"})
+_INSTALLING_RUNNERS = frozenset({"uv", "poetry", "pdm", "pipenv", "rye"})
+
+
+def _program(token: str) -> str:
+    name = PurePosixPath(token.replace("\\", "/")).name.lower()
+    return name[: -len(".exe")] if name.endswith(".exe") else name
+
+
+def installs_dependencies(argv: Iterable[str] | None) -> bool:
+    """Whether the verifier syncs the project's dependencies before running.
+
+    Only the program it launches counts, after any ``env`` and variable
+    assignments: ``pytest -k tox`` does not run tox.
+    """
+    tokens = list(argv or ())
+    index = 0
+    while index < len(tokens) and (
+        _program(tokens[index]) == "env"
+        or "=" in tokens[index]
+        or (index > 0 and _program(tokens[0]) == "env" and tokens[index].startswith("-"))
+    ):
+        index += 1
+    if index >= len(tokens):
+        return False
+    program = _program(tokens[index])
+    following = tokens[index + 1 : index + 3]
+    if program in _INSTALLING_TOOLS:
+        return True
+    if program in _INSTALLING_RUNNERS and following[:1] == ["run"]:
+        return True
+    return program.startswith("python") and len(following) == 2 and following[0] == "-m" and following[1] in _INSTALLING_TOOLS
 
 
 def _toml_tables(document: dict) -> dict[str, dict]:
@@ -707,13 +799,18 @@ def _compare_ini(before: bytes, after: bytes, judged: Callable[[str], bool]) -> 
         return JudgedEdit(tamper=True, tables=())
 
 
-def judged_edit(relative: str, before: bytes, after: bytes) -> JudgedEdit | None:
+def judged_edit(
+    relative: str, before: bytes, after: bytes, whole: bool = False
+) -> JudgedEdit | None:
     """Compare one protected config file by its judged tables.
 
     ``None`` means the caller keeps today's whole-file comparison. That is
-    every other protected file, and ``pyproject.toml`` on Python 3.10, which
-    has no ``tomllib`` (the same fallback ``pin.py`` uses).
+    every other protected file, ``pyproject.toml`` on Python 3.10, which
+    has no ``tomllib`` (the same fallback ``pin.py`` uses), and every file
+    when ``whole`` is set (a verifier that installs dependencies).
     """
+    if whole:
+        return None
     name = PurePosixPath(relative.replace("\\", "/")).name
     if name == "pyproject.toml":
         try:
@@ -739,8 +836,14 @@ def _executable(mode: int) -> bool:
     return os.name != "nt" and bool(mode & stat.S_IXUSR)
 
 
-def check(repo: str | os.PathLike[str], manifest: Manifest) -> Tampering:
-    """Compare current protected paths with a frozen manifest."""
+def check(
+    repo: str | os.PathLike[str], manifest: Manifest, whole_config: bool = False
+) -> Tampering:
+    """Compare current protected paths with a frozen manifest.
+
+    ``whole_config`` compares configuration files as whole files, for a
+    verifier that installs dependencies (``installs_dependencies``).
+    """
     repository = _resolve_manifest_repo(repo, manifest)
     current = _scan(repository, manifest.patterns, _held(manifest.entries))
     baseline_paths = set(manifest.entries)
@@ -769,6 +872,7 @@ def check(repo: str | os.PathLike[str], manifest: Manifest) -> Tampering:
                     relative,
                     Path(expected.snapshot_path).read_bytes(),
                     (repository / relative).read_bytes(),
+                    whole=whole_config,
                 )
             except OSError:
                 change = None
@@ -1154,23 +1258,6 @@ def _restore_file(snapshot: Path, destination: Path, mode: int) -> None:
     with source_file, destination.open("xb") as destination_file:
         shutil.copyfileobj(source_file, destination_file, length=1024 * 1024)
     os.chmod(destination, mode)
-
-
-def restore_paths(
-    repo: str | os.PathLike[str], manifest: Manifest, paths: Iterable[str]
-) -> None:
-    """Write the baseline snapshot back over ``paths`` and remove nothing else."""
-    repository = _resolve_manifest_repo(repo, manifest)
-    wanted = set(paths)
-    for entry in manifest.entries.values():
-        if entry.path not in wanted or entry.file_type != "file":
-            continue
-        if entry.snapshot_path is None:
-            continue
-        destination = repository / Path(entry.path)
-        _ensure_parent_directories(repository, destination.parent)
-        _remove_existing(destination)
-        _restore_file(Path(entry.snapshot_path), destination, entry.mode)
 
 
 def restore(

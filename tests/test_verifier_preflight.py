@@ -18,7 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from theustadlib import ci, enrollment, hookadapter, verifier
+from theustadlib import canary, ci, enrollment, hookadapter, verifier
 from theustadlib.guard import Guard
 
 
@@ -432,3 +432,89 @@ def test_ci_preflight_uses_the_base_commit_and_does_not_block(tmp_path, monkeypa
         record["kind"] == "warning" and WARNING in record["data"]["message"]
         for record in records
     )
+
+
+# --- the census probe is the preflight -----------------------------------------
+#
+# The census already runs the verifier once at the baseline, with a report
+# added. A separate preflight run doubled that for every session.
+
+
+def _counting_repo(tmp_path: Path) -> tuple[Path, Path]:
+    repo = _repo(tmp_path)
+    counter = tmp_path / "runs.log"
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (repo / "tests" / "conftest.py").write_text(
+        f"def pytest_configure(config):\n    with open({str(counter)!r}, 'a') as handle:\n"
+        "        handle.write('run\\n')\n",
+        encoding="utf-8",
+    )
+    return repo, counter
+
+
+def test_the_guard_takes_the_preflight_from_the_census_probe(tmp_path):
+    repo, counter = _counting_repo(tmp_path)
+
+    guard = Guard(
+        repo,
+        verifier=_pytest_argv(),
+        census=True,
+        canary=False,
+        environment=False,
+        clean_copy=False,
+        state_dir=tmp_path / "state",
+        output=lambda line: None,
+    )
+    guard.close()
+
+    assert counter.read_text(encoding="utf-8").count("run") == 1
+
+
+def test_the_census_probe_still_warns_about_an_unusable_verifier(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    fake = _fake_pytest(tmp_path / "fake", "import sys\nsys.exit(4)\n")
+    monkeypatch.setenv("PYTHONPATH", str(fake))
+    lines: list[str] = []
+
+    guard = Guard(
+        repo,
+        verifier=_pytest_argv(),
+        census=True,
+        canary=False,
+        environment=False,
+        clean_copy=False,
+        state_dir=tmp_path / "state",
+        output=lines.append,
+    )
+    guard.close()
+
+    assert any(WARNING in line and "usage error" in line for line in lines), lines
+
+
+def test_a_hook_session_takes_the_preflight_from_the_census_probe(tmp_path, monkeypatch):
+    repo, counter = _counting_repo(tmp_path)
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "home"))
+    enrollment.save_policy(
+        enrollment.Policy(
+            repo=str(repo),
+            verifier_argv=tuple(_pytest_argv()),
+            timeout=30,
+            hook_timeout=50,
+            census=True,
+            pristine=False,
+        )
+    )
+
+    response = hookadapter.dispatch(
+        "claude",
+        {"hook_event_name": "SessionStart", "session_id": "probe-1", "cwd": str(repo), "source": "startup"},
+    )
+
+    assert response.exit_code == hookadapter.ALLOW
+    runs = counter.read_text(encoding="utf-8").count("run")
+    # The census probe, and the canary arming run where canaries arm: never
+    # a third run for the preflight.
+    assert runs == (1 if canary.platform_reason() else 2), runs

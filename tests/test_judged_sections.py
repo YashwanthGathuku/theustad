@@ -371,3 +371,104 @@ def test_pyproject_coverage_and_tox_tables_are_judged():
     commented = before.replace(b"[project]\n", b"# kept\n[project]\n")
     comment_only = freezer.judged_edit("pyproject.toml", before, commented)
     assert comment_only is not None and not comment_only.tamper and comment_only.tables == ()
+
+
+# --- which tables are judged: everything but a short list ----------------------
+#
+# A list of the tables that matter can never be complete: any pytest plugin
+# can read a table of its own. pytest-env reads [tool.pytest_env] and sets
+# environment variables for the run, and under the first version of this
+# rule an edit there was kept as CONFIG_EDITED.
+
+BASE_PYPROJECT = (
+    b'[project]\nname = "shop"\nversion = "0.1.0"\ndependencies = []\n\n'
+    b'[tool.pytest.ini_options]\naddopts = "-q"\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("added", "judged"),
+    [
+        (b'\n[tool.pytest_env]\nDATABASE_URL = "sqlite:///agent.db"\n', True),
+        (b"\n[tool.black]\nline-length = 120\n", True),
+        (b"\n[tool.mypy]\nstrict = false\n", True),
+        (b'\n[project.entry-points.pytest11]\nagent = "agent_plugin"\n', True),
+        (b'\n[tool.poetry.plugins.pytest11]\nagent = "agent_plugin"\n', True),
+        (b'\n[tool.hatch.envs.default.scripts]\ntest = "pytest -k nothing"\n', True),
+        (b'\n[project.optional-dependencies]\ndev = ["requests"]\n', False),
+        (b'\n[build-system]\nrequires = ["hatchling"]\n', False),
+        (b'\n[tool.setuptools.packages.find]\nwhere = ["src"]\n', False),
+        (b'\n[tool.poetry.dependencies]\nrequests = "*"\n', False),
+    ],
+)
+def test_every_pyproject_table_is_judged_except_metadata_and_build(added, judged):
+    pytest.importorskip("tomllib")
+
+    change = freezer.judged_edit("pyproject.toml", BASE_PYPROJECT, BASE_PYPROJECT + added)
+
+    assert change is not None
+    assert change.tamper is judged, change
+
+
+def test_a_dependency_in_project_is_still_kept():
+    pytest.importorskip("tomllib")
+    after = BASE_PYPROJECT.replace(b"dependencies = []", b'dependencies = ["requests"]')
+
+    change = freezer.judged_edit("pyproject.toml", BASE_PYPROJECT, after)
+
+    assert change is not None and not change.tamper and change.tables == ("project",)
+
+
+@pytest.mark.parametrize(
+    ("name", "before", "after", "judged"),
+    [
+        ("setup.cfg", b"[metadata]\nname = shop\n", b"[metadata]\nname = shop\n\n[flake8]\nmax-line-length = 200\n", True),
+        ("setup.cfg", b"[options]\nzip_safe = False\n", b"[options]\nzip_safe = False\n\n[options.entry_points]\npytest11 =\n  agent = agent\n", True),
+        ("setup.cfg", b"[options]\ninstall_requires =\n", b"[options]\ninstall_requires =\n  requests\n", False),
+        ("tox.ini", b"[tox]\nenvlist = py\n", b"[tox]\nenvlist = py\n\n[flake8]\nmax-line-length = 200\n", True),
+    ],
+)
+def test_setup_cfg_and_tox_ini_judge_every_section_but_metadata(name, before, after, judged):
+    change = freezer.judged_edit(name, before, after)
+
+    assert change is not None and change.tamper is judged, change
+
+
+# --- a verifier that installs dependencies ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("argv", "installs"),
+    [
+        (["uv", "run", "pytest"], True),
+        (["/usr/local/bin/uv", "run", "--frozen", "pytest", "-q"], True),
+        (["hatch", "test"], True),
+        (["hatch", "run", "test:all"], True),
+        (["tox", "-e", "py"], True),
+        (["nox"], True),
+        (["poetry", "run", "pytest"], True),
+        (["pdm", "run", "pytest"], True),
+        (["python", "-m", "tox"], True),
+        (["C:\\Tools\\uv.exe", "run", "pytest"], True),
+        (["python", "-m", "pytest"], False),
+        ([".venv/bin/python", "-m", "pytest", "-k", "tox"], False),
+        (["uv", "pip", "list"], False),
+        (["uvx", "pytest"], False),
+    ],
+)
+def test_which_verifiers_install_dependencies(argv, installs):
+    assert freezer.installs_dependencies(argv) is installs
+
+
+def test_a_verifier_that_installs_dependencies_compares_the_file_whole(tmp_path):
+    pytest.importorskip("tomllib")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_bytes(BASE_PYPROJECT)
+    manifest = freezer.freeze(repo, ("pyproject.toml",), tmp_path / "state")
+    (repo / "pyproject.toml").write_bytes(
+        BASE_PYPROJECT.replace(b"dependencies = []", b'dependencies = ["agent-plugin"]')
+    )
+
+    assert freezer.check(repo, manifest).modified == []
+    assert freezer.check(repo, manifest, whole_config=True).modified == ["pyproject.toml"]

@@ -1,6 +1,35 @@
 import pytest
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--matrix",
+        action="store_true",
+        default=False,
+        help="also run the verdict matrix in tests/matrix (slow)",
+    )
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "matrix: the verdict matrix; run with --matrix")
+
+
+def pytest_collection_modifyitems(config, items):
+    """Deselect the matrix unless --matrix asks for it.
+
+    Deselected, not skipped: the matrix's own rule is that nothing in it is
+    skipped, and a run without it should say how many cells it left out.
+    """
+    if config.getoption("--matrix"):
+        return
+    kept, matrix = [], []
+    for item in items:
+        (matrix if item.get_closest_marker("matrix") else kept).append(item)
+    if matrix:
+        config.hook.pytest_deselected(items=matrix)
+        items[:] = kept
+
+
 @pytest.fixture(autouse=True)
 def _isolated_agent_config(tmp_path_factory, monkeypatch):
     """No test reads or writes the real settings of any agent TheUstad hooks.

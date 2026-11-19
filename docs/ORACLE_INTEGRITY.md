@@ -62,12 +62,14 @@ agent starts, TheUstad works out which file pytest would read, mirroring
 `_pytest.config.findpaths.determine_setup` (tests compare it with the
 installed pytest across seven layouts), and passes it with `-c`. pytest
 then reads that file and searches for no other. Rootdir and confcutdir
-follow that file when it is inside the tree being verified. A `pyproject.toml`
-with no pytest table is still that file when pytest would select it, including
-one above the repository, and the run stays rooted at the tree so a second
-checkout records the same tests. With no file at all at baseline, TheUstad
-passes an empty one from its own state with the discovered rootdir and
-confcutdir. A future pytest that learns a new name
+follow that file when it is inside the tree being verified. A file *above*
+the repository is never passed live, because nothing protects it: a
+`pyproject.toml` there with no pytest table (which pytest 8.1 and later
+select when nothing closer exists) becomes TheUstad's empty configuration,
+and a file there with pytest settings a copy frozen at the baseline. Either
+way the run stays rooted at the tree, so a second checkout records the same
+tests. With no file at all at baseline, TheUstad passes an empty one from its
+own state with the discovered rootdir and confcutdir. A future pytest that learns a new name
 changes nothing, because the search no longer runs. The pinned file is
 protected even if no pattern covers it. Hook mode saves the pin at
 SessionStart and Stop reads it back; the PR check locates the file in the
@@ -157,6 +159,12 @@ stand down:
   directory does not help.
 - **Platform.** The secret travels through an inherited pipe. On Windows
   the child receives the pipe's OS handle. The pin works everywhere.
+- **Doctests.** The same plugin fingerprints the examples of every doctest
+  it collects (source, expected output, flags), just before each runs. A
+  baseline doctest that runs with other examples is `DOCTEST_CHANGED`,
+  which is `TAMPERED`, whether the examples were edited in the file or
+  rewritten at import. The module holding them is application code, so it
+  is never frozen or written to.
 - **Same-user boundary.** This is unchanged, as documented in SPEC.
 
 ## What I would do next

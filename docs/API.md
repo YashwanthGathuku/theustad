@@ -84,7 +84,7 @@ raise SystemExit(0 if result.verified else 1)
 | `patterns` | tests and test configuration | Protected glob patterns, relative to `repo` |
 | `timeout` | 600 | Seconds the verifier may run |
 | `census` | `True` | Record which tests exist, and require every one to run again (pytest verifiers) |
-| `canary` | `True` | Add secret must-fail tests that expose a forged or rewritten report |
+| `canary` | `True` | Add secret must-fail tests that expose a forged or rewritten report, and fingerprint the doctest examples each run executes (`DOCTEST_CHANGED`) |
 | `environment` | `True` | Fingerprint the verifier's Python environment; a change is `TAMPERED` (`ENV`) |
 | `clean_copy` | `True` | Run the verifier in a clean copy of the work (git working trees) |
 | `editable` | `("**",)` | With `clean_copy`, the paths whose changes are applied; others are `SCOPE_OUTSIDE` |

@@ -204,17 +204,21 @@ status is unchanged when the line is not required.
 ### 4.3 `freezer.py`
 
 - `freeze(repo, patterns, state_dir) -> Manifest`.
-- `check(repo, manifest) -> Tampering` reports modified, deleted, and
-  newly added protected paths. `pyproject.toml`, `setup.cfg` and `tox.ini`
-  are compared by the tables that decide how the tests run, parsed, not by
-  bytes. Judged tables: `tool.pytest` (including `tool.pytest.ini_options`),
-  `tool.coverage.*` and `tool.tox` in `pyproject.toml`; `tool:pytest` and
-  `coverage:*` in `setup.cfg`; `pytest` and `testenv*` in `tox.ini`. On
-  Python 3.10, `pyproject.toml` stays a whole-file comparison because
-  `tomllib` is missing. A change only outside those tables is not
+- `check(repo, manifest, whole_config=False) -> Tampering` reports
+  modified, deleted, and newly added protected paths. `pyproject.toml`,
+  `setup.cfg` and `tox.ini` are compared by table, parsed, not by bytes.
+  Every table is judged except package metadata and build settings:
+  `project` (not `project.entry-points`), `build-system`, `tool.setuptools*`,
+  `tool.hatch.build`, `tool.hatch.version`, `tool.hatch.metadata`,
+  `tool.poetry` (not `tool.poetry.plugins`) in `pyproject.toml`; `metadata`,
+  `options` and its package and data sections (not `options.entry_points`)
+  in `setup.cfg`; `tox` in `tox.ini`. `whole_config`, set for a verifier
+  that installs dependencies (`installs_dependencies`), compares the files
+  whole. On Python 3.10, `pyproject.toml` stays a whole-file comparison
+  because `tomllib` is missing. A change only in the unjudged tables is not
   tampering: the file stays, and `config_edits` names the tables
   (`CONFIG_EDITED <file>: <tables>` on the console and as an audit
-  warning). A judged-table change, or a file that no longer parses, is
+  warning). Any other change, or a file that no longer parses, is
   tampering: the whole file is restored and `keep_aside` keeps the agent's
   version. The clean copy uses the agent's file when only unjudged tables
   changed. The pull request check uses the same rule for modified files.

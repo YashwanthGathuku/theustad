@@ -335,6 +335,7 @@ def build(
     editable: Iterable[str] = ("**",),
     carry: Iterable[str] = (),
     leave_out: Iterable[str] = (),
+    whole_config: bool = False,
 ) -> Copy:
     """A fresh directory holding the baseline plus the agent's in-scope work.
 
@@ -391,7 +392,7 @@ def build(
                 agent = repo / relative
                 agent_bytes = agent.read_bytes() if agent.is_file() else None
                 change = (
-                    judged_edit(relative, snapshot_bytes, agent_bytes)
+                    judged_edit(relative, snapshot_bytes, agent_bytes, whole=whole_config)
                     if agent_bytes is not None and agent_bytes != snapshot_bytes
                     else None
                 )

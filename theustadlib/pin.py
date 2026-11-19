@@ -19,13 +19,24 @@ manifest cannot see: the agent never touches a protected file.
 Pinning removes the search instead of chasing its names.  Before the agent
 starts, TheUstad works out which file pytest would read and passes it with
 ``-c``.  pytest then reads that file and looks for no other.  When that file
-is inside the tree being verified, rootdir and confcutdir follow it.  When it
-is above that tree, they stay on the tree: the file pytest chose can sit in a
-home directory, and a clean copy of the work has to record the same test ids.
+is inside the tree being verified, rootdir and confcutdir follow it, and the
+file is protected like any other.
+
+A file *above* the tree is outside everything the manifest protects, so the
+pin never passes it by its live path; an agent could rewrite it.  A
+``pyproject.toml`` there with no pytest table (pytest 8.1 and later take one
+as the configuration file when nothing closer exists) holds no settings, so
+the pin is TheUstad's empty configuration, rooted at the tree.  A file there
+that does hold pytest settings is copied into TheUstad's state at the
+baseline and the copy is passed, rooted at the tree; its ``pythonpath``,
+which pytest resolves against the file's own folder, is passed resolved.
+Rooting at the tree keeps the test ids of a clean copy the same as the
+working tree's.
+
 Where the baseline has no configuration at all, TheUstad passes an empty one
 from its own state, with the rootdir and confcutdir discovery would have
-chosen, so no file added later, inside the repository or above it, is ever
-read.  A future pytest that learns a new file name changes nothing here: the
+chosen.  Either way, no file added or changed later, inside the repository
+or above it, is ever read.  A future pytest that learns a new file name changes nothing here: the
 search that would find it no longer runs.
 
 A verifier that already names its configuration, rootdir or confcutdir keeps
@@ -56,6 +67,8 @@ CONFIG_NAMES = (
 
 PIN_FILE = "pytest-pin.json"
 EMPTY_CONFIG = "[pytest]\n"
+# Where a configuration file found above the repository is kept, frozen.
+OUTER_DIRECTORY = "outer"
 
 # pytest's own options whose value is the next token.  Their values are not
 # test paths, so they neither start a configuration search nor count as the
@@ -329,7 +342,7 @@ class Pin:
     worktree and the change's own tree with one pin).
     """
 
-    config: str | None  # the file pytest must read: repo-relative, or absolute outside it
+    config: str | None  # repo-relative, or TheUstad's frozen copy of a file above the repo
     config_inside: bool
     rootdir: str | None  # set only with TheUstad's own empty configuration
     rootdir_inside: bool
@@ -337,6 +350,11 @@ class Pin:
     owner_config: bool
     owner_rootdir: bool
     owner_confcutdir: bool
+    # The file above the repository that ``config`` is a copy of, for the
+    # record only: it is never passed to pytest.
+    outer_source: str | None = None
+    # That file's ``pythonpath``, resolved against its own folder.
+    outer_pythonpath: tuple[str, ...] | None = None
 
     @property
     def protect(self) -> str | None:
@@ -352,14 +370,18 @@ class Pin:
         if self.config is not None:
             path = working / self.config if self.config_inside else Path(self.config)
             options += ["-c", str(path)]
-            # A file above this tree would make its own parent the rootdir.
-            # The working tree and a clean copy would then name every test
-            # differently, so the copy could never reproduce the baseline.
+            # A frozen copy of a file above this tree: its own folder would
+            # become the rootdir, and the working tree and a clean copy
+            # would then name every test differently.
             if not self.config_inside and path.parent != working:
                 if not self.owner_rootdir:
                     options += [f"--rootdir={working}"]
                 if not self.owner_confcutdir:
                     options += [f"--confcutdir={working}"]
+                if self.outer_pythonpath is not None:
+                    # pytest resolves pythonpath against the file's folder;
+                    # the copy lives elsewhere, so the paths go in resolved.
+                    options += ["-o", "pythonpath=" + " ".join(_quote(item) for item in self.outer_pythonpath)]
             return options
         if self.empty_config is None:  # pragma: no cover - defensive invariant
             return options
@@ -381,16 +403,93 @@ class Pin:
     def describe(self) -> str:
         if self.owner_config:
             return "the verifier names its own configuration file"
+        if self.outer_source is not None:
+            return f"-c {self.config} (a frozen copy of {self.outer_source})"
         if self.config is not None:
             return f"-c {self.config}"
         return "an empty configuration (the baseline has none)"
 
     def to_json(self) -> dict:
-        return dict(self.__dict__)
+        data = dict(self.__dict__)
+        if self.outer_pythonpath is not None:
+            data["outer_pythonpath"] = list(self.outer_pythonpath)
+        return data
 
     @classmethod
     def from_json(cls, data: dict) -> "Pin":
-        return cls(**{key: data[key] for key in cls.__dataclass_fields__})
+        values = {key: data[key] for key in cls.__dataclass_fields__ if key in data}
+        if values.get("outer_pythonpath") is not None:
+            values["outer_pythonpath"] = tuple(values["outer_pythonpath"])
+        return cls(**values)
+
+
+def _quote(item: str) -> str:
+    """One pythonpath entry as pytest's shlex split reads it back."""
+    import shlex
+
+    return shlex.quote(item)
+
+
+def _toml_document(data: bytes) -> dict | None:
+    try:
+        import tomllib  # Python 3.11+
+    except ModuleNotFoundError:  # pragma: no cover - Python 3.10
+        return None
+    try:
+        document = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def _pythonpath(name: str, data: bytes, folder: Path) -> tuple[str, ...] | None:
+    """The ``pythonpath`` setting of a configuration file, resolved, or ``None``.
+
+    ``None`` means the file sets none (or could not be read for it).  Each
+    entry is resolved against ``folder``, as pytest resolves it.
+    """
+    raw: object = None
+    if name.endswith((".ini", ".cfg")):
+        import configparser
+
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        try:
+            parser.read_string(data.decode("utf-8"))
+        except (UnicodeDecodeError, configparser.Error):
+            return None
+        for section in ("pytest", "tool:pytest"):
+            if parser.has_option(section, "pythonpath"):
+                raw = parser.get(section, "pythonpath")
+                break
+    elif name.endswith(".toml"):
+        document = _toml_document(data)
+        if document is None:
+            return None
+        if name in ("pytest.toml", ".pytest.toml"):
+            table = document.get("pytest", {})
+        else:
+            tool = document.get("tool", {})
+            table = tool.get("pytest", {}) if isinstance(tool, dict) else {}
+            if isinstance(table, dict) and isinstance(table.get("ini_options"), dict):
+                table = table["ini_options"]
+        raw = table.get("pythonpath") if isinstance(table, dict) else None
+    if raw is None:
+        return None
+    import shlex
+
+    items = shlex.split(raw) if isinstance(raw, str) else [str(item) for item in raw]
+    return tuple(str((folder / item).resolve()) for item in items)
+
+
+def _freeze_outer(source: Path, data: bytes, state_dir: str | os.PathLike[str]) -> Path:
+    """Keep the baseline bytes of a configuration file found above the repository."""
+    folder = Path(os.path.abspath(state_dir)) / "pytest-pin" / OUTER_DIRECTORY
+    folder.mkdir(parents=True, exist_ok=True)
+    copy = folder / source.name
+    temporary = copy.with_name(copy.name + ".tmp")
+    temporary.write_bytes(data)
+    temporary.replace(copy)
+    return copy
 
 
 def resolve(
@@ -409,10 +508,26 @@ def resolve(
 
     config: str | None = None
     config_inside = False
+    outer_source: str | None = None
+    outer_pythonpath: tuple[str, ...] | None = None
     if located.config is not None:
         inside = _relative(located.config, repository)
-        config_inside = inside is not None
-        config = inside if inside is not None else str(located.config)
+        if inside is not None:
+            config, config_inside = inside, True
+        else:
+            # Above the repository: nothing protects that file, so it is never
+            # passed live (see the module docstring).
+            data = view.read(located.config)
+            if holds_pytest_config(located.config.name, data):
+                config = str(_freeze_outer(located.config, data, state_dir))
+                outer_source = str(located.config)
+                outer_pythonpath = _pythonpath(
+                    located.config.name, data, located.config.parent
+                )
+            else:
+                # No settings in it: TheUstad's empty configuration, rooted at
+                # the tree, is the same run and cannot be rewritten.
+                located = Located(config=None, rootdir=repository)
 
     rootdir: str | None = None
     rootdir_inside = False
@@ -436,6 +551,8 @@ def resolve(
         owner_config=owner_config,
         owner_rootdir=owner_rootdir,
         owner_confcutdir=owner_confcutdir,
+        outer_source=outer_source,
+        outer_pythonpath=outer_pythonpath,
     )
 
 

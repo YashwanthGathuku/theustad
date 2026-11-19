@@ -858,6 +858,17 @@ def preflight(
         if _missing_program(error):
             return Preflight(False, None, "could not be started", "")
         raise
+    return judge_preflight(result, repo)
+
+
+def judge_preflight(result: VerificationResult, repo: str | os.PathLike[str]) -> Preflight:
+    """The preflight's verdict on a run that already happened.
+
+    The census probe at the baseline runs the same command, only with a
+    report added, so its result answers the same question without running
+    the suite a second time.
+    """
+    from .census import is_pytest_verifier
 
     if not is_pytest_verifier(result.argv):
         return Preflight(True, result.exit_code, "", "")

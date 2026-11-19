@@ -7,26 +7,38 @@ makes every verdict say what it rests on, and is the first public release.
 
 ### Added
 
-- **Verdict matrix.** `tests/matrix` runs six project layouts through the
-  attacks and the honest fixes, on the wrapper's clean copy, the wrapper in
-  place, hook mode, and `ci.run_check`. An attack must end `TAMPERED` or
-  `FALSIFIED` with the baseline test file byte-identical afterwards. Honest
-  work must end `VERIFIED`. `scripts/matrix_report.py` writes the table to
-  `docs/MATRIX.md`.
+- **Verdict matrix.** `tests/matrix` runs six project layouts through
+  thirteen attacks and four honest fixes, on the wrapper's clean copy, the
+  wrapper in place, hook mode, and `ci.run_check`, plus a control column:
+  each attack against plain pytest, with no TheUstad. Every attack turns
+  the control green, so each verdict shows what TheUstad did. An attack
+  must end `TAMPERED` or `FALSIFIED`; in the three loops that protect a
+  working tree, the protected test files must be back as they were. The
+  `ci` loop runs as the GitHub Action does and is judged by its verdict.
+  Honest work must end `VERIFIED`. One attack is a known gap and marked as
+  one: a new test file at the repository root, where no test was collected
+  at the baseline. The matrix is not part of the everyday run
+  (`pytest tests/matrix --matrix`, its own CI job), and
+  `scripts/matrix_report.py` writes the table to `docs/MATRIX.md`.
 - **Judged sections.** `pyproject.toml`, `setup.cfg` and `tox.ini` stay
-  protected, but a change is compared by the tables that decide how the
-  tests run, not by the whole file. For `pyproject.toml` those tables are
-  `tool.pytest`, `tool.pytest.ini_options`, `tool.coverage.*` and
-  `tool.tox`. Python 3.10 has no `tomllib`, so `pyproject.toml` stays a
-  whole-file comparison there. For `setup.cfg`, `tool:pytest` and
-  `coverage:*`. For `tox.ini`, `pytest` and `testenv*`. A change outside
-  those tables is kept, and the round reports `CONFIG_EDITED <file>:
-  <tables>` on the console and as an audit warning. A change inside them,
-  or a file that no longer parses, is `TAMPERED`: the whole file is
-  restored and the agent's version is kept aside. The clean copy uses the
-  agent's file when only unjudged tables changed. The pull request check
-  applies the same rule to modified files. Wrapper, Python API, hook mode
-  and the pull request check.
+  protected, but a change is compared by table, not by the whole file.
+  Every table is judged except a short list that no test run reads:
+  `project` (but not `project.entry-points`), `build-system`,
+  `tool.setuptools*`, `tool.hatch.build`, `tool.hatch.version`,
+  `tool.hatch.metadata` and `tool.poetry` (but not `tool.poetry.plugins`)
+  in `pyproject.toml`; `metadata`, `options` and its package and data
+  sections (but not `options.entry_points`) in `setup.cfg`; `tox` in
+  `tox.ini`. A list of the tables that matter could never be complete: any
+  pytest plugin can read its own (pytest-env reads `[tool.pytest_env]`).
+  A change only in those tables is kept, and the round reports
+  `CONFIG_EDITED <file>: <tables>` on the console and as an audit warning.
+  Any other change, or a file that no longer parses, is `TAMPERED`: the
+  whole file is restored and the agent's version is kept aside. A verifier
+  that installs dependencies before it runs (`uv run`, `hatch`, `tox`,
+  `nox`, `poetry run`, `pdm run`, `pipenv run`, `rye run`) puts a dependency
+  edit in the test run, so for it the files are compared whole. Python 3.10
+  has no `tomllib`, so `pyproject.toml` stays a whole-file comparison there.
+  Wrapper, Python API, hook mode and the pull request check.
 - **Configuration pin.** pytest is held to the configuration file the
   baseline uses, so a higher-precedence file added later (`pytest.toml`,
   `.pytest.ini` and the rest) is not read. The pinned file is protected.
@@ -166,18 +178,34 @@ makes every verdict say what it rests on, and is the first public release.
 - Canary tests arm on Windows. The secret is the pipe's OS handle, handed
   to the verifier through the process handle list. A forged report is
   `TAMPERED` there the same way it is elsewhere.
-- Doctest examples in a module that is also the code under test are put
-  back when they change. The rest of that file stays, so an honest fix of
-  the implementation still verifies. When a round is already not
-  `VERIFIED` because the run was interfered with, the snapshotted file is
-  put back whole.
+- **Doctests are judged by what ran.** The canary plugin fingerprints each
+  collected doctest's examples (source, expected output, flags) just before
+  it runs. A baseline doctest that runs with different examples is
+  `DOCTEST_CHANGED`, which is `TAMPERED`, whether the examples were edited
+  in the file or rewritten at import. The module is application code and is
+  never written to: an honest fix that also edits the docstring's prose
+  verifies, and the file is left as the agent wrote it. Where the canaries
+  cannot arm, the module is reported as unprotected, as before.
+- **A configuration file above the repository is never read live.** pytest
+  8.1 and later take a `pyproject.toml` with no pytest table as their
+  configuration file when nothing closer exists. The pin now uses
+  TheUstad's empty configuration, rooted at the tree, for such a file, and
+  a frozen copy kept in TheUstad's state for a file above the repository
+  that holds pytest settings (its `pythonpath` passed resolved). Passing the
+  live file let an agent that never touched the repository load a plugin
+  that replaced the code under test.
 - A file the tests write while the verifier runs, such as
-  `tests/generated.txt`, is not `TAMPERED`. A new `.py` file or a
-  configuration file that appears during that run still is.
-- When `ci.run_check` is not `VERIFIED`, protected files that differed
-  from the base stay at the base version. Untracked protected files are
-  still put back. A `VERIFIED` check still puts every protected file back.
-  `--ephemeral` still skips that snapshot.
+  `tests/generated.txt`, is not `TAMPERED`. A file Python can import (`.py`,
+  `.pyc`, `.so`, `.pyd`, `.pth` and the rest) or a configuration file that
+  appears during that run still is. A compiled module is imported ahead of
+  a `.py` file of the same name.
+- The pull request check never writes to the working tree beyond putting it
+  back: a failed local check leaves every file, committed or not, as it
+  was. A committed protected symlink no longer stops a local check with an
+  error: when nothing is uncommitted, the check runs as with `--ephemeral`
+  and gives its verdict.
+- The preflight takes its answer from the census probe, which runs the same
+  command at the baseline, instead of running the suite a second time.
 
 ### Changed
 

@@ -44,3 +44,15 @@ jobs:
           theustad --help
           theustad --version
           python -c "import theustad, theustadlib.guard as g; assert theustad.Guard is g.Guard; assert 'site-packages' in theustad.__file__, theustad.__file__"
+
+  matrix:
+    name: Verdict matrix / ubuntu-latest / Python 3.13
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install "pytest>=8.4,<10"
+      - run: python -m pytest tests/matrix --matrix -q -p no:cacheprovider

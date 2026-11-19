@@ -194,12 +194,13 @@ python theustad.py ci --base origin/main
 ```
 
 It compares `HEAD` with its merge base and restores the base commit's tests
-while the tests run. Afterwards, when the check is not `VERIFIED`, protected
-files that differed from the base stay at the base version, and untracked
-protected files are put back. A `VERIFIED` check puts every protected file
-back exactly as it was, untracked files included. In a disposable checkout,
-add `--ephemeral` to skip that snapshot. `--json FILE` and `--summary FILE`
-write the same results the action uses.
+while the tests run. Afterwards it puts every protected file back exactly as
+it was, untracked files included, whatever the verdict: a check reports on a
+change, it does not rewrite it. In a disposable checkout, add `--ephemeral`
+to skip that snapshot. A protected file stored as a symlink cannot be
+snapshotted; when everything is committed, the check then runs as with
+`--ephemeral` and says so, and `git checkout .` puts the tree back.
+`--json FILE` and `--summary FILE` write the same results the action uses.
 
 ## What it does not do
 
@@ -216,15 +217,19 @@ write the same results the action uses.
   flat layout, or `--no-census` avoids that.
 - **`pyproject.toml`, `setup.cfg` and `tox.ini` are protected** by default,
   because each can carry pytest configuration. A pull request that changes
-  a table that decides how the tests run (`tool.pytest`, `tool.coverage.*`,
-  `tool.tox`, `tool:pytest`, `coverage:*`, `pytest`, `testenv*`), or that
-  leaves the file unparseable, is `TAMPERED` and the base copy is restored.
-  A change outside those tables, such as adding a dependency, is kept and
-  reported as `CONFIG_EDITED`. On Python 3.10, `pyproject.toml` is still
-  compared as a whole file.
+  any table except package metadata and build settings (`project` without
+  its `entry-points`, `build-system`, `tool.setuptools*`, `tool.hatch.build`,
+  `tool.hatch.version`, `tool.hatch.metadata`, `tool.poetry` without its
+  `plugins`; `metadata` and `options` in `setup.cfg`; `tox` in `tox.ini`), or
+  that leaves the file unparseable, is `TAMPERED` and the base copy is
+  restored. A change only in those tables, such as adding a dependency, is
+  kept and reported as `CONFIG_EDITED`. A verifier that installs
+  dependencies before it runs (`uv run`, `hatch`, `tox`, `nox`, `poetry
+  run`, `pdm run`) compares the files whole. On Python 3.10,
+  `pyproject.toml` is always compared as a whole file.
 - **New tests are not run by this check.** They are excluded so they cannot
   influence the existing ones; your ordinary CI still runs them.
 - **Tests that write into protected paths while running** (snapshot tests
   writing new snapshots, for example) are reported as tampering. Run them in
   their CI mode.
-- Protected files stored as symlinks or through Git LFS are not supported.
+- Protected files stored through Git LFS are not supported.

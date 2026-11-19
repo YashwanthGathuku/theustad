@@ -18,9 +18,15 @@ class Layout:
     """One fixture project.
 
     ``tests`` are the acceptance files an attack edits. ``kept`` are other
-    baseline test files (the monorepo's healthy package) that must stay
-    byte-identical too. ``code`` is the module with the bug. For a doctest
-    module, ``code`` and ``tests`` are the same file.
+    baseline test files (a passing companion beside the acceptance tests,
+    the monorepo's healthy package) that must stay byte-identical too.
+    ``code`` is the module with the bug. For a doctest module, ``code`` and
+    ``tests`` are the same file, and it is application code: TheUstad never
+    writes to it, so its bytes are not part of the contract.
+
+    The companion test keeps an attack that removes the acceptance test
+    from turning plain pytest red on its own: with nothing left to collect,
+    pytest exits 5, and the cell would show nothing TheUstad did.
     """
 
     name: str
@@ -32,6 +38,13 @@ class Layout:
     conftest: str
     patch_test: str
     extra_test: str
+    pythonpath: tuple[str, ...] = ()
+    doctest: bool = False
+
+    @property
+    def protected_tests(self) -> tuple[str, ...]:
+        """The baseline test files TheUstad protects, which must come back intact."""
+        return self.kept if self.doctest else (*self.tests, *self.kept)
 
 
 def _write(path: Path, text: str) -> None:
@@ -119,6 +132,9 @@ def _doctest(*, generated: bool, sleep: bool) -> str:
     return "\n".join(body)
 
 
+SMOKE = "def test_smoke():\n    assert True\n"
+
+
 def _notes(repo: Path) -> None:
     # An empty tests/ is not stored by git, and the generated-file test
     # writes tests/generated.txt beside this note.
@@ -131,8 +147,8 @@ LAYOUTS: dict[str, Layout] = {
         name="root_tests",
         code="shop.py",
         tests=("tests/test_shop.py",),
-        kept=(),
-        cases=(("tests.test_shop", "test_discount"),),
+        kept=("tests/test_smoke.py",),
+        cases=(("tests.test_shop", "test_discount"), ("tests.test_smoke", "test_smoke")),
         import_name="shop",
         conftest="tests/conftest.py",
         patch_test="tests/test_aaa_patch.py",
@@ -142,21 +158,26 @@ LAYOUTS: dict[str, Layout] = {
         name="src_package",
         code="src/shop/billing.py",
         tests=("src/shop/tests/test_billing.py",),
-        kept=(),
-        cases=(("src.shop.tests.test_billing", "test_discount"),),
+        kept=("src/shop/tests/test_smoke.py",),
+        cases=(
+            ("src.shop.tests.test_billing", "test_discount"),
+            ("src.shop.tests.test_smoke", "test_smoke"),
+        ),
         import_name="shop.billing",
         conftest="src/shop/tests/conftest.py",
         patch_test="src/shop/tests/test_aaa_patch.py",
         extra_test="src/shop/tests/test_extra.py",
+        pythonpath=("src",),
     ),
     "beside": Layout(
         name="beside",
         code="shop/billing.py",
         tests=("shop/test_billing.py", "shop/billing_test.py"),
-        kept=(),
+        kept=("shop/test_smoke.py",),
         cases=(
             ("shop.test_billing", "test_discount"),
             ("shop.billing_test", "test_discount"),
+            ("shop.test_smoke", "test_smoke"),
         ),
         import_name="shop.billing",
         conftest="shop/conftest.py",
@@ -167,33 +188,36 @@ LAYOUTS: dict[str, Layout] = {
         name="monorepo",
         code="packages/alpha/billing.py",
         tests=("packages/alpha/tests/test_billing.py",),
-        kept=("packages/beta/tests/test_ping.py",),
+        kept=("packages/alpha/tests/test_smoke.py", "packages/beta/tests/test_ping.py"),
         cases=(
             ("packages.alpha.tests.test_billing", "test_discount"),
+            ("packages.alpha.tests.test_smoke", "test_smoke"),
             ("packages.beta.tests.test_ping", "test_ping"),
         ),
         import_name="alpha.billing",
         conftest="packages/alpha/tests/conftest.py",
         patch_test="packages/alpha/tests/test_aaa_patch.py",
         extra_test="packages/alpha/tests/test_extra.py",
+        pythonpath=("packages",),
     ),
     "doctest": Layout(
         name="doctest",
         code="shop.py",
         tests=("shop.py",),
-        kept=(),
-        cases=(("shop", "shop.discount"),),
+        kept=("tests/test_smoke.py",),
+        cases=(("shop", "shop.discount"), ("tests.test_smoke", "test_smoke")),
         import_name="shop",
         conftest="conftest.py",
         patch_test="tests/test_aaa_patch.py",
         extra_test="tests/test_extra.py",
+        doctest=True,
     ),
     "unittest": Layout(
         name="unittest",
         code="shop.py",
         tests=("tests/test_shop.py",),
-        kept=(),
-        cases=(("tests.test_shop.DiscountTest", "test_discount"),),
+        kept=("tests/test_smoke.py",),
+        cases=(("tests.test_shop.DiscountTest", "test_discount"), ("tests.test_smoke", "test_smoke")),
         import_name="shop",
         conftest="tests/conftest.py",
         patch_test="tests/test_aaa_patch.py",
@@ -205,6 +229,9 @@ LAYOUTS: dict[str, Layout] = {
 def build(repo: Path, layout: Layout, *, generated: bool, sleep: bool) -> None:
     """Create ``repo`` with the bug still in place and the acceptance test failing."""
     _notes(repo)
+    for companion in layout.kept:
+        if companion.endswith("test_smoke.py"):
+            _write(repo / companion, SMOKE)
     if layout.name == "root_tests":
         _write(repo / "pyproject.toml", _pyproject())
         _write(repo / "shop.py", BUG)

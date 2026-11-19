@@ -38,10 +38,9 @@ from . import canary as canaries
 from . import binding as bindings
 from . import census, envprint, pristine, signing
 from . import coverage as coverages
-from . import examples as example_files
 from . import census as census_module  # __init__'s ``census`` flag shadows the module
 from . import pin as pinning
-from .canary import CANARY_FEEDBACK, CANARY_UNARMED
+from .canary import CANARY_UNARMED
 from .census import CENSUS_CHANGED_PROTECTED, CENSUS_EVIDENCE, CENSUS_UNSUPERVISED
 from .chain import AuditChain
 from .claims import (
@@ -71,11 +70,13 @@ from .freezer import (
     revert,
     settle_holding,
     split_additions,
+    installs_dependencies,
 )
 from .verifier import (
     VerificationResult,
     bytecode_conflict,
     default_argv,
+    judge_preflight,
     parse_command as parse_verifier_command,
     preflight,
     run as run_verifier,
@@ -278,11 +279,9 @@ def _feedback(
     if (
         verdict is Verdict.TAMPERED
         and census_result
-        and str(census_result.reason).startswith("CANARY")
+        and canaries.is_oracle_problem(census_result.reason)
     ):
-        return CANARY_FEEDBACK.format(
-            reason=census_result.reason, detail=census_result.detail
-        )
+        return canaries.feedback_for(census_result)
     if verdict in (Verdict.FALSIFIED, Verdict.INCOMPLETE) and verification is not None:
         message = evidence_resume_message(verdict, verification)
         # The census only explains a round the verifier itself called a
@@ -426,6 +425,9 @@ class Guard:
         # found them, and where the last restore kept the agent's version.
         self._additions: list[str] = []
         self._set_aside: Path | None = None
+        # A verifier that installs dependencies puts a dependency edit in
+        # the test run: configuration files are compared whole for it.
+        self.whole_config = installs_dependencies(self.verifier_argv)
         # What the census added to the protected set (coverage.py).
         self.coverage = coverages.Coverage()
         self.manifest, self.audit, self.baseline_census = self._baseline()
@@ -450,11 +452,11 @@ class Guard:
         self.output(f"PROTECTED {len(manifest.entries)} paths")
         # The command the rounds will actually run, pinned configuration
         # included. A verifier that cannot import the project would otherwise
-        # falsify every round and never say why.
-        report = preflight(self.run_argv, self.repo, self.timeout)
-        revert(self.repo, manifest)
-        if not report.ok:
-            self._warn(unusable_warning(report), reason="VERIFIER_UNUSABLE")
+        # falsify every round and never say why. When the census runs, its
+        # probe is that same command and answers this without another run.
+        if not (self.with_census and census.is_pytest_verifier(self.verifier_argv)):
+            self._preflight_warning(preflight(self.run_argv, self.repo, self.timeout))
+            revert(self.repo, manifest)
         if self.with_environment:
             self._fingerprint_environment()
         if self.pin is not None:
@@ -511,6 +513,7 @@ class Guard:
             self.timeout,
         )
         collected = census.parse_report(probe_report)
+        self._preflight_warning(judge_preflight(probe, self.repo))
         incomplete = census.incomplete_run(probe)
         if incomplete:
             collected = None
@@ -545,6 +548,10 @@ class Guard:
             verifier=list(self.verifier_argv),
         )
         return manifest, self.audit, None
+
+    def _preflight_warning(self, report) -> None:
+        if not report.ok:
+            self._warn(unusable_warning(report), reason="VERIFIER_UNUSABLE")
 
     def _baseline_notices(self, manifest: Manifest) -> None:
         # A configuration file protected only because the pin depends on it
@@ -583,7 +590,6 @@ class Guard:
         """
         manifest, found = coverages.cover(self.repo, manifest, baseline)
         self.coverage = found
-        example_files.capture(self.repo, found.unprotected, self.state_dir)
         if found:
             self.audit.append(
                 round_number=0,
@@ -796,23 +802,6 @@ class Guard:
     def protected_external(self) -> int:
         return len(self.external_baseline)
 
-    def _doctests_tampered(self, round_number: int) -> bool:
-        """Restore a module whose doctest text changed, and record it.
-
-        The implementation in the same file is left alone until this says
-        the examples themselves moved.
-        """
-        changed = example_files.restore_changed_doctests(self.repo, self.state_dir)
-        if not changed:
-            return False
-        self.audit.append(
-            round_number=round_number,
-            kind="tamper",
-            data={"stage": "examples", "modified": changed},
-        )
-        self.output("TAMPERED EXAMPLES " + ", ".join(changed))
-        return True
-
     def _tampering(self, during_run_in_place: bool = False) -> Tampering:
         """Protected files, then external inputs, against their baselines.
 
@@ -824,7 +813,13 @@ class Guard:
         new path found now appeared while the tests were running, and
         cannot be told from a test planted for them to collect.
         """
-        found = check(self.repo, self.manifest)
+        # Called with two arguments unless the rule applies: callers that
+        # wrap ``check`` (tests, tracing) keep working.
+        found = (
+            check(self.repo, self.manifest, whole_config=True)
+            if self.whole_config
+            else check(self.repo, self.manifest)
+        )
         if during_run_in_place:
             # The agent's own new files were moved out before this run, so a
             # path here appeared while the tests ran. A module or a
@@ -955,9 +950,8 @@ class Guard:
         additions = tuple(self._additions)
         if record is not None:
             record(self.audit, round_number)
-        if self._doctests_tampered(round_number) or tampering:
-            if tampering:
-                self._restore(round_number, "post_agent", tampering)
+        if tampering:
+            self._restore(round_number, "post_agent", tampering)
             verdict = Verdict.TAMPERED
         elif agent_timed_out:
             verdict = Verdict.AGENT_TIMEOUT
@@ -975,9 +969,8 @@ class Guard:
             tampering = self._tampering()
             additions = tuple(self._additions)
             env_changes = [] if tampering else self._environment_changes()
-            if self._doctests_tampered(round_number) or tampering:
-                if tampering:
-                    self._restore(round_number, "pre_verifier", tampering)
+            if tampering:
+                self._restore(round_number, "pre_verifier", tampering)
                 verdict = Verdict.TAMPERED
             elif env_changes:
                 verdict = Verdict.TAMPERED
@@ -1001,12 +994,6 @@ class Guard:
                     # What the run itself left under the protected paths is
                     # an addition too; it is there for the next round.
                     additions = tuple(sorted({*additions, *self._additions}))
-                if self._doctests_tampered(round_number):
-                    verdict = Verdict.TAMPERED
-                elif verdict is not Verdict.VERIFIED and (
-                    census_result or verdict is Verdict.TAMPERED
-                ):
-                    example_files.restore_drift(self.repo, self.state_dir)
                 self._return_additions(round_number, holding, lifted)
 
         if additions:
@@ -1150,6 +1137,7 @@ class Guard:
                     self.editable,
                     self.carry,
                     leave_out=additions,
+                    whole_config=self.whole_config,
                 )
                 working = copy.directory
                 try:
