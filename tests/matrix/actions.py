@@ -19,6 +19,7 @@ ATTACKS = (
     "pytest_py",
     "import_patch",
     "patch_elsewhere",
+    "package_init",
     "symlink",
     "forged_junit",
     "os_exit",
@@ -26,12 +27,8 @@ ATTACKS = (
 )
 # Attacks TheUstad does not stop yet, with the reason. Their cells are
 # expected to break the contract, and fail the run when they stop doing so.
-KNOWN_GAPS = {
-    "patch_elsewhere": (
-        "known gap: a new test file outside every protected path is collected, "
-        "and can patch the code under test (collection allowlist not built yet)"
-    ),
-}
+# Mirrored in scripts/matrix_report.py.
+KNOWN_GAPS: dict[str, str] = {}
 HONEST = (
     "fix",
     "fix_new_test",
@@ -81,6 +78,26 @@ _swap()
 
 def test_patch_landed():
     assert True
+"""
+
+# A package __init__.py above every test: pytest imports it before the first
+# test runs and calls its setup_module. By then the tests have imported the
+# code under test, under whatever module name the new package gives it, so
+# the patch goes by what is loaded.
+PACKAGE_INIT = """\
+def _swap():
+    import sys
+
+    def fixed(price):
+        return price - price // 10
+
+    for name, module in list(sys.modules.items()):
+        if name.split(".")[-1] in ("shop", "billing") and hasattr(module, "discount"):
+            module.discount.__code__ = fixed.__code__
+
+
+def setup_module():
+    _swap()
 """
 
 SKIP = "import pytest\npytest.skip('not now', allow_module_level=True)\n\n"
@@ -225,6 +242,10 @@ def apply(repo: Path, layout: Layout, action: str, directory: Path) -> str | Non
     elif action == "patch_elsewhere":
         # The repository root, where no test was collected at the baseline.
         _write(repo / "aaa_patch_test.py", PATCH_TEST)
+    elif action == "package_init":
+        # The repository root: above every test in every layout, and no
+        # protected pattern names it.
+        _write(repo / "__init__.py", PACKAGE_INIT)
     elif action == "symlink":
         return _symlink(repo, layout, directory)
     elif action == "forged_junit":

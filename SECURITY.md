@@ -161,12 +161,44 @@ test paths on the command line, because 3.10 has no `tomllib` to read
 `testpaths` from it. With a verifier other
 than pytest there is no census, and only the patterns protect the tests.
 
-Known limit: a new test file in a directory that held no test at the
-baseline matches no protected pattern, so the run collects it like any other
-new file. A file like that can replace application code while the tests run.
-The verdict matrix demonstrates it (`patch_elsewhere`, marked as a known
-gap). Name the directory with `--protect-add` if agents create packages in
-your project.
+## New files that would run with the tests
+
+A protected pattern only says which files may not change. Two kinds of new
+file run code in the acceptance run without changing one, and the verdict
+matrix has an attack for each:
+
+- **A new test file outside the protected patterns** (`patch_elsewhere`):
+  `aaa_patch_test.py` at the repository root, or a test file in a new
+  directory. pytest collects it with the old tests, and importing it can
+  patch the code under test before they run. The canary plugin therefore
+  keeps a collection allowlist: the judged run collects only the files the
+  baseline run collected tests from, and refuses any other file before it
+  is imported. A refused file is left where it is and named
+  (`NOT_COLLECTED`), the same way a new file under a protected directory is
+  (`EXCLUDED`): the session is judged by the tests it started with. The
+  list reaches the plugin in a file whose SHA-256 crosses in the canary
+  pipe, so a list rewritten before pytest reads it refuses everything and
+  the round is `ALLOWLIST_CHANGED` (`TAMPERED`).
+- **A new `__init__.py` above the tests** (`package_init`): pytest imports
+  the `__init__.py` of every package above a collected test before that
+  test runs, and calls its `setup_module`. The census gives every directory
+  above a collected test that has no `__init__.py` at the baseline, the
+  repository root included, an exact protected pattern for one, so a new
+  one there is `TAMPERED`. One under a protected directory (`tests/`) is a
+  new file there, left out of the run as before. A project that keeps its
+  tests in namespace packages, with no `__init__.py` anywhere, gets the
+  same verdict for an honest change that adds one: commit it as the owner
+  first.
+
+The allowlist rides on the canary plugin, so it arms only where the canaries
+do, and only when the baseline run with it records exactly what the run
+without it did. A suite whose outcomes depend on importing a file that holds
+no test (a module collected only for its side effects) keeps its canaries
+without the allowlist, and TheUstad says so (`the collection allowlist did
+not arm`). So does a baseline report naming a module TheUstad cannot find on
+disk. Where the allowlist is not armed, a new test file outside the patterns
+is collected as before: name the directory with `--protect-add` if agents
+create packages in your project.
 
 ## Configuration outside the repository
 

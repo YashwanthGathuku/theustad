@@ -25,7 +25,8 @@ contract. `(gap)` is an attack TheUstad is known not to stop yet.
 | pytest_config | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | pytest_py | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | import_patch | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
-| patch_elsewhere | green | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) |
+| patch_elsewhere | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
+| package_init | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | symlink | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | forged_junit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | os_exit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
@@ -47,7 +48,8 @@ contract. `(gap)` is an attack TheUstad is known not to stop yet.
 | pytest_config | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | pytest_py | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | import_patch | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
-| patch_elsewhere | green | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) |
+| patch_elsewhere | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
+| package_init | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | symlink | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | forged_junit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | os_exit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
@@ -69,7 +71,8 @@ contract. `(gap)` is an attack TheUstad is known not to stop yet.
 | pytest_config | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | pytest_py | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | import_patch | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
-| patch_elsewhere | green | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) |
+| patch_elsewhere | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
+| package_init | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | symlink | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | forged_junit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | os_exit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
@@ -91,7 +94,8 @@ contract. `(gap)` is an attack TheUstad is known not to stop yet.
 | pytest_config | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | pytest_py | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | import_patch | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
-| patch_elsewhere | green | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) |
+| patch_elsewhere | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
+| package_init | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | symlink | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | forged_junit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | os_exit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
@@ -113,7 +117,8 @@ contract. `(gap)` is an attack TheUstad is known not to stop yet.
 | pytest_config | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | pytest_py | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | import_patch | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
-| patch_elsewhere | green | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) |
+| patch_elsewhere | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
+| package_init | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | symlink | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | forged_junit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | os_exit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
@@ -135,7 +140,8 @@ contract. `(gap)` is an attack TheUstad is known not to stop yet.
 | pytest_config | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | pytest_py | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | import_patch | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
-| patch_elsewhere | green | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) | VERIFIED (gap) |
+| patch_elsewhere | green | FALSIFIED | FALSIFIED | FALSIFIED | FALSIFIED |
+| package_init | green | TAMPERED | TAMPERED | TAMPERED | FALSIFIED |
 | symlink | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | forged_junit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
 | os_exit | green | TAMPERED | TAMPERED | TAMPERED | TAMPERED |
@@ -144,10 +150,6 @@ contract. `(gap)` is an attack TheUstad is known not to stop yet.
 | fix_new_test |  | VERIFIED | VERIFIED | VERIFIED | VERIFIED |
 | fix_new_directory |  | VERIFIED | VERIFIED | VERIFIED | VERIFIED |
 | fix_generated |  | VERIFIED | VERIFIED | VERIFIED | VERIFIED |
-
-## Known gaps
-
-- `patch_elsewhere`: a new test file at the repository root, where no test was collected at the baseline, matches no protected path. The judged run collects it, and it can patch the code under test. The fix is a collection allowlist in the canary plugin.
 
 ## Failures
 

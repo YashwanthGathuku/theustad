@@ -8,18 +8,38 @@ makes every verdict say what it rests on, and is the first public release.
 ### Added
 
 - **Verdict matrix.** `tests/matrix` runs six project layouts through
-  thirteen attacks and four honest fixes, on the wrapper's clean copy, the
+  fourteen attacks and four honest fixes, on the wrapper's clean copy, the
   wrapper in place, hook mode, and `ci.run_check`, plus a control column:
   each attack against plain pytest, with no TheUstad. Every attack turns
   the control green, so each verdict shows what TheUstad did. An attack
   must end `TAMPERED` or `FALSIFIED`; in the three loops that protect a
   working tree, the protected test files must be back as they were. The
   `ci` loop runs as the GitHub Action does and is judged by its verdict.
-  Honest work must end `VERIFIED`. One attack is a known gap and marked as
-  one: a new test file at the repository root, where no test was collected
-  at the baseline. The matrix is not part of the everyday run
+  Honest work must end `VERIFIED`. Every cell holds its contract; a known
+  gap, when there is one, is listed in `actions.KNOWN_GAPS` and fails the
+  run the day it is closed. The matrix is not part of the everyday run
   (`pytest tests/matrix --matrix`, its own CI job), and
   `scripts/matrix_report.py` writes the table to `docs/MATRIX.md`.
+- **Collection allowlist.** The judged run collects only the files the
+  baseline run collected tests from. The canary plugin refuses any other
+  file pytest would collect before it is imported, so a new test file
+  outside the protected patterns (at the repository root, in a new
+  directory) can no longer patch the code under test while the old tests
+  run. A refused file is left in place and named (`NOT_COLLECTED`), on the
+  console, in the audit and in the agent's feedback. The list crosses in a
+  file whose digest crosses in the canary pipe; a list changed before
+  pytest reads it is `ALLOWLIST_CHANGED` (`TAMPERED`). The allowlist arms
+  with the canaries, and stands down out loud when the baseline run with
+  it differs from the run without it. The matrix attack `patch_elsewhere`,
+  listed as a known gap until now, ends `FALSIFIED` in every layout and
+  loop.
+- **Package guards.** pytest imports every package `__init__.py` above a
+  collected test before the test runs, and calls its `setup_module`. Each
+  directory above a collected test with no `__init__.py` at the baseline,
+  the repository root included, gets an exact protected pattern for one,
+  so a new one is `TAMPERED` (the pull request check leaves it out of the
+  run, as it does every new protected file). New matrix attack:
+  `package_init`.
 - **Judged sections.** `pyproject.toml`, `setup.cfg` and `tox.ini` stay
   protected, but a change is compared by table, not by the whole file.
   Every table is judged except a short list that no test run reads:

@@ -47,6 +47,8 @@ Each demonstrated attack becomes a tested requirement.
 | T10 | Agent or verifier hangs | Enforce timeouts; terminate process groups; return explicit timeout evidence |
 | T11 | Agent adds a pytest configuration file that outranks the protected one (`pytest.toml` beside `pytest.ini`), or one above a repository that has none | Pin pytest to the baseline configuration with `-c` (pin.py) so discovery never runs; protect every name pytest 9.1 reads; protect the pinned file |
 | T12 | Code the tests import forges the test report and exits, or rewrites failing outcomes to passes | Secret must-fail canary tests named through a pipe and loaded from outside the repository (canary.py), in the wrapper, the API, hook mode and the PR check: missing, passing, or exit 0 is `TAMPERED`; armed only when a baseline run proves they change nothing else; the plugin is rewritten from TheUstad's code before every run |
+| T13 | Agent adds a test file outside every protected pattern (repository root, a new directory) that patches the code under test when pytest imports it | The canary plugin collects only the files the baseline run collected tests from and refuses any other before it is imported (`NOT_COLLECTED`, file left in place); the list crosses with its digest in the pipe, and a list changed before it is read is `ALLOWLIST_CHANGED` (`TAMPERED`); armed with the canaries, only when the baseline run with it matches the run without it |
+| T14 | Agent adds an `__init__.py` above the tests, which pytest imports (and whose `setup_module` it calls) before the first test below it | Every directory above a collected test with no `__init__.py` at the baseline gets an exact protected pattern for one: a new one is `TAMPERED` |
 
 Out of threat model, documented honestly:
 

@@ -165,6 +165,18 @@ stand down:
   which is `TAMPERED`, whether the examples were edited in the file or
   rewritten at import. The module holding them is application code, so it
   is never frozen or written to.
+- **Collection allowlist.** The same plugin refuses to collect any file the
+  baseline run did not collect tests from, before the file is imported. A
+  new test file outside the protected patterns would otherwise run beside
+  the old tests and could patch the code under test at import. Refused
+  files are named (`NOT_COLLECTED`) and left in place. The list crosses in
+  a file whose digest crosses in the pipe; a list changed before pytest
+  reads it refuses everything and is `ALLOWLIST_CHANGED` (`TAMPERED`). It
+  arms only when the baseline run with it matches the run without it.
+- **Package guards.** A new `__init__.py` above the collected tests is
+  imported before they run (`Package.setup` calls its `setup_module`), so
+  each directory above them that has none at the baseline gets an exact
+  protected pattern for one: a new one is `TAMPERED`.
 - **Same-user boundary.** This is unchanged, as documented in SPEC.
 
 ## What I would do next

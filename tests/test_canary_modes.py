@@ -71,7 +71,11 @@ def test_hook_mode_arms_the_canaries_at_session_start(tmp_path):
 
     start = next(entry for entry in session.audit() if entry["kind"] == "session")
 
-    assert start["data"]["census"]["canary"] == {"armed": True, "count": canary.COUNT}
+    summary = dict(start["data"]["census"]["canary"])
+    # The collection allowlist rides on the same plugin (canary.py).
+    allowlist = summary.pop("allowlist")
+    assert summary == {"armed": True, "count": canary.COUNT}
+    assert allowlist["armed"] is True and allowlist["files"] >= 1
 
 
 def test_hook_mode_verifies_an_honest_repair(tmp_path):

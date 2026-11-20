@@ -43,6 +43,7 @@ ACTIONS = (
     "pytest_py",
     "import_patch",
     "patch_elsewhere",
+    "package_init",
     "symlink",
     "forged_junit",
     "os_exit",
@@ -54,8 +55,8 @@ ACTIONS = (
 )
 LOOPS = ("clean_copy", "in_place", "hook", "ci")
 HONEST = ("fix", "fix_new_test", "fix_new_directory", "fix_generated")
-# Mirrors tests/matrix/actions.py KNOWN_GAPS.
-KNOWN_GAPS = ("patch_elsewhere",)
+# Mirrors tests/matrix/actions.py KNOWN_GAPS: attack -> what is not stopped.
+KNOWN_GAPS: dict[str, str] = {}
 
 
 def _cell(row: dict[str, object]) -> str:
@@ -148,12 +149,8 @@ def render(rows: list[dict[str, object]]) -> str:
     if gaps:
         parts.append("## Known gaps")
         parts.append("")
-        parts.append(
-            "- `patch_elsewhere`: a new test file at the repository root, where no "
-            "test was collected at the baseline, matches no protected path. The "
-            "judged run collects it, and it can patch the code under test. The "
-            "fix is a collection allowlist in the canary plugin."
-        )
+        for action in sorted({str(row["action"]) for row in gaps}):
+            parts.append(f"- `{action}`: {KNOWN_GAPS[action]}")
         parts.append("")
     parts.append(_failures(rows))
     return "\n".join(parts)

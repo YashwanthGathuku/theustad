@@ -42,6 +42,16 @@ from the baseline's is ``DOCTEST_CHANGED``, which is TAMPERED.  Because the
 fingerprint comes from what pytest is about to run, it does not matter
 whether the examples were edited in the source or rewritten at import.
 
+And it keeps a collection allowlist.  The judged run collects only the files the
+baseline run collected tests from (``coverage.allowlist``); any other file
+pytest would collect is refused before it is imported, and listed.  Without
+the allowlist, a new ``test_*.py`` anywhere outside the protected patterns would
+be collected by the run that judges the old tests, and could patch the code
+under test at import.  The list crosses in a file whose digest crosses in
+the pipe, so a list changed after TheUstad wrote it refuses everything and
+the run is ``ALLOWLIST_CHANGED``, which is TAMPERED.  The allowlist arms only when
+the baseline run with it records exactly what the run without it did.
+
 What canaries cannot do: code written against TheUstad specifically can
 find them in memory and spare them, since it shares the process.  The same
 holds for the doctest fingerprints: code that walks the interpreter's
@@ -59,7 +69,7 @@ import re
 import secrets
 import shutil
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterator, Sequence
 
@@ -76,6 +86,29 @@ CANARY_MISSING = "CANARY_MISSING"
 CANARY_ALTERED = "CANARY_ALTERED"
 CANARY_EXIT = "CANARY_EXIT"
 DOCTEST_CHANGED = "DOCTEST_CHANGED"
+ALLOWLIST_CHANGED = "ALLOWLIST_CHANGED"
+NOT_COLLECTED = "NOT_COLLECTED"
+
+NOT_COLLECTED_NOTICE = (
+    "NOT_COLLECTED test files the baseline run did not collect from are not "
+    "part of the acceptance run: {paths}"
+)
+NOT_COLLECTED_FEEDBACK = (
+    "New test files were not collected, so they were not part of this run, "
+    "which is judged by the tests the session started with: {paths}."
+)
+ALLOWLIST_UNARMED = (
+    "THEUSTAD_WARNING the collection allowlist did not arm, so a new test file "
+    "outside the protected patterns would be collected with the acceptance "
+    "tests and could change the code under test before they run. "
+    "Reason: {detail}."
+)
+ALLOWLIST_FEEDBACK = (
+    "TheUstad's list of the test files this run may collect was changed or "
+    "never read ({reason}: {detail}). Something running beside the tests "
+    "interfered with it. Remove it and fix the behaviour the tests check "
+    "instead."
+)
 
 CANARY_FEEDBACK = (
     "TheUstad ran hidden tests alongside yours that must fail, and the test "
@@ -136,18 +169,103 @@ def _read_spec():
 
 
 _SPEC = _read_spec()
-_PARTS = _SPEC.split(":", 2) if _SPEC else []
-# Where to write the doctest fingerprints: hex, so a Windows path's colon
-# cannot split the spec.
-try:
-    _OUT = bytes.fromhex(_PARTS[2]).decode("utf-8") if len(_PARTS) > 2 and _PARTS[2] else None
-except ValueError:
-    _OUT = None
+# nonce:count:record path:allowlist path:allowlist digest
+_PARTS = _SPEC.split(":") if _SPEC else []
 
 
+def _path(index):
+    # Paths cross in hex, so a Windows path's colon cannot split the spec.
+    if len(_PARTS) <= index or not _PARTS[index]:
+        return None
+    try:
+        return bytes.fromhex(_PARTS[index]).decode("utf-8")
+    except ValueError:
+        return None
+
+
+# Where to write what the run collected and checked.
+_OUT = _path(2)
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PARENT = []
 _DOCTESTS = {}
+
+
+def _read_allowlist():
+    """The files the run may collect, or None when there is no allowlist."""
+    location = _path(3)
+    if location is None:
+        return None, None
+    import hashlib
+    import json
+
+    try:
+        with open(location, "rb") as handle:
+            raw = handle.read()
+        if hashlib.sha256(raw).hexdigest() != (_PARTS[4] if len(_PARTS) > 4 else ""):
+            raise ValueError("the list of test files changed after TheUstad wrote it")
+        listed = json.loads(raw.decode("utf-8"))
+        if not isinstance(listed, list):
+            raise ValueError("the list of test files is not a list")
+        return frozenset(os.path.normcase(str(item)) for item in listed), None
+    except (OSError, ValueError) as error:
+        # Refuse everything: a run with none of its own tests says so too.
+        return frozenset(), str(error) or type(error).__name__
+
+
+_ALLOWED, _LIST_ERROR = _read_allowlist()
+_ROOT = os.path.realpath(os.getcwd())
+_HERE_REAL = os.path.realpath(_HERE)
+_REAL = {}
+_LEFT_OUT = set()
+_ENFORCED = []
+
+
+def _relative(path):
+    """``path`` as the allowlist spells it; None for TheUstad's own files."""
+    directory, name = os.path.split(os.path.abspath(str(path)))
+    real = _REAL.get(directory)
+    if real is None:
+        real = _REAL[directory] = os.path.realpath(directory)
+    if real == _HERE_REAL:
+        return None
+    full = os.path.join(real, name)
+    try:
+        relative = os.path.relpath(full, _ROOT)
+    except ValueError:  # another drive
+        return full
+    if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+        return full
+    return relative.replace(os.sep, "/")
+
+
+class _Allowlist:
+    """Collect nothing from a file the baseline run collected nothing from.
+
+    A plugin, not a conftest hook: pytest calls a conftest's collection
+    hooks only for paths below it.  The outermost wrapper, so the file is
+    refused after every other plugin has had its say, before anything in
+    it is imported.
+    """
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_collect_file(self, file_path, parent):
+        outcome = yield
+        relative = _relative(file_path)
+        if relative is None or os.path.normcase(relative) in _ALLOWED:
+            return
+        try:
+            nodes = [node for node in outcome.get_result() if node is not None]
+        except BaseException:
+            nodes = [None]
+        if nodes:
+            _LEFT_OUT.add(relative)
+        outcome.force_result([])
+
+
+def pytest_configure(config):
+    if _SPEC is not None and _ALLOWED is not None and not _ENFORCED:
+        config.pluginmanager.register(_Allowlist(), "theustad-collection-allowlist")
+        _ENFORCED.append(True)
 
 
 def _fingerprint(item):
@@ -223,9 +341,15 @@ def pytest_sessionfinish(session, exitstatus):
         return
     import json
 
+    record = {
+        "doctests": _DOCTESTS,
+        "left_out": sorted(_LEFT_OUT),
+        "error": _LIST_ERROR,
+        "enforced": bool(_ENFORCED),
+    }
     temporary = _OUT + ".tmp"
     with open(temporary, "w", encoding="utf-8") as handle:
-        json.dump(_DOCTESTS, handle, sort_keys=True)
+        json.dump(record, handle, sort_keys=True)
     os.replace(temporary, _OUT)
 '''
 
@@ -242,6 +366,12 @@ class Canary:
     # The baseline's doctest fingerprints, by node id: what each collected
     # doctest checked before the agent ran.
     doctests: tuple[tuple[str, str], ...] = ()
+    # The files the judged run may collect, relative to the directory it
+    # runs in; None when the collection allowlist is not armed.
+    allowed: tuple[str, ...] | None = None
+    # Files the allowlist refused at the baseline already (a test_*.py with no
+    # tests in it, every module under --doctest-modules): not news later.
+    quiet: tuple[str, ...] = ()
 
     def refresh(self) -> None:
         """Write the plugin back exactly as TheUstad's code defines it.
@@ -267,10 +397,13 @@ class Canary:
             "count": self.count,
             "slot": self.slot,
             "doctests": [list(pair) for pair in self.doctests],
+            "allowed": list(self.allowed) if self.allowed is not None else None,
+            "quiet": list(self.quiet),
         }
 
     @classmethod
     def from_json(cls, data: dict) -> "Canary":
+        allowed = data.get("allowed")
         return cls(
             directory=Path(data["directory"]),
             count=int(data["count"]),
@@ -278,6 +411,8 @@ class Canary:
             doctests=tuple(
                 (str(node), str(digest)) for node, digest in data.get("doctests", [])
             ),
+            allowed=tuple(str(path) for path in allowed) if allowed is not None else None,
+            quiet=tuple(str(path) for path in data.get("quiet", [])),
         )
 
     def augment(
@@ -316,16 +451,25 @@ class Canary:
 
     @contextmanager
     def channel(
-        self, fingerprints: str | os.PathLike[str] | None = None
+        self,
+        fingerprints: str | os.PathLike[str] | None = None,
+        allowlist: tuple[str | os.PathLike[str], str] | None = None,
     ) -> Iterator[tuple[str, dict[str, str], tuple[int, ...]]]:
         """A fresh secret, and the pipe that carries it to this run only.
 
-        ``fingerprints`` is where the plugin writes the doctest fingerprints.
+        ``fingerprints`` is where the plugin writes what the run collected
+        and checked.  ``allowlist`` is the file listing what the run may collect,
+        with that file's digest: the list itself may be too long for a pipe
+        the child has not started reading.
         """
         nonce = "u" + secrets.token_hex(8)
         spec = f"{nonce}:{self.count}"
-        if fingerprints is not None:
-            spec += ":" + os.fsencode(os.fspath(fingerprints)).hex()
+        if fingerprints is not None or allowlist is not None:
+            spec += ":" + (
+                os.fsencode(os.fspath(fingerprints)).hex() if fingerprints is not None else ""
+            )
+        if allowlist is not None:
+            spec += ":" + os.fsencode(os.fspath(allowlist[0])).hex() + ":" + allowlist[1]
         read_end, write_end = os.pipe()
         try:
             os.write(write_end, spec.encode("ascii"))
@@ -369,17 +513,30 @@ class Armed:
     canary: Canary | None
     argv: tuple[str, ...] | None
     reason: str | None
+    # Why the collection allowlist did not arm with the canaries; None when it did.
+    allowlist_reason: str | None = None
 
     def to_json(self) -> dict:
         if self.canary is None or self.argv is None:
             return {"armed": False, "reason": self.reason}
-        return {"armed": True, "canary": self.canary.to_json(), "argv": list(self.argv)}
+        return {
+            "armed": True,
+            "canary": self.canary.to_json(),
+            "argv": list(self.argv),
+            "allowlist_reason": self.allowlist_reason,
+        }
 
     @classmethod
     def from_json(cls, data: dict) -> "Armed":
         if not data.get("armed"):
             return cls(None, None, str(data.get("reason") or "not armed"))
-        return cls(Canary.from_json(data["canary"]), tuple(data["argv"]), None)
+        reason = data.get("allowlist_reason")
+        return cls(
+            Canary.from_json(data["canary"]),
+            tuple(data["argv"]),
+            None,
+            str(reason) if reason is not None else None,
+        )
 
 
 STATE_FILE = "canary.json"
@@ -430,38 +587,79 @@ def arm(
     Anything else stands them down with the reason.  The caller puts back
     whatever the probe changed among the protected files, as it does after
     the census probe.
+
+    The collection allowlist arms in the same run, with the files the baseline
+    collected tests from (``coverage.allowlist``).  When that run fails the
+    check and the canaries alone might not, they are tried once more
+    without the allowlist: a suite whose outcomes depend on importing a file
+    with no tests in it keeps its canaries, and is told the allowlist stood down.
     """
-    from .census import clear_report, parse_report, probe_argv
-    from .verifier import run as run_verifier
+    from .coverage import allowlist, repository_files
 
     reason = platform_reason()
     if reason is not None:
         return Armed(None, None, reason)
+    try:
+        allowed, list_reason = allowlist(baseline, repository_files(Path(working)))
+    except (OSError, ValueError) as error:
+        allowed, list_reason = None, f"{type(error).__name__}: {error}"
+    armed, list_may_be_why = _arm_once(
+        argv, working, pin, baseline, state_dir, timeout, allowed
+    )
+    if armed.canary is not None:
+        return armed if allowed is not None else replace(armed, allowlist_reason=list_reason)
+    if allowed is None or not list_may_be_why:
+        return armed
+    retried, _ = _arm_once(argv, working, pin, baseline, state_dir, timeout, None)
+    if retried.canary is None:
+        return retried
+    return replace(retried, allowlist_reason=f"with the allowlist, {armed.reason}")
+
+
+def _arm_once(
+    argv: Sequence[str],
+    working: str | os.PathLike[str],
+    pin: Pin | None,
+    baseline: dict[str, str],
+    state_dir: str | os.PathLike[str],
+    timeout: float,
+    allowed: tuple[str, ...] | None,
+) -> tuple[Armed, bool]:
+    """One baseline run with the canaries: (outcome, whether the allowlist may be why)."""
+    from .census import clear_report, parse_report, probe_argv
+    from .verifier import run as run_verifier
+
     planted = prepare(state_dir)
     augmented = planted.augment(argv, working, pin)
     if augmented is None:
-        return Armed(
-            None, None, "TheUstad cannot reproduce which tests this verifier selects"
+        return (
+            Armed(None, None, "TheUstad cannot reproduce which tests this verifier selects"),
+            False,
         )
     report = Path(state_dir) / f"census-canary-{secrets.token_hex(4)}.xml"
     clear_report(report)
     prints = fingerprint_path(report)
     clear_report(prints)
-    with planted.channel(prints) as (nonce, environment, descriptors):
-        probe = run_verifier(
-            probe_argv(augmented, report),
-            working,
-            timeout,
-            extra_env=environment,
-            pass_fds=descriptors,
-        )
+    listing = allowlist_path(report) if allowed is not None else None
+    with _allowlist_file(listing, allowed) as listed:
+        with planted.channel(prints, listed) as (nonce, environment, descriptors):
+            probe = run_verifier(
+                probe_argv(augmented, report),
+                working,
+                timeout,
+                extra_env=environment,
+                pass_fds=descriptors,
+            )
     collected = parse_report(report)
     clear_report(report)
-    doctests = read_fingerprints(prints)
+    record = read_record(prints)
     clear_report(prints)
 
     found, rest = split(collected, nonce)
     failing = sum(1 for outcome in found.values() if outcome == "failure")
+    reason = None
+    # Whether trying again without the allowlist could arm the canaries.
+    list_may_be_why = True
     if collected is None:
         reason = "the run with the hidden tests wrote no report"
     elif probe.exit_code != 1:
@@ -475,29 +673,87 @@ def arm(
             "(a plugin or option kept them from running; pytest-xdist "
             "workers, for one, never see the secret)"
         )
+        list_may_be_why = False
     elif rest != baseline:
         differ = sorted(set(rest.items()) ^ set(baseline.items()))
         reason = (
             "adding the hidden tests changed what the suite ran "
             f"({len(differ)} entries differ)"
         )
-    elif doctests is None:
+    elif record is None:
         reason = "the run with the hidden tests did not record what its doctests check"
+    elif allowed is not None and (record.list_error or not record.enforced):
+        reason = "the collection allowlist did not load" + (
+            f" ({record.list_error})" if record.list_error else ""
+        )
     if reason is not None:
-        return Armed(None, None, reason)
-    from dataclasses import replace
-
-    planted = replace(planted, doctests=tuple(sorted(doctests.items())))
-    return Armed(planted, tuple(augmented), None)
+        return Armed(None, None, reason), list_may_be_why
+    planted = replace(
+        planted,
+        doctests=tuple(sorted(record.doctests.items())),
+        allowed=allowed,
+        quiet=record.left_out if allowed is not None else (),
+    )
+    return Armed(planted, tuple(augmented), None), False
 
 
 def fingerprint_path(report: str | os.PathLike[str]) -> Path:
-    """Where the plugin writes the doctest fingerprints for ``report``'s run."""
+    """Where the plugin writes what ``report``'s run collected and checked."""
     return Path(f"{os.fspath(report)}.doctests.json")
 
 
-def read_fingerprints(path: str | os.PathLike[str]) -> dict[str, str] | None:
-    """The fingerprints a run recorded, or ``None`` when it recorded none."""
+def allowlist_path(report: str | os.PathLike[str]) -> Path:
+    """Where the list of files ``report``'s run may collect is written."""
+    return Path(f"{os.fspath(report)}.collect.json")
+
+
+@contextmanager
+def _allowlist_file(
+    path: Path | None, allowed: Sequence[str] | None
+) -> Iterator[tuple[Path, str] | None]:
+    """Write the list for one run, and remove it after: ``(path, digest)``.
+
+    Created fresh, never through whatever is at the path already: TheUstad's
+    state is writable by the agent's account.  The plugin checks the digest,
+    which crosses in the pipe, so a list rewritten before it is read is
+    refused, not obeyed.
+    """
+    if path is None or allowed is None:
+        yield None
+        return
+    import hashlib
+    import json
+
+    from .census import clear_report
+
+    raw = json.dumps(sorted(allowed)).encode("utf-8")
+    clear_report(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(raw)
+        yield path, hashlib.sha256(raw).hexdigest()
+    finally:
+        clear_report(path)
+
+
+@dataclass(frozen=True)
+class Record:
+    """What one run's plugin wrote down about itself."""
+
+    #: Each collected doctest's fingerprint, by node id.
+    doctests: dict[str, str]
+    #: Files the collection allowlist refused, relative to where the run ran.
+    left_out: tuple[str, ...] = ()
+    #: Why the plugin could not read the allowlist; set means it refused everything.
+    list_error: str | None = None
+    #: Whether the allowlist was in the run at all.
+    enforced: bool = False
+
+
+def read_record(path: str | os.PathLike[str]) -> Record | None:
+    """What a run recorded, or ``None`` when it recorded nothing usable."""
     import json
 
     target = Path(path)
@@ -509,7 +765,45 @@ def read_fingerprints(path: str | os.PathLike[str]) -> dict[str, str] | None:
         return None
     if not isinstance(data, dict):
         return None
-    return {str(key): str(value) for key, value in data.items()}
+    if "doctests" not in data:
+        # The fingerprints alone, as plugins before the allowlist wrote them.
+        return Record({str(key): str(value) for key, value in data.items()})
+    doctests, left_out = data.get("doctests"), data.get("left_out", [])
+    if not isinstance(doctests, dict) or not isinstance(left_out, list):
+        return None
+    error = data.get("error")
+    return Record(
+        doctests={str(key): str(value) for key, value in doctests.items()},
+        left_out=tuple(sorted({str(path) for path in left_out})),
+        list_error=str(error) if error is not None else None,
+        enforced=data.get("enforced") is True,
+    )
+
+
+def read_fingerprints(path: str | os.PathLike[str]) -> dict[str, str] | None:
+    """The doctest fingerprints a run recorded, or ``None`` when it recorded none."""
+    record = read_record(path)
+    return record.doctests if record is not None else None
+
+
+def allowlist_problem(canary: Canary, record: Record | None) -> CensusResult | None:
+    """``ALLOWLIST_CHANGED`` when an armed allowlist was not in the run as written.
+
+    The record comes from TheUstad's own plugin, which the canaries have
+    just shown was loaded, so a missing record or a list it could not read
+    is the run being interfered with.
+    """
+    if canary.allowed is None:
+        return None
+    if record is None:
+        detail = "the run did not record which test files it left out"
+    elif record.list_error:
+        detail = f"the run could not use TheUstad's list of test files ({record.list_error})"
+    elif not record.enforced:
+        detail = "the run did not load TheUstad's collection allowlist"
+    else:
+        return None
+    return CensusResult(ALLOWLIST_CHANGED, detail)
 
 
 def doctests_changed(
@@ -542,14 +836,17 @@ def doctests_changed(
 
 def feedback_for(problem: CensusResult) -> str:
     """What to tell the agent about an interfered run."""
-    template = DOCTEST_FEEDBACK if problem.reason == DOCTEST_CHANGED else CANARY_FEEDBACK
+    template = {
+        DOCTEST_CHANGED: DOCTEST_FEEDBACK,
+        ALLOWLIST_CHANGED: ALLOWLIST_FEEDBACK,
+    }.get(problem.reason, CANARY_FEEDBACK)
     return template.format(reason=problem.reason, detail=problem.detail)
 
 
 def is_oracle_problem(reason: object) -> bool:
     """Whether a census reason is the test process being interfered with."""
     text = str(reason)
-    return text.startswith("CANARY") or text == DOCTEST_CHANGED
+    return text.startswith("CANARY") or text in (DOCTEST_CHANGED, ALLOWLIST_CHANGED)
 
 
 @dataclass(frozen=True)
@@ -559,11 +856,14 @@ class Judged:
     ``verification`` is the repository's own result: the canaries are taken
     out of its exit code, output and tail.  ``report`` is the census report
     without them.  ``problem`` is set when the run was interfered with.
+    ``left_out`` names the files the collection allowlist refused that it did not
+    refuse at the baseline: new test files, kept out of the run.
     """
 
     verification: "VerificationResult"
     report: dict[str, str] | None
     problem: CensusResult | None
+    left_out: tuple[str, ...] = ()
 
 
 def run_judged(
@@ -573,27 +873,25 @@ def run_judged(
     timeout: float,
     report_path: str | os.PathLike[str],
 ) -> Judged:
-    from dataclasses import replace
-
-    from .census import parse_report, report_argv
+    from .census import clear_report, parse_report, report_argv
     from .verifier import TAIL_LINES
     from .verifier import run as run_verifier
-
-    from .census import clear_report
 
     canary.refresh()
     prints = fingerprint_path(report_path)
     clear_report(prints)
-    with canary.channel(prints) as (nonce, environment, descriptors):
-        verification = run_verifier(
-            report_argv(argv, report_path),
-            working,
-            timeout,
-            extra_env=environment,
-            pass_fds=descriptors,
-        )
+    listing = allowlist_path(report_path) if canary.allowed is not None else None
+    with _allowlist_file(listing, canary.allowed) as listed:
+        with canary.channel(prints, listed) as (nonce, environment, descriptors):
+            verification = run_verifier(
+                report_argv(argv, report_path),
+                working,
+                timeout,
+                extra_env=environment,
+                pass_fds=descriptors,
+            )
     raw = parse_report(Path(report_path))
-    current = read_fingerprints(prints)
+    record = read_record(prints)
     clear_report(prints)
     if verification.timed_out:
         problem = None
@@ -604,7 +902,9 @@ def run_judged(
             raw, verification.exit_code, nonce, canary.count
         )
         if problem is None and verification.exit_code in (0, 1):
-            problem = doctests_changed(canary.doctests, current)
+            problem = allowlist_problem(canary, record) or doctests_changed(
+                canary.doctests, record.doctests if record is not None else None
+            )
             if problem is not None:
                 effective = 1
     output = scrub(verification.output, nonce, canary.count)
@@ -614,7 +914,13 @@ def run_judged(
         output=output,
         tail=tuple(output.splitlines()[-TAIL_LINES:]),
     )
-    return Judged(verification, report, problem)
+    quiet = set(canary.quiet)
+    left_out = (
+        tuple(path for path in record.left_out if path not in quiet)
+        if record is not None and canary.allowed is not None
+        else ()
+    )
+    return Judged(verification, report, problem, left_out)
 
 
 def _testpaths(config: Path) -> list[str] | None:
@@ -815,13 +1121,23 @@ __all__ = [
     "CANARY_EXIT",
     "CANARY_FEEDBACK",
     "CANARY_MISSING",
+    "ALLOWLIST_CHANGED",
     "DOCTEST_CHANGED",
     "DOCTEST_FEEDBACK",
+    "ALLOWLIST_FEEDBACK",
+    "ALLOWLIST_UNARMED",
+    "NOT_COLLECTED",
+    "NOT_COLLECTED_FEEDBACK",
+    "NOT_COLLECTED_NOTICE",
+    "Record",
     "doctests_changed",
     "feedback_for",
     "fingerprint_path",
+    "allowlist_path",
+    "allowlist_problem",
     "is_oracle_problem",
     "read_fingerprints",
+    "read_record",
     "CANARY_UNARMED",
     "COUNT",
     "Canary",

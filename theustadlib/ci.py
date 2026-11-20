@@ -680,7 +680,7 @@ def run_check(
         except (OSError, ValueError) as error:
             covered = coverages.Coverage(error=f"{type(error).__name__}: {error}")
         if covered:
-            policy = replace(policy, patterns=(*policy.patterns, *covered.patterns))
+            policy = replace(policy, patterns=(*policy.patterns, *covered.added))
 
     manifest: Manifest = freeze_commit(repository, pristine, policy.patterns, state / "base")
     # A verifier that installs dependencies puts a dependency edit in the
@@ -789,6 +789,15 @@ def run_check(
                 )
         if canary_argv is not None:
             output(f"CANARY {armed.canary.count} hidden must-fail tests armed")
+            if armed.canary.allowed is not None:
+                output(
+                    f"ALLOWLIST only the {len(armed.canary.allowed)} file(s) the base "
+                    "commit collected tests from are collected"
+                )
+            else:
+                warning = canaries.ALLOWLIST_UNARMED.format(detail=armed.allowlist_reason or "not armed")
+                warnings.append(warning)
+                output(warning)
         else:
             warning = canaries.CANARY_UNARMED.format(
                 detail=armed.reason if armed is not None else "not armed"
@@ -860,6 +869,22 @@ def run_check(
             )
             verification, oracle_problem = judged.verification, judged.problem
             judged_report = judged.report
+            if judged.left_out:
+                # New test files outside the protected patterns: kept out of
+                # the run by the collection allowlist (canary.py).
+                notice = canaries.NOT_COLLECTED_NOTICE.format(
+                    paths=", ".join(judged.left_out[:_LIST_CAP])
+                )
+                output(notice)
+                audit.append(
+                    round_number=1,
+                    kind="warning",
+                    data={
+                        "message": notice,
+                        "reason": canaries.NOT_COLLECTED,
+                        "paths": list(judged.left_out),
+                    },
+                )
         else:
             verification = verifier_runner(
                 census.report_argv(run_argv, report)

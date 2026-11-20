@@ -254,6 +254,9 @@ class Check:
     # before the baseline was restored; None unless the round was TAMPERED
     # over a protected file.
     set_aside: Path | None = None
+    # New test files the collection allowlist kept out of the run (canary.py):
+    # anywhere outside the protected patterns, so left where they are.
+    not_collected: tuple[str, ...] = ()
 
     @property
     def verified(self) -> bool:
@@ -267,6 +270,7 @@ def _feedback(
     census_result: census.CensusResult | None,
     set_aside: Path | None = None,
     additions: Sequence[str] = (),
+    not_collected: Sequence[str] = (),
 ) -> str | None:
     if verdict is Verdict.PASS_NO_CLAIM:
         return STATUS_REQUEST
@@ -297,6 +301,10 @@ def _feedback(
         if additions:
             # An agent whose new test did not run should know it did not.
             message += "\n\n" + ADDITIONS_FEEDBACK.format(paths=", ".join(additions))
+        if not_collected:
+            message += "\n\n" + canaries.NOT_COLLECTED_FEEDBACK.format(
+                paths=", ".join(not_collected)
+            )
         return message
     return None
 
@@ -425,6 +433,8 @@ class Guard:
         # found them, and where the last restore kept the agent's version.
         self._additions: list[str] = []
         self._set_aside: Path | None = None
+        # The round's new test files the collection allowlist kept out (canary.py).
+        self._not_collected: tuple[str, ...] = ()
         # A verifier that installs dependencies puts a dependency edit in
         # the test run: configuration files are compared whole for it.
         self.whole_config = installs_dependencies(self.verifier_argv)
@@ -596,6 +606,7 @@ class Guard:
                 kind="session",
                 data={"event": "census_coverage", **found.to_json()},
             )
+        if found.files:
             self.output(
                 coverages.COVERAGE_ADDED.format(
                     count=len(found.files), paths=coverages._shown(found.files)
@@ -684,9 +695,20 @@ class Guard:
                 "event": "canary_armed",
                 "count": planted.count,
                 "argv": list(augmented),
+                "allowlist": len(planted.allowed) if planted.allowed is not None else None,
             },
         )
         self.output(f"CANARY {planted.count} hidden must-fail tests armed")
+        if planted.allowed is not None:
+            self.output(
+                f"ALLOWLIST only the {len(planted.allowed)} file(s) the baseline "
+                "collected tests from are collected"
+            )
+        else:
+            self._warn(
+                canaries.ALLOWLIST_UNARMED.format(detail=armed.allowlist_reason or "not armed"),
+                reason=canaries.ALLOWLIST_CHANGED,
+            )
 
     def _prepare_clean_copy(self, manifest: Manifest, baseline: dict[str, str]) -> None:
         """Prove a clean copy of the work reproduces the baseline (pristine.py)."""
@@ -937,6 +959,7 @@ class Guard:
         round_number = len(self.checks) + 1
         self._round_tree = None
         self._set_aside = None
+        self._not_collected = ()
         self._return_stranded(round_number)
         message = reply or ""
         decision = decide_claim(message, require_status=self.require_status)
@@ -1009,6 +1032,19 @@ class Guard:
                 },
             )
             self.output(ADDITIONS_NOTICE.format(paths=", ".join(additions)))
+        not_collected = self._not_collected
+        if not_collected:
+            notice = canaries.NOT_COLLECTED_NOTICE.format(paths=", ".join(not_collected))
+            self.audit.append(
+                round_number=round_number,
+                kind="warning",
+                data={
+                    "message": notice,
+                    "reason": canaries.NOT_COLLECTED,
+                    "paths": list(not_collected),
+                },
+            )
+            self.output(notice)
         feedback = _feedback(
             verdict,
             tampering if tampering else None,
@@ -1016,6 +1052,7 @@ class Guard:
             census_result,
             self._set_aside,
             additions,
+            not_collected,
         )
         if (
             verdict is Verdict.PASS_NO_CLAIM
@@ -1035,6 +1072,7 @@ class Guard:
             feedback=feedback,
             additions=additions,
             set_aside=self._set_aside,
+            not_collected=not_collected,
         )
         self.checks.append(result)
         self._last_binding = self._binding()
@@ -1169,6 +1207,7 @@ class Guard:
                     self.canary, canary_argv, working, self.timeout, report_path
                 )
                 verification, oracle_problem = judged.verification, judged.problem
+                self._not_collected = judged.left_out
                 census_result = census.compare(
                     self.baseline_census, judged.report, verification.exit_code
                 )

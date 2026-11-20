@@ -84,7 +84,7 @@ raise SystemExit(0 if result.verified else 1)
 | `patterns` | tests and test configuration | Protected glob patterns, relative to `repo` |
 | `timeout` | 600 | Seconds the verifier may run |
 | `census` | `True` | Record which tests exist, and require every one to run again (pytest verifiers) |
-| `canary` | `True` | Add secret must-fail tests that expose a forged or rewritten report, and fingerprint the doctest examples each run executes (`DOCTEST_CHANGED`) |
+| `canary` | `True` | Add secret must-fail tests that expose a forged or rewritten report, fingerprint the doctest examples each run executes (`DOCTEST_CHANGED`), and collect only the files the baseline collected tests from (`NOT_COLLECTED`, `ALLOWLIST_CHANGED`) |
 | `environment` | `True` | Fingerprint the verifier's Python environment; a change is `TAMPERED` (`ENV`) |
 | `clean_copy` | `True` | Run the verifier in a clean copy of the work (git working trees) |
 | `editable` | `("**",)` | With `clean_copy`, the paths whose changes are applied; others are `SCOPE_OUTSIDE` |
@@ -163,6 +163,8 @@ claim. The verdict audit record includes `claim_source`: `status_line` or
 | `verification` | The verifier's result: `exit_code`, `tail` (last output lines), `timed_out` |
 | `tampering` | For `TAMPERED`: `modified`, `deleted`, `added` paths (already restored) |
 | `census` | When the census caught something: `reason` and `detail` |
+| `additions` | New files under the protected patterns, left in place and out of the run |
+| `not_collected` | New test files elsewhere that the collection allowlist kept out of the run, left in place |
 
 Pass the agent's exit code and timeout when you have them. A failed agent
 is `AGENT_ERROR` or `AGENT_TIMEOUT`, and its reply is not judged.

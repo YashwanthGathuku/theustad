@@ -31,6 +31,15 @@ adds what the patterns missed:
   doctest is about to run (``canary.py``), so examples changed in the file
   or at import are ``DOCTEST_CHANGED``, and the file itself is never
   written to.
+
+Two more things follow from the same list of files.  The canary plugin
+collects nothing else (``allowlist``): a new test file anywhere outside the
+protected patterns would otherwise be collected and imported by the run that
+judges the old ones, and can change the code under test before they run.
+And pytest imports the ``__init__.py`` of every package above a collected
+test before that test runs, calling its ``setup_module``.  A directory above
+the tests that has no ``__init__.py`` at the baseline gets one exact pattern
+(``guards``), so a new one there is tampering, not a new file.
 """
 
 from __future__ import annotations
@@ -96,9 +105,17 @@ class Coverage:
     unresolved: tuple[str, ...] = ()
     #: Why the check could not run at all.
     error: str | None = None
+    #: Exact patterns for the ``__init__.py`` that directories above the
+    #: collected tests do not have: a new one there runs before every test.
+    guards: tuple[str, ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(self.patterns)
+        return bool(self.patterns or self.guards)
+
+    @property
+    def added(self) -> tuple[str, ...]:
+        """Every pattern to add to the protected set."""
+        return (*self.patterns, *self.guards)
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -106,6 +123,7 @@ class Coverage:
             "files": list(self.files),
             "unprotected": list(self.unprotected),
             "unresolved": list(self.unresolved),
+            "guards": list(self.guards),
             "error": self.error,
         }
 
@@ -147,19 +165,24 @@ def _dotted(path: str) -> str:
     return dotted[: -len(".py")] if dotted.endswith(".py") else dotted
 
 
-def _modules(baseline: Mapping[str, str]) -> set[str]:
-    """The module part of every baseline entry that carried assurance."""
+def _modules(baseline: Mapping[str, str], every: bool = False) -> set[str]:
+    """The module part of every baseline entry that carried assurance.
+
+    ``every`` takes skipped and erroring entries too: a file whose tests
+    were all skipped is still a file the run collects.
+    """
     # ``census.canonical_id`` joins module and test name with the first
     # ``::``; a parameter id may hold another.
+    entries = baseline if every else census.required(dict(baseline))
     return {
         identifier.partition("::")[0]
-        for identifier in census.required(dict(baseline))
+        for identifier in entries
         if identifier.partition("::")[0]
     }
 
 
 def resolve(
-    baseline: Mapping[str, str], files: Iterable[str]
+    baseline: Mapping[str, str], files: Iterable[str], every: bool = False
 ) -> tuple[set[str], set[str]]:
     """``(files tests were collected from, module names that match none)``.
 
@@ -211,7 +234,7 @@ def resolve(
 
     found: set[str] = set()
     unresolved: set[str] = set()
-    for module in sorted(_modules(baseline)):
+    for module in sorted(_modules(baseline, every)):
         matched = lookup(module.split("."))
         if matched:
             found.update(matched)
@@ -243,6 +266,67 @@ def pattern_for(path: str) -> str | None:
     return None
 
 
+_GLOB_CHARACTERS = frozenset("*?[")
+
+
+def package_guards(
+    collected: Iterable[str], files: Iterable[str], protected: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Exact patterns for each missing ``__init__.py`` above ``collected``.
+
+    pytest imports a package's ``__init__.py`` before any test below it runs
+    (``Package.setup``, which also calls its ``setup_module``), and importing
+    a test module under ``--import-mode=prepend`` imports every package above
+    it.  So a new ``__init__.py`` in any directory above a collected test,
+    the repository root included, runs code before the tests: it is the
+    judge being changed, not a new file.
+
+    A path the protected patterns already match is left to them: a new
+    ``tests/__init__.py`` under ``tests/**`` is an addition, kept out of the
+    run.  A directory whose name holds a glob character gets no guard,
+    since an escaped pattern would read as a wildcard to the freeze.
+    """
+    present = set(files)
+    guards: dict[str, None] = {}
+    for path in sorted(collected):
+        parts = path.split("/")[:-1]
+        for depth in range(len(parts), -1, -1):
+            directory = "/".join(parts[:depth])
+            init = f"{directory}/__init__.py" if directory else "__init__.py"
+            if (
+                init in present
+                or init in guards
+                or _GLOB_CHARACTERS & set(init)
+                or _matches(init, protected)
+            ):
+                continue
+            guards[init] = None
+    return tuple(guards)
+
+
+def allowlist(
+    baseline: Mapping[str, str] | None, files: Iterable[str]
+) -> tuple[tuple[str, ...] | None, str | None]:
+    """``(the files the baseline collected tests from, why not)``.
+
+    Every baseline entry counts, skipped and erroring ones included: the
+    list is what the judged run may collect, and a file left off it would
+    change that run.  A module name that matches no file leaves no list at
+    all, since the file it names would be refused.
+    """
+    if not baseline:
+        return None, "there is no baseline test report"
+    collected, unresolved = resolve(baseline, files, every=True)
+    if unresolved:
+        return None, (
+            "the baseline report names module(s) TheUstad could not find in "
+            f"the repository: {_shown(unresolved)}"
+        )
+    if not collected:
+        return None, "the baseline report names no test file"
+    return tuple(sorted(collected)), None
+
+
 def plan(
     baseline: Mapping[str, str] | None,
     files: Iterable[str],
@@ -251,6 +335,7 @@ def plan(
     """What to add to ``patterns`` so they cover the baseline's test files."""
     if not baseline:
         return Coverage()
+    files = list(files)
     protected = _normalize_patterns(patterns)
     collected, unresolved = resolve(baseline, files)
     added: dict[str, None] = {}
@@ -265,11 +350,13 @@ def plan(
             continue
         added.setdefault(pattern)
         newly.append(path)
+    everything, _ = resolve(baseline, files, every=True)
     return Coverage(
         patterns=tuple(added),
         files=tuple(newly),
         unprotected=tuple(unprotected),
         unresolved=tuple(sorted(unresolved)),
+        guards=package_guards(everything, files, (*protected, *added)),
     )
 
 
@@ -304,8 +391,8 @@ def cover(
         return manifest, Coverage()
     try:
         found = plan(baseline, repository_files(repo), manifest.patterns)
-        if not found.patterns:
+        if not found:
             return manifest, found
-        return extend(manifest, found.patterns), found
+        return extend(manifest, found.added), found
     except (OSError, ValueError) as error:
         return manifest, Coverage(error=f"{type(error).__name__}: {error}")

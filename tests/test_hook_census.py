@@ -195,7 +195,7 @@ def test_the_baseline_is_recorded_in_the_audit_at_session_start(tmp_path):
 
     canary = start["data"]["census"].pop("canary")
     assert start["data"]["census"] == {"armed": True, "tests": 2, "detail": ""}
-    assert canary == {"armed": True, "count": 3}
+    assert canary == {"armed": True, "count": 3, "allowlist": {"armed": True, "files": 2}}
 
 
 def test_the_finding_names_itself_in_the_audit(tmp_path):

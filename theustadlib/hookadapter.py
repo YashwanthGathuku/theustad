@@ -1222,6 +1222,15 @@ def handle_session_start(event: HookEvent, vendor: str) -> HookResponse:
             data={"message": message, "verifier": list(policy.verifier_argv)},
         )
         warnings.append(message)
+    listing = canary_summary.get("allowlist") or {}
+    if canary_summary.get("armed") and not listing.get("armed"):
+        message = canaries.ALLOWLIST_UNARMED.format(detail=listing.get("reason") or "not armed")
+        audit.append(
+            round_number=0,
+            kind="warning",
+            data={"message": message, "reason": canaries.ALLOWLIST_CHANGED},
+        )
+        warnings.append(message)
     if probe_changes:
         message = CENSUS_CHANGED_PROTECTED.format(paths=", ".join(probe_changes.paths))
         audit.append(
@@ -1605,7 +1614,16 @@ def _take_census_baseline(
             armed = canaries.Armed(None, None, f"arming failed: {error!r}")
         canaries.save(state_dir, armed)
         canary_summary = (
-            {"armed": True, "count": armed.canary.count}
+            {
+                "armed": True,
+                "count": armed.canary.count,
+                # The collection allowlist rides on the canary plugin (canary.py).
+                "allowlist": (
+                    {"armed": True, "files": len(armed.canary.allowed)}
+                    if armed.canary.allowed is not None
+                    else {"armed": False, "reason": armed.allowlist_reason or "not armed"}
+                ),
+            }
             if armed.canary is not None
             else {"armed": False, "reason": armed.reason}
         )
@@ -2166,6 +2184,8 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     verifier_error: Exception | None = None
     census_result: census.CensusResult | None = None
     oracle_problem: census.CensusResult | None = None
+    # New test files the collection allowlist kept out of the run (canary.py).
+    not_collected: list[str] = []
     pinned_argv = list(policy.verifier_argv)
     copy: pristine.Copy | None = None
     holding = state_dir / LIFTED_DIRECTORY / f"stop-{round_number}-{os.getpid()}"
@@ -2230,6 +2250,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
                     armed.canary, canary_argv, working, policy.timeout, report
                 )
                 verification, oracle_problem = judged.verification, judged.problem
+                not_collected = list(judged.left_out)
                 if oracle_problem is None:
                     census_result = census.compare(
                         baseline, judged.report, verification.exit_code
@@ -2314,6 +2335,21 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
             },
         )
         notes.append(ADDITIONS_NOTICE.format(paths=", ".join(additions)))
+    if not_collected:
+        # New test files outside the protected patterns: the allowlist kept them
+        # out of the run, and they stay where the agent put them.
+        audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={
+                "message": canaries.NOT_COLLECTED_NOTICE.format(
+                    paths=", ".join(not_collected)
+                ),
+                "reason": canaries.NOT_COLLECTED,
+                "paths": not_collected,
+            },
+        )
+        notes.append(canaries.NOT_COLLECTED_FEEDBACK.format(paths=", ".join(not_collected)))
     said = "".join(f"\n\n{note}" for note in notes)
     if copy is not None and copy.outside and verification is not None:
         verification = replace(
