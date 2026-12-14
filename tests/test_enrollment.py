@@ -153,3 +153,51 @@ def test_malformed_external_policy_fails_closed(tmp_path, monkeypatch, field, va
 
     with pytest.raises(ValueError, match="invalid enrollment policy"):
         enrollment.load_policy(repo)
+
+
+def test_settlement_requires_a_matching_tree_digest(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    state_dir = tmp_path / "external" / "state" / "session"
+    state_dir.mkdir(parents=True)
+    manifest = freeze(repo, DEFAULT_PATTERNS, state_dir)
+    enrollment.save_manifest(state_dir, manifest)
+    from theustadlib.freezer import settlement_digest
+
+    digest = settlement_digest(repo, manifest.patterns)
+    enrollment.mark_settled(state_dir, "VERIFIED", digest)
+    enrollment.mark_ended(state_dir)
+
+    assert enrollment.is_settled(state_dir)
+    assert enrollment.is_settled(state_dir, current_digest=digest)
+    assert not enrollment.is_settled(state_dir, current_digest="deadbeef")
+    assert enrollment.frees_baseline(state_dir, repo)
+
+    (repo / "tests" / "test_ok.py").write_text("def test_ok():\n    assert False\n")
+    assert not enrollment.is_settled(
+        state_dir, current_digest=settlement_digest(repo, manifest.patterns)
+    )
+    assert not enrollment.frees_baseline(state_dir, repo)
+
+
+def test_settlement_without_a_tree_digest_is_not_evidence(tmp_path, monkeypatch):
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    state_dir = tmp_path / "external" / "state" / "session"
+    state_dir.mkdir(parents=True)
+    # Legacy / incomplete marker: a verdict with no fingerprint.
+    (state_dir / "settled.json").write_text('{"verdict": "VERIFIED"}\n')
+    enrollment.mark_ended(state_dir)
+
+    assert not enrollment.is_settled(state_dir)
+    assert not enrollment.frees_baseline(state_dir, tmp_path)
+
+
+def test_frees_baseline_without_a_repo_does_not_trust_settlement(tmp_path, monkeypatch):
+    monkeypatch.setenv("THEUSTAD_HOME", str(tmp_path / "external"))
+    state_dir = tmp_path / "external" / "state" / "session"
+    state_dir.mkdir(parents=True)
+    enrollment.mark_settled(state_dir, "VERIFIED", "abc123")
+    enrollment.mark_ended(state_dir)
+
+    assert enrollment.is_settled(state_dir)
+    assert not enrollment.frees_baseline(state_dir)

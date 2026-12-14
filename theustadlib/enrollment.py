@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .freezer import DEFAULT_PATTERNS, Manifest, ManifestEntry
+from .freezer import DEFAULT_PATTERNS, Manifest, ManifestEntry, settlement_digest
 
 
 DEFAULT_HOME = "~/.theustad"
@@ -621,13 +621,21 @@ def has_ended(state_dir: Path) -> bool:
     return (state_dir / "ended.json").is_file()
 
 
-def mark_settled(state_dir: Path, verdict: str) -> None:
+def mark_settled(state_dir: Path, verdict: str, tree_digest: str) -> None:
     """Record that this session's last turn closed on a clean verdict.
 
-    It is the only evidence, short of the host's own closing Stop, that the
-    tree a session left behind is one the verifier passed.
+    ``tree_digest`` is :func:`theustadlib.freezer.settlement_digest` of the
+    protected tree at the moment of the verdict.  It is the only evidence,
+    short of the host's own closing Stop, that the tree a session left
+    behind is one the verifier passed -- and only while that digest still
+    matches.
     """
-    _atomic_json(state_dir / "settled.json", {"verdict": verdict})
+    if not isinstance(tree_digest, str) or not tree_digest:
+        raise ValueError("settlement tree digest is required")
+    _atomic_json(
+        state_dir / "settled.json",
+        {"verdict": verdict, "tree": tree_digest},
+    )
 
 
 def clear_settled(state_dir: Path) -> None:
@@ -638,8 +646,28 @@ def clear_settled(state_dir: Path) -> None:
         pass
 
 
-def is_settled(state_dir: Path) -> bool:
-    return (state_dir / "settled.json").is_file()
+def is_settled(
+    state_dir: Path, current_digest: str | None = None
+) -> bool:
+    """Whether a clean verdict still covers the tree.
+
+    When ``current_digest`` is given, the stored settlement fingerprint must
+    match it: a Stop hook that continued the turn after VERIFIED can leave
+    edits with no new prompt to clear the marker, so the digest is what
+    keeps those edits from freeing the next baseline.
+    """
+    try:
+        value = _read_json(state_dir / "settled.json")
+    except ValueError:
+        return False
+    if value is None:
+        return False
+    stored = value.get("tree")
+    if not isinstance(stored, str) or not stored:
+        return False
+    if current_digest is None:
+        return True
+    return stored == current_digest
 
 
 # One Grok Stop fire reaches TheUstad twice when its Grok plugin and Claude
@@ -714,14 +742,19 @@ def is_released(state_dir: Path) -> bool:
     return (state_dir / "released.json").is_file()
 
 
-def frees_baseline(state_dir: Path) -> bool:
+def frees_baseline(
+    state_dir: Path, repo: str | os.PathLike[str] | None = None
+) -> bool:
     """Whether a closed session left a tree a new baseline may be taken on.
 
     The operator's ``close-sessions`` frees it outright.  Otherwise the host
     must have closed it AND TheUstad must have recorded a clean end: a last
-    turn settled on VERIFIED (or an allowed PASS_NO_CLAIM) with no prompt
-    since, or a terminal verdict.  A closing Stop alone is no such evidence:
-    the host sends one on SIGINT, SIGTERM and SIGHUP too, after any edit.
+    turn settled on VERIFIED (or an allowed PASS_NO_CLAIM) whose protected
+    tree is unchanged since, or a terminal verdict.  A closing Stop alone is
+    no such evidence: the host sends one on SIGINT, SIGTERM and SIGHUP too,
+    after any edit.  Settlement without a matching tree digest is not
+    evidence either: another Stop hook can continue a turn after VERIFIED
+    with no new prompt to clear the marker.
     """
     if is_released(state_dir):
         return True
@@ -731,7 +764,22 @@ def frees_baseline(state_dir: Path) -> bool:
         terminal = terminal_verdict(state_dir) is not None
     except ValueError:
         terminal = False
-    return is_settled(state_dir) or terminal
+    if terminal:
+        return True
+    if repo is None:
+        return False
+    try:
+        repository = Path(repo).resolve(strict=True)
+        manifest = load_manifest(state_dir, repository)
+    except (OSError, ValueError):
+        return False
+    if manifest is None:
+        return False
+    try:
+        current = settlement_digest(repository, manifest.patterns)
+    except (OSError, ValueError):
+        return False
+    return is_settled(state_dir, current_digest=current)
 
 
 def held_sessions(vendor: str, repo: str | os.PathLike[str]) -> list[SessionBinding]:
@@ -750,7 +798,9 @@ def held_sessions(vendor: str, repo: str | os.PathLike[str]) -> list[SessionBind
         if binding is None or Path(binding.repo).resolve(strict=False) != repository:
             continue
         state_dir = Path(binding.state_dir)
-        if (state_dir / "manifest.json").is_file() and not frees_baseline(state_dir):
+        if (state_dir / "manifest.json").is_file() and not frees_baseline(
+            state_dir, binding.repo
+        ):
             found.append(binding)
     return found
 

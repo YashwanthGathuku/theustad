@@ -56,6 +56,7 @@ from .freezer import (
     return_stranded,
     revert,
     settle_holding,
+    settlement_digest,
     split_additions,
     installs_dependencies,
 )
@@ -2007,6 +2008,11 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     audit = _BoundAudit(
         chain, repo=repo, state_dir=state_dir, policy=policy, vendor=vendor, event=event
     )
+    # This Stop replaces any earlier clean verdict.  Another Grok Stop hook
+    # can still continue the turn after we return VERIFIED, so settlement is
+    # also fingerprinted and rechecked in frees_baseline; clearing here covers
+    # every TheUstad Stop that continues (or re-judges) the turn itself.
+    enrollment.clear_settled(state_dir)
     blocks = enrollment.block_count(state_dir)
     # A Stop that was killed mid-run may have left the agent's new files
     # moved out of the tree.  They go back first, whatever this Stop decides.
@@ -2439,7 +2445,9 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
 
     if verdict is HookVerdict.VERIFIED:
         enrollment.reset_blocks(state_dir)
-        enrollment.mark_settled(state_dir, verdict.value)
+        enrollment.mark_settled(
+            state_dir, verdict.value, settlement_digest(repo, manifest.patterns)
+        )
         return _system_message(
             f"TheUstad VERIFIED: explicit completion claim passed the "
             f"protected verifier. AUDIT_ROOT {audit.root}"
@@ -2449,7 +2457,9 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
 
     if verdict is HookVerdict.PASS_NO_CLAIM and not policy.require_claim:
         enrollment.reset_blocks(state_dir)
-        enrollment.mark_settled(state_dir, verdict.value)
+        enrollment.mark_settled(
+            state_dir, verdict.value, settlement_digest(repo, manifest.patterns)
+        )
         if decision.source == "status_line" and decision.status is None:
             # Keywords are ignored. Ask for the line by name.
             notice = (

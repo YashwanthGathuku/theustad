@@ -368,6 +368,50 @@ def test_a_prompt_after_a_clean_verdict_withdraws_it(tmp_path, monkeypatch, caps
     assert enrollment.load_binding("grok", "next") is None
 
 
+def test_a_post_verdict_edit_without_a_new_prompt_holds_the_next_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    # Codex P1 on PR #4: after TheUstad returns VERIFIED, another Grok Stop
+    # hook can BLOCK and continue the turn with no UserPromptSubmit.  The
+    # agent then edits the tree; settlement is only cleared on a new prompt,
+    # so a closing Stop must not let frees_baseline trust the stale marker.
+    repo = _enroll(tmp_path, monkeypatch)
+    _verified_turn(monkeypatch, capsys, repo, "first")
+    # No new prompt: the edit is what a continued turn would leave behind.
+    (repo / "tests" / "test_guard.py").write_text(
+        "def test_guard():\n    pass\n"
+    )
+    assert _close_with_stop(monkeypatch, capsys, repo, "first")[0] == hookadapter.ALLOW
+
+    code, _, err = _prompt(monkeypatch, capsys, repo, "next")
+
+    assert code == hookadapter.BLOCK
+    assert "first" in err and "clean TheUstad verdict" in err
+    assert "no new baseline was created" in err
+    assert enrollment.load_binding("grok", "next") is None
+
+
+def test_a_post_verdict_edit_that_a_later_stop_re_verifies_frees_the_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    # After a continued turn edits the tree, a later TheUstad Stop that
+    # verifies again must refresh the settlement fingerprint so a clean
+    # close can free the next baseline.
+    repo = _enroll(tmp_path, monkeypatch)
+    _verified_turn(monkeypatch, capsys, repo, "first")
+    (repo / "app.py").write_text("VALUE = 1\n")
+    monkeypatch.setattr(hookadapter, "run_verifier", lambda *_args: _result(0))
+    code, out, _ = _stop(
+        monkeypatch, capsys, repo, "first",
+        lastAssistantMessage="TASK_STATUS: COMPLETE",
+    )
+    assert code == hookadapter.ALLOW, out
+    _close_with_stop(monkeypatch, capsys, repo, "first")
+
+    assert _prompt(monkeypatch, capsys, repo, "next")[0] == hookadapter.ALLOW
+    assert enrollment.load_binding("grok", "next") is not None
+
+
 def test_a_grok_session_closed_on_a_terminal_verdict_lets_a_new_one_baseline(
     tmp_path, monkeypatch, capsys
 ):
