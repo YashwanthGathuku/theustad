@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased
+
+Found by a live run of TheUstad over Uyir agents driven by a local Qwen3-4B
+model, and by Shakuni, an adversarial harness that drives Uyir's real tool
+loop with a scripted model and attacks TheUstad directly (14-15 Dec 2026).
+
+### Fixed
+
+- **Forgeries that spare the canaries were VERIFIED.** Rewriting only the
+  failing outcomes of the repository's own tests (`tests/...`), or only of
+  the tests the task names, skipping only their bodies, rewriting the
+  expected values of parametrized cases in memory with every case id kept,
+  or registering a hook plugin with the live session left every canary
+  failing as it must and every node id in place. Each was a round of broken
+  code judged VERIFIED. The canary plugin now holds pytest's own code
+  (every function, class, method and property in `pytest`, `_pytest` and
+  `pluggy`) as it was before the repository's code was imported, and the
+  plugins the session holds. A part replaced, or a plugin the baseline run
+  did not have, after collection, after any test or at the end of the
+  session is `PYTEST_CHANGED`, which is TAMPERED and names what changed.
+  Judged against the baseline run, so a plugin that patches pytest as it
+  runs stands nothing down and convicts nothing. pytest's own plugins are
+  left out of the plugin comparison: which of them load is the command
+  line's choice, and the baseline run turns the cache off.
+- **A process the agent left outside its group outlived the verdict.** The
+  agent's process group is ended when the agent exits, but a child started
+  in a new session (`setsid`) is not in it: one waited out a VERIFIED
+  verdict and then rewrote a protected test. On Linux, TheUstad is now the
+  child subreaper of the agent while it runs, ends every process the agent
+  left behind, and says so (`THEUSTAD_WARNING ended N process(es)...`).
+  Elsewhere the process group is still all that is ended.
+- **An agent that doctored TheUstad's own copies ended the run in an error,
+  with the weakened test left in place.** The copies live in TheUstad's
+  state, which the agent's account can write. The hash held in memory
+  caught it, and restoring refused, so the run stopped with
+  `THEUSTAD_ERROR snapshot hash mismatch`. A doctored copy is now put back
+  from git's object store, accepted only when its SHA-256 is the hash held
+  for it; the round is TAMPERED as it should be, and `STATE_REPAIRED` names
+  the files. With no git baseline the old refusal stands.
+- **Agent output could drive the operator's terminal.** Escape sequences in
+  the agent's reply were echoed as they were: cursor movement and a green
+  `FINAL VERIFIED` could redraw the screen above the real verdict. Control
+  characters other than tab and newline are now shown as `\xNN`.
+
+- **A repository where pytest had already run could not be wrapped.**
+  `freeze()` captured `tests/__pycache__/*.pyc` at the baseline, while every
+  later check and `extend()` skip bytecode caches. The baseline then listed
+  files every check saw as deleted, and the wrapper stopped with
+  `protected inputs remain tampered after restore` before the agent ran.
+  The baseline now skips bytecode caches too, as the scan always did.
+
+### Added
+
+- **A forged run names the files that forged it (`SUSPECTS`).** When the
+  canaries or the census catch a run whose protected files are all intact,
+  the forgery came through the work itself (outcomes rewritten from code the
+  tests import, an exit during import). The verdict was already `TAMPERED`,
+  but the forging code stayed in the tree and nothing named it. The wrapper
+  and hook mode now compare the tree with the git baseline of the clean copy,
+  name the changed files outside the protected set, keep a copy under
+  `set-aside/round-N-oracle-suspects` (`stop-N-…` in hook mode) and record
+  the list in the audit chain. The repository is not changed: the work is
+  the owner's to keep or revert. CI mode is unchanged; there the pull
+  request's diff already names every changed file.
+
 ## 1.1.0
 
 The release that closes the ways around a verdict found in the 1.0 review,

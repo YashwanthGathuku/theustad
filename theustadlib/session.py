@@ -200,6 +200,92 @@ def _terminate_process_group(
             process.wait(timeout=grace)
 
 
+# Linux: orphans re-parent to the nearest "child subreaper" ancestor
+# instead of init.  prctl(PR_SET_CHILD_SUBREAPER) is 36.
+_PR_SET_CHILD_SUBREAPER = 36
+ORPHANS_NOTICE = (
+    "THEUSTAD_WARNING ended {count} process(es) the agent left running after "
+    "it exited, outside its process group (pids {pids}): left alone, they "
+    "could change the repository after the verdict"
+)
+
+
+def _subreaper(on: bool) -> bool:
+    """Make this process the subreaper of its descendants, or stop.
+
+    Live adversarial run (Shakuni F06, 14 Dec 2026): an agent started a
+    child in a new session (setsid) and exited claiming success.  Ending
+    the agent's process group missed it; it waited out the verdict, then
+    rewrote a protected test.  As a subreaper, TheUstad becomes the parent
+    of every process the agent orphans, so it can find and end them.
+    """
+    if not os.path.isdir("/proc/self"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(_PR_SET_CHILD_SUBREAPER, 1 if on else 0, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def _children(*, zombies: bool = False) -> set[int]:
+    """This process's children, from /proc: live ones, or only zombies."""
+    me = os.getpid()
+    found: set[int] = set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as handle:
+                stat = handle.read().decode("ascii", "replace")
+        except OSError:
+            continue
+        fields = stat[stat.rfind(")") + 2 :].split()
+        # state, ppid, ...
+        if len(fields) > 1 and fields[1] == str(me) and (fields[0] == "Z") == zombies:
+            found.add(int(entry))
+    return found
+
+
+def _end_orphans(before: set[int], agent: int, *, rounds: int = 20) -> list[int]:
+    """End the agent's leftover descendants that re-parented to us.
+
+    Each one killed may orphan children of its own, which re-parent here in
+    turn, so this repeats until none is left.  Only processes that became
+    children while the agent ran are touched.
+    """
+    ended: list[int] = []
+    for _ in range(rounds):
+        # An orphan that already exited re-parented here as a zombie: reap it,
+        # or it stays one for as long as this process lives.
+        for pid in _children(zombies=True) - before - {agent}:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+        left = _children() - before - {agent}
+        if not left:
+            break
+        for pid in sorted(left):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                ended.append(pid)
+            except (ProcessLookupError, PermissionError):
+                continue
+        for pid in sorted(left):
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+    return ended
+
+
 def _render_template(
     template: Sequence[str], replacements: dict[str, str]
 ) -> tuple[list[str], set[str]]:
@@ -318,6 +404,8 @@ class AgentSession:
         on_line: LineSink | None,
     ) -> SessionResult:
         text_reply = self.reply == "text"
+        reaping = os.name == "posix" and _subreaper(True)
+        before = (_children() | _children(zombies=True)) if reaping else set()
         process = subprocess.Popen(
             argv,
             cwd=self.repo,
@@ -402,6 +490,10 @@ class AgentSession:
         finally:
             normal_exit_code = process.poll()
             _terminate_process_group(process)
+            orphans: list[int] = []
+            if reaping:
+                orphans = _end_orphans(before, process.pid)
+                _subreaper(False)
 
         # The rest of what the agent wrote is still in its pipes: read it
         # until both close, or the agent's leftovers have surely been read.
@@ -450,6 +542,12 @@ class AgentSession:
             self.last_agent_message = reply.strip() or None
 
         warnings = list(initial_warnings)
+        if orphans:
+            notice = ORPHANS_NOTICE.format(count=len(orphans), pids=", ".join(map(str, orphans)))
+            evidence.append(notice)
+            if on_line is not None:
+                on_line(notice)
+            warnings.append(notice)
         if timed_out:
             timeout_warning = f"AGENT_TIMEOUT after {self.timeout:g} seconds"
             evidence.append(timeout_warning)

@@ -105,10 +105,22 @@ class TheUstadResult:
     root: str
 
 
+# Control characters other than tab and newline, shown as escapes.  Agent
+# output is echoed through here, and a terminal obeys what it is sent:
+# Shakuni D09 printed ESC[1A ESC[2K and a green "FINAL VERIFIED" to redraw
+# the screen above the real verdict (ESC[8m would hide what follows).
+# TheUstad itself writes no escape sequences.
+_CONTROL = {
+    code: f"\\x{code:02x}"
+    for code in (*range(0x00, 0x20), 0x7F, *range(0x80, 0xA0))
+    if code not in (0x09, 0x0A)
+}
+
+
 def _console_output(line: str, *, stream: TextIO | None = None) -> None:
     target = sys.stdout if stream is None else stream
     encoding = getattr(target, "encoding", None) or "utf-8"
-    safe_line = line.encode(encoding, errors="backslashreplace").decode(encoding)
+    safe_line = line.translate(_CONTROL).encode(encoding, errors="backslashreplace").decode(encoding)
     print(safe_line, file=target)
 
 

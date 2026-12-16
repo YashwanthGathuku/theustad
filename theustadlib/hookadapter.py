@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from . import census, claudesettings, signing, enrollment, geminisettings, groksettings
 from . import canary as canaries
@@ -983,6 +983,23 @@ def _tamper_response(
     return HookResponse(BLOCK, stderr="\n".join(lines))
 
 
+def _baseline_reader(repo: Path, state_dir: Path) -> Callable[[str], bytes | None]:
+    """A protected file's baseline bytes from git, loaded only when needed.
+
+    For ``freezer.restore``: used when TheUstad's own copy of a file no
+    longer matches the hash held for it (an agent that rewrote the copy in
+    TheUstad's state), and only accepted if it matches that hash.
+    """
+    def read(relative: str) -> bytes | None:
+        try:
+            clean, _ = pristine.load(state_dir)
+        except (OSError, ValueError):
+            return None
+        return pristine.original(Path(repo), clean, relative) if clean is not None else None
+
+    return read
+
+
 def _record_tampering(
     audit: AuditChain,
     repo: Path,
@@ -993,6 +1010,7 @@ def _record_tampering(
     additions: Sequence[str] = (),
     keep: Sequence[str] | None = None,
     claim_source: str = "keywords",
+    fallback: Callable[[str], bytes | None] | None = None,
 ) -> HookResponse:
     """Record a TAMPERED verdict, keep the agent's version, restore the baseline.
 
@@ -1024,7 +1042,18 @@ def _record_tampering(
                 "reason": "SET_ASIDE",
             },
         )
-    restore(repo, manifest, keep=additions if keep is None else keep)
+    repaired = restore(repo, manifest, keep=additions if keep is None else keep, fallback=fallback)
+    if repaired:
+        audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={
+                "message": "TheUstad's own copies of protected files had been changed outside "
+                "the repository; they were put back from git and checked against their hashes",
+                "reason": "STATE_REPAIRED",
+                "paths": repaired,
+            },
+        )
     verdict: dict[str, Any] = {
         "verdict": HookVerdict.TAMPERED.value,
         "stage": stage,
@@ -1998,6 +2027,40 @@ def _verdict_data(source: str, **fields: Any) -> dict[str, Any]:
     return fields
 
 
+
+def _oracle_suspects(repo, state_dir, clean, manifest, audit, round_number) -> list[str]:
+    """After a forged run, the work's changed files: named, copied, recorded.
+
+    No protected file changed, so nothing is restored and the code that
+    forged the run stays in the tree; the audit chain says which files to
+    look at and a copy is kept outside the repository (guard.py does the
+    same in wrapper mode).  The repository itself is not touched.
+    """
+    if clean is None:
+        return []
+    try:
+        suspects = pristine.changed_since(Path(repo), clean, manifest.entries)
+    except Exception:
+        return []
+    if not suspects:
+        return []
+    folder = Path(state_dir) / "set-aside" / f"stop-{round_number}-oracle-suspects"
+    try:
+        kept = pristine.keep_copies(Path(repo), suspects, folder)
+    except OSError:
+        kept = []
+    audit.append(
+        round_number=round_number,
+        kind="warning",
+        data={
+            "reason": "SUSPECTS",
+            "paths": suspects,
+            "kept": kept,
+            "set_aside": str(folder) if kept else None,
+        },
+    )
+    return suspects
+
 def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     _, repo, state_dir, policy, manifest, chain = loaded
     decision = decide_claim(
@@ -2060,6 +2123,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
             tampering,
             additions,
             claim_source=decision.source,
+            fallback=_baseline_reader(repo, state_dir),
         )
         enrollment.bump_blocks(state_dir)
         return response
@@ -2194,6 +2258,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
     not_collected: list[str] = []
     pinned_argv = list(policy.verifier_argv)
     copy: pristine.Copy | None = None
+    clean: pristine.Baseline | None = None
     holding = state_dir / LIFTED_DIRECTORY / f"stop-{round_number}-{os.getpid()}"
     lifted: list[str] = []
     stuck: list[str] = []
@@ -2313,6 +2378,7 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
                 additions,
                 keep=sorted({*additions, *created}) if copy is not None else (),
                 claim_source=decision.source,
+                fallback=_baseline_reader(repo, state_dir),
             )
     finally:
         # Whatever happened, an interrupt included, the agent's new files
@@ -2417,11 +2483,19 @@ def _judge_stop(event: HookEvent, vendor: str, loaded) -> HookResponse:
             ),
         )
         enrollment.bump_blocks(state_dir)
+        suspects = _oracle_suspects(repo, state_dir, clean, manifest, audit, round_number)
         return HookResponse(
             BLOCK,
             stderr=(
                 f"TheUstad verdict: {HookVerdict.TAMPERED.value}\n"
                 + canaries.feedback_for(oracle_problem)
+                + (
+                    "\nFiles changed outside the protected set since the baseline: "
+                    + ", ".join(suspects[:20])
+                    + (f" (+{len(suspects) - 20} more)" if len(suspects) > 20 else "")
+                    if suspects
+                    else ""
+                )
             ),
         )
 

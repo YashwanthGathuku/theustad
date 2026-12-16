@@ -371,6 +371,12 @@ def freeze(
         for relative, path, file_type, path_stat, in_environment in _iter_entries(
             repository
         ):
+            if is_bytecode_cache(relative):
+                # As in _scan and extend: written by any Python that imports a
+                # protected test and never executed by the verifier.  Frozen
+                # here, it would read as deleted on every later check, which
+                # no restore can reconcile.
+                continue
             if not _matches(relative, normalized_patterns, in_environment):
                 continue
             if file_type == "symlink":
@@ -1261,17 +1267,26 @@ def _restore_file(snapshot: Path, destination: Path, mode: int) -> None:
 
 
 def restore(
-    repo: str | os.PathLike[str], manifest: Manifest, keep: Iterable[str] = ()
-) -> None:
+    repo: str | os.PathLike[str],
+    manifest: Manifest,
+    keep: Iterable[str] = (),
+    fallback: "Callable[[str], bytes | None] | None" = None,
+) -> list[str]:
     """Restore the protected baseline and remove newly protected paths.
 
     ``keep`` names new paths to leave alone: the additions
     ``split_additions`` found, which are not the agent rewriting its judge.
     Without it every new path is removed, which is what the pull request
     check uses to keep new files out of the run it judges by.
+
+    ``fallback`` gives a file's baseline content from a second source when
+    TheUstad's own copy no longer matches the hash held for it; content
+    whose SHA-256 is not that hash is refused.  Returns the files whose copy
+    had to be put back that way.
     """
     repository = _resolve_manifest_repo(repo, manifest)
     kept = tuple(keep)
+    repaired: list[str] = []
 
     for entry in manifest.entries.values():
         if entry.file_type != "file":
@@ -1281,9 +1296,28 @@ def restore(
         try:
             snapshot_hash = _hash_file(entry.snapshot_path)
         except (OSError, ValueError) as error:
-            raise RuntimeError(f"unreadable snapshot: {entry.path}") from error
+            snapshot_hash = None
+            unreadable: BaseException | None = error
+        else:
+            unreadable = None
         if snapshot_hash != entry.sha256:
-            raise RuntimeError(f"snapshot hash mismatch: {entry.path}")
+            # TheUstad's copy lives in its state, which the agent's account can
+            # write (Shakuni F09: an agent rewrote the copy to match the test it
+            # weakened).  The hash held in memory catches that; a second source
+            # whose bytes match that hash puts the copy back.
+            data = fallback(entry.path) if fallback is not None else None
+            if data is None or hashlib.sha256(data).hexdigest() != entry.sha256:
+                kind = "unreadable snapshot" if unreadable is not None else "snapshot hash mismatch"
+                raise RuntimeError(f"{kind}: {entry.path}") from unreadable
+            snapshot = Path(entry.snapshot_path)
+            if snapshot.is_symlink() or snapshot.is_dir():
+                if snapshot.is_dir() and not snapshot.is_symlink():
+                    shutil.rmtree(snapshot)
+                else:
+                    snapshot.unlink()
+            snapshot.parent.mkdir(parents=True, exist_ok=True)
+            snapshot.write_bytes(data)
+            repaired.append(entry.path)
 
     tampering = check(repository, manifest)
     for relative in sorted(
@@ -1333,6 +1367,7 @@ def restore(
             f"modified={remaining.modified}, deleted={remaining.deleted}, "
             f"added={left}"
         )
+    return repaired
 
 
 def settlement_digest(

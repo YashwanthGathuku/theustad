@@ -212,6 +212,46 @@ def capture(repo: Path) -> Baseline:
     return Baseline(files=files, modes=modes, environments=_environments(repo))
 
 
+
+def changed_since(repo: Path, baseline: Baseline, exclude: Iterable[str] = ()) -> list[str]:
+    """Paths whose content differs from ``baseline``: changed, added or removed.
+
+    After a forged or rewritten test run, no protected file changed: the
+    forgery came through the work itself, and these are the files it can
+    live in.  ``exclude`` drops paths the caller already accounts for (the
+    protected set).
+    """
+    skip = set(exclude)
+    now, _ = _describe(repo, listing(repo), write=False)
+    before = baseline.files
+    return sorted(
+        path
+        for path in set(before) | set(now)
+        if path not in skip and before.get(path) != now.get(path)
+    )
+
+
+def keep_copies(repo: Path, paths: Iterable[str], folder: Path) -> list[str]:
+    """Copy each regular file among ``paths`` into ``folder``.
+
+    Evidence only: the repository is left exactly as it is.  Links and
+    anything that is not a regular file are skipped, never followed.
+    """
+    kept = []
+    for relative in paths:
+        source = repo / relative
+        try:
+            info = source.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        destination = folder / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+        kept.append(relative)
+    return kept
+
 @dataclass
 class Copy:
     directory: Path
@@ -290,6 +330,25 @@ def blob_id(data: bytes, length: int = 40) -> str:
     """Git's object id for ``data`` as a blob (SHA-1, or SHA-256 for 64 hex)."""
     digest = hashlib.sha256 if length == 64 else hashlib.sha1
     return digest(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def original(repo: Path, baseline: Baseline, relative: str) -> bytes | None:
+    """A file's content at the baseline, from git's object store, verified.
+
+    ``None`` when the baseline does not hold the file or the object is gone
+    or does not match its id.  The object store is the agent's to write, but
+    an object is named by its content's hash, so a replaced one is refused.
+    """
+    blob = baseline.files.get(relative)
+    if not blob:
+        return None
+    try:
+        data = _git(repo, "cat-file", "blob", blob)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+    if not isinstance(data, bytes) or blob_id(data, len(blob)) != blob:
+        return None
+    return data
 
 
 def _write_blob(repo: Path, blob: str, destination: Path, mode: int) -> None:

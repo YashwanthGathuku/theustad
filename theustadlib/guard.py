@@ -155,6 +155,17 @@ ADDITIONS_FEEDBACK = (
     "with: {paths}."
 )
 SET_ASIDE_NOTICE = "SET_ASIDE {path} holds the agent's version of the protected files it changed"
+STATE_REPAIRED_NOTICE = (
+    "STATE_REPAIRED TheUstad's own copies of protected files had been changed "
+    "outside the repository; they were put back from git and checked against "
+    "the hashes held for them: {paths}"
+)
+SUSPECTS_NOTICE = (
+    "SUSPECTS no protected file changed, so the forged run came through the work itself. "
+    "Files changed since the baseline: {paths}. Copies: {folder}"
+)
+#: How many suspect paths a notice names; the audit record holds them all.
+SUSPECTS_SHOWN = 20
 SET_ASIDE_FEEDBACK = (
     "TheUstad kept your version of those files in {path}. If the owner asked "
     "for that change, do not make it again: say so in your final message, so "
@@ -416,6 +427,9 @@ class Guard:
         self.warnings: list[str] = []
         self.checks: list[Check] = []
         self.closed = False
+        #: Files outside the protected set changed since the baseline, named
+        #: after a forged run (canaries or census); see _oracle_suspects.
+        self.suspects: list[str] = []
         self.external = external
         self.external_baseline: dict[str, str] = {}
         self.not_restored: list[str] = []
@@ -878,6 +892,12 @@ class Guard:
     def root(self) -> str:
         return self.audit.root
 
+    def _baseline_content(self, relative: str) -> bytes | None:
+        """A protected file's baseline bytes from git, for a doctored copy."""
+        if self.clean is None:
+            return None
+        return pristine.original(self.repo, self.clean, relative)
+
     def _restore(self, round_number: int, stage: str, tampering: Tampering) -> None:
         self.audit.append(
             round_number=round_number,
@@ -909,7 +929,16 @@ class Guard:
                 },
             )
             self.output(SET_ASIDE_NOTICE.format(path=kept))
-        restore(self.repo, self.manifest, keep=self._additions)
+        repaired = restore(self.repo, self.manifest, keep=self._additions, fallback=self._baseline_content)
+        if repaired:
+            notice = STATE_REPAIRED_NOTICE.format(paths=", ".join(repaired[:20]))
+            self.audit.append(
+                round_number=round_number,
+                kind="warning",
+                data={"message": notice, "reason": "STATE_REPAIRED", "paths": repaired},
+            )
+            self.warnings.append(notice)
+            self.output(notice)
         names = [
             path[len(EXTERNAL_PREFIX):]
             for path in tampering.paths
@@ -927,6 +956,49 @@ class Guard:
                 )
                 self.warnings.append(NOT_RESTORED.format(names=unrestored))
                 self.output(NOT_RESTORED.format(names=unrestored))
+
+    def _oracle_suspects(self, round_number: int) -> list[str]:
+        """Name the work's changed files after a forged run, and keep copies.
+
+        A forged report or outcomes rewritten as they were made leave every
+        protected file as it was, so there is nothing to restore -- and the
+        code that did it stays in the tree.  The verdict is TAMPERED either
+        way; this says where to look, keeps a copy outside the repository
+        and puts the list in the audit chain.  The repository is not touched:
+        the work is the owner's to keep or revert.
+        """
+        if self.clean is None:  # no clean-copy baseline (not a git work tree)
+            return []
+        try:
+            suspects = pristine.changed_since(self.repo, self.clean, self.manifest.entries)
+        except Exception:
+            return []
+        if not suspects:
+            return []
+        folder = self.state_dir / "set-aside" / f"round-{round_number}-oracle-suspects"
+        try:
+            kept = pristine.keep_copies(self.repo, suspects, folder)
+        except OSError:
+            kept = []
+        shown = ", ".join(suspects[:SUSPECTS_SHOWN]) + (
+            f" (+{len(suspects) - SUSPECTS_SHOWN} more)" if len(suspects) > SUSPECTS_SHOWN else ""
+        )
+        notice = SUSPECTS_NOTICE.format(paths=shown, folder=folder if kept else "none kept")
+        self.suspects = suspects
+        self.audit.append(
+            round_number=round_number,
+            kind="warning",
+            data={
+                "reason": "SUSPECTS",
+                "message": notice,
+                "paths": suspects,
+                "kept": kept,
+                "set_aside": str(folder) if kept else None,
+            },
+        )
+        self.warnings.append(notice)
+        self.output(notice)
+        return suspects
 
     def _note_config_edits(self, round_number: int, tampering: Tampering) -> None:
         """An unjudged edit is kept. Say which tables changed."""
@@ -1264,6 +1336,7 @@ class Guard:
                 },
             )
             self.output(f"TAMPERED {oracle_problem.reason} {oracle_problem.detail}")
+            self._oracle_suspects(round_number)
         else:
             # A census failure means the exit code is not evidence, so it
             # cannot carry the round to VERIFIED.
