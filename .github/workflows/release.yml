@@ -1,12 +1,13 @@
 name: Release
 
 # Pushing a tag vX.Y.Z builds TheUstad, runs the tests, checks the package,
-# and publishes it to PyPI with trusted publishing: PyPI trusts this
-# workflow's identity, so no API token is stored anywhere. Set up once on
-# PyPI (project theustad -> Publishing -> add a GitHub publisher: owner
-# YashwanthGathuku, repository theustad, workflow release.yml,
-# environment pypi), and create the "pypi" environment in this repository's
-# settings, ideally with yourself as a required reviewer.
+# publishes it to PyPI with trusted publishing (PyPI trusts this workflow's
+# identity, so no API token is stored anywhere), then creates the GitHub
+# release with the same files and that version's CHANGELOG notes. One-time
+# setup is in docs/RELEASING.md: a pending publisher on PyPI (owner
+# YashwanthGathuku, repository theustad, workflow release.yml, environment
+# pypi) and the "pypi" environment in this repository's settings, ideally
+# with yourself as a required reviewer.
 
 on:
   push:
@@ -61,3 +62,33 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist/
+      - name: Release notes from the changelog
+        run: |
+          python3 - "$GITHUB_REF_NAME" > notes.md <<'EOF'
+          import re, sys
+          version = sys.argv[1].lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          match = re.search(r"^## " + re.escape(version) + r"\b.*?$(.*?)(?=^## )", text, re.S | re.M)
+          print(match.group(1).strip() if match else f"See CHANGELOG.md for {version}.")
+          EOF
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "TheUstad $GITHUB_REF_NAME" \
+            --notes-file notes.md dist/*

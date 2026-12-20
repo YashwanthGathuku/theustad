@@ -47,8 +47,9 @@ these are the owner's switches, in order.
 4. **Approve.** The *Release* workflow runs the tests, builds, checks and
    smoke-tests the package, then waits for your approval on the `pypi`
    environment. Approve it and it publishes.
-5. **GitHub release.** Releases → *Draft a new release* from the tag, with
-   the `CHANGELOG.md` section for the version as its notes.
+5. **GitHub release.** The workflow creates it after PyPI accepts the upload:
+   the wheel and sdist, with the `CHANGELOG.md` section for the version as
+   its notes. Check the release page.
 6. **Check it from outside.**
 
    ```bash
