@@ -393,7 +393,7 @@ When your own code drives the agent, a `Guard` does the checking:
 
 ```bash
 # into your program's own environment:
-pip install "git+https://github.com/YashwanthGathuku/theustad.git"
+pip install theustad
 ```
 
 ```python
@@ -459,7 +459,7 @@ hooks and enrolls their own clones, and the pull request check covers
 everyone. Enrolling never edits the project; it writes only under
 `~/.theustad`.
 
-To upgrade, run `~/.local/share/theustad/venv/bin/pip install -U "git+https://github.com/YashwanthGathuku/theustad.git"`
+To upgrade, run `~/.local/share/theustad/venv/bin/pip install -U theustad`
 (or `git pull` in the clone), then `theustad install-hooks --agent ...` again
 for each agent, and check `status`.
 

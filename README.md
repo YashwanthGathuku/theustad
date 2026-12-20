@@ -156,9 +156,8 @@ python theustad.py --repo /absolute/path/to/project \
 
 That drives Codex. `--agent claude`, `copilot`, `gemini` or `grok` drives
 those CLIs instead, and `--agent custom --cmd "..."` any other; see the
-[wrapper guide](docs/GENERIC.md). `pip install
-"git+https://github.com/YashwanthGathuku/theustad.git"` installs the same CLI
-as `theustad`, and the [Python API](docs/API.md) beside it.
+[wrapper guide](docs/GENERIC.md). `pip install theustad` installs the same
+CLI as `theustad`, and the [Python API](docs/API.md) beside it.
 
 Only exit code `0` with `FINAL VERIFIED` is successful completion. See the
 [real-project reproduction guide](docs/demo/README.md) for ordinary Codex,

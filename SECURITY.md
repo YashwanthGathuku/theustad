@@ -20,8 +20,8 @@ give us 90 days, or until a fix is released, before publishing details.
 
 | Version | Supported |
 |---|---|
-| 1.1.x | yes |
-| 1.0.x | security fixes until 1.2 |
+| 1.2.x | yes |
+| 1.1.x | security fixes until 1.3 |
 | older | no |
 
 ## What TheUstad defends
