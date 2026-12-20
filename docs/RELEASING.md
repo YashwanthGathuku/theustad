@@ -38,8 +38,8 @@ these are the owner's switches, in order.
 
    ```bash
    git switch master && git pull
-   git tag -a v1.1.0 -m "TheUstad 1.1.0"
-   git push origin v1.1.0
+   git tag -a v1.2.0 -m "TheUstad 1.2.0"
+   git push origin v1.2.0
    ```
 
    The tag must equal `v` + the version in `pyproject.toml`; the workflow
@@ -53,7 +53,7 @@ these are the owner's switches, in order.
 
    ```bash
    python3 -m venv /tmp/theustad-check
-   /tmp/theustad-check/bin/pip install theustad==1.1.0
+   /tmp/theustad-check/bin/pip install theustad==1.2.0
    /tmp/theustad-check/bin/theustad --version
    ```
 
@@ -65,14 +65,15 @@ these are the owner's switches, in order.
 ## If something goes wrong
 
 - **The workflow fails before publishing:** nothing reached PyPI. Fix on
-  `master`, delete the tag (`git push origin :refs/tags/v1.1.0` and
-  `git tag -d v1.1.0`), and tag again.
+  `master`, delete the tag (`git push origin :refs/tags/v1.2.0` and
+  `git tag -d v1.2.0`), and tag again.
 - **A bad version reached PyPI:** PyPI never lets a version number be reused.
   *Yank* it on PyPI (it stays installable only by exact pin), fix, bump to
   the next patch version, and release that.
 
 ## Licensing
 
-TheUstad is under the PolyForm Noncommercial License 1.0.0. Commercial
-licenses are a separate agreement you write and sign with each licensee;
-nothing in the repository grants one.
+TheUstad is under the PolyForm Shield License 1.0.0: any use except providing
+a competing product. A license for anything Shield does not allow (a
+competing product, or terms without the noncompete) is a separate agreement
+you write and sign with each licensee; nothing in the repository grants one.

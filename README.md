@@ -4,10 +4,10 @@
 
 > **Codex says "done." TheUstad checks whether that is true.**
 
-**License:** free for noncommercial use under the
-[PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use, including
-use at a company in development, CI or production, needs a license from the
-author; see [License and attribution](#license-and-attribution).
+**License:** free to use, at work and in production included, under the
+[PolyForm Shield License 1.0.0](LICENSE). The one thing it does not allow is
+using TheUstad to provide a product that competes with it; see
+[License and attribution](#license-and-attribution).
 
 **New here?** [Getting started](docs/GETTING_STARTED.md) takes you from
 installing TheUstad to every way of using it, step by step: the pull request
@@ -621,15 +621,15 @@ stays in place and is left out of the run that decides the verdict. See
 ## License and attribution
 
 TheUstad is source-available under the
-[PolyForm Noncommercial License 1.0.0](LICENSE)
-(`PolyForm-Noncommercial-1.0.0`). You may use, change and share it for any
-noncommercial purpose: personal use, research, study, hobby projects, and use
-by charities, schools, public research organizations and government
-institutions.
+[PolyForm Shield License 1.0.0](LICENSE)
+(`LicenseRef-PolyForm-Shield-1.0.0`; the license is not on the SPDX list).
+You may use, change and share it for any purpose: personal use, research,
+and use at or for a company, in development, in CI and in production.
 
-Commercial use needs a separate license from the author. That includes using
-TheUstad at or for a company, in development, in CI or in production. Ask
-through [github.com/YashwanthGathuku](https://github.com/YashwanthGathuku).
+The one exception: you may not use it to provide a product that competes with
+TheUstad, or with a product its author provides using it. For any other
+arrangement, ask through
+[github.com/YashwanthGathuku](https://github.com/YashwanthGathuku).
 
 Keep the `Required Notice:` line and the attribution in [NOTICE](NOTICE) with
 any copy you share. The independent audit-log verifier,

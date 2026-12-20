@@ -46,7 +46,7 @@ def test_manifest_identifies_theustad_and_only_bundles_skills():
     # The package's version, plus a build stamp that makes Codex reload it.
     assert re.fullmatch(re.escape(__version__) + r"\+codex\.[a-z0-9-]+", manifest["version"])
     assert manifest["skills"] == "./skills/"
-    assert manifest["license"] == "PolyForm-Noncommercial-1.0.0"
+    assert manifest["license"] == "LicenseRef-PolyForm-Shield-1.0.0"
     assert {"hooks", "mcpServers", "apps"}.isdisjoint(manifest)
 
 
@@ -118,22 +118,23 @@ def test_notice_identifies_theustad_and_preserves_required_attribution():
         "TheUstad 1.0 - originally developed by Yashwanth Gathuku",
         "https://github.com/YashwanthGathuku/theustad",
         "Required Notice: Copyright (c) 2026 Yashwanth Gathuku",
-        "PolyForm Noncommercial License 1.0.0",
-        "commercial license from the author",
+        "PolyForm Shield License 1.0.0",
+        "competes with TheUstad",
     ):
         assert required in notice
     for retired in ("MIT License", "GNU AGPLv3", "section 13", "proprietary", "beta terms"):
         assert retired not in notice
 
 
-# SHA-256 of the PolyForm Noncommercial License 1.0.0 as published by the
-# PolyForm Project (polyformproject/polyform-licenses, tag 1.0.0).
-POLYFORM_NONCOMMERCIAL_SHA256 = (
-    "c0ea4a896d2c8c394b29f9427589996db826cd501c512279ff0ed3ef48fabbe5"
+# SHA-256 of the PolyForm Shield License 1.0.0 as published by the PolyForm
+# Project (polyformproject/polyform-licenses, 1.0.0). The Noncommercial text
+# pinned here before (c0ea4a89...) came from the same source.
+POLYFORM_SHIELD_SHA256 = (
+    "56328093d57c87dcf2811ddcc824caf2723a07ffc332e6fbe4f9f108a2893a91"
 )
 
 
-def test_license_is_the_unmodified_polyform_noncommercial_text():
+def test_license_is_the_unmodified_polyform_shield_text():
     import hashlib
 
     license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
@@ -144,7 +145,7 @@ def test_license_is_the_unmodified_polyform_noncommercial_text():
         "(https://github.com/YashwanthGathuku)"
     )
     assert blank == ""
-    assert hashlib.sha256(terms.encode("utf-8")).hexdigest() == POLYFORM_NONCOMMERCIAL_SHA256
+    assert hashlib.sha256(terms.encode("utf-8")).hexdigest() == POLYFORM_SHIELD_SHA256
     for retired in ("MIT License", "Permission is hereby granted", "GNU AFFERO", "proprietary"):
         assert retired not in license_text
 
@@ -164,10 +165,10 @@ def test_readme_license_section_states_only_the_current_license():
     assert heading in readme
     section = readme.split(heading, 1)[1].split("\n## ", 1)[0]
 
-    assert "[PolyForm Noncommercial License 1.0.0](LICENSE)" in section
-    assert "Commercial use needs a separate license from the author" in section
+    assert "[PolyForm Shield License 1.0.0](LICENSE)" in section
+    assert "you may not use it to provide a product that competes with" in section
     assert "TheUstad 1.0 - originally developed by Yashwanth Gathuku" in section
-    for retired in ("AGPL", "Affero", "GNU General Public License", "section 13", "MIT License", "private beta"):
+    for retired in ("AGPL", "Affero", "GNU General Public License", "section 13", "MIT License", "private beta", "Noncommercial"):
         assert retired not in section
 
 
@@ -477,7 +478,7 @@ def test_readme_documents_complete_plugin_workflow_and_platform_boundary():
         "Claude Code hook (experimental)",
         "docs/demo/README.md",
         "docs/PLUGIN_GUIDE.md",
-        "[PolyForm Noncommercial License 1.0.0](LICENSE)",
+        "[PolyForm Shield License 1.0.0](LICENSE)",
     ):
         assert required in readme
 
@@ -498,7 +499,7 @@ def test_readme_leads_with_verified_problem_and_single_core_architecture():
         "allowlisted copy",
         "TheUstad succeeds when completion becomes falsifiable and reproducible",
         "explicit custom verifier",
-        "[PolyForm Noncommercial License 1.0.0](LICENSE)",
+        "[PolyForm Shield License 1.0.0](LICENSE)",
     ):
         assert required in readme
 
@@ -540,9 +541,9 @@ def test_current_release_evidence_records_plugin_video_and_publication():
 def test_every_manifest_and_pyproject_declare_the_same_license():
     for name in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
                  ".grok-plugin/plugin.json"):
-        assert json.loads((ROOT / name).read_text(encoding="utf-8"))["license"] == "PolyForm-Noncommercial-1.0.0"
+        assert json.loads((ROOT / name).read_text(encoding="utf-8"))["license"] == "LicenseRef-PolyForm-Shield-1.0.0"
     market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
-    assert all(p["license"] == "PolyForm-Noncommercial-1.0.0" for p in market["plugins"])
+    assert all(p["license"] == "LicenseRef-PolyForm-Shield-1.0.0" for p in market["plugins"])
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'license = "PolyForm-Noncommercial-1.0.0"' in pyproject
+    assert 'license = "LicenseRef-PolyForm-Shield-1.0.0"' in pyproject
     assert "MIT" not in pyproject

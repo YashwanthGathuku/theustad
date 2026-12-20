@@ -44,19 +44,19 @@ Claude Code plugin will not rely on them.
 
 ```bash
 python3 -m venv ~/.local/share/theustad/venv
-~/.local/share/theustad/venv/bin/pip install "theustad==1.1.0"
+~/.local/share/theustad/venv/bin/pip install "theustad==1.2.0"
 mkdir -p ~/.local/bin && ln -sf ~/.local/share/theustad/venv/bin/theustad ~/.local/bin/theustad
 theustad --version
 ```
 
 `~/.local/bin` must be on your `PATH`. To install from the repository
-instead, use `"git+https://github.com/YashwanthGathuku/theustad.git@v1.1.0"`,
+instead, use `"git+https://github.com/YashwanthGathuku/theustad.git@v1.2.0"`,
 or pin a commit: `...theustad.git@<commit-sha>`. TheUstad itself needs
 nothing beyond the Python standard library.
 
-TheUstad is free for noncommercial use under the PolyForm Noncommercial
-License 1.0.0; commercial use needs a license from the author (see the
-README's License section).
+TheUstad is free to use, at work and in production included, under the
+PolyForm Shield License 1.0.0; it may not be used to provide a product that
+competes with it (see the README's License section).
 
 ### Option B: a clone
 

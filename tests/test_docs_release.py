@@ -21,7 +21,7 @@ def test_readme_uses_canonical_release_links_and_commands():
         "PASS_NO_CLAIM",
         "custom verifier",
         "WSL-native",
-        "[PolyForm Noncommercial License 1.0.0](LICENSE)",
+        "[PolyForm Shield License 1.0.0](LICENSE)",
         "theustad-verify",
     )
     for value in required:

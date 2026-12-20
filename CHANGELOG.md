@@ -1,10 +1,19 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 Found by a live run of TheUstad over Uyir agents driven by a local Qwen3-4B
 model, and by Shakuni, an adversarial harness that drives Uyir's real tool
 loop with a scripted model and attacks TheUstad directly (14-15 Dec 2026).
+
+### License
+
+- **PolyForm Shield 1.0.0 replaces PolyForm Noncommercial 1.0.0.** Use at
+  work, in CI and in production no longer needs a separate license; the one
+  thing the license does not allow is providing a product that competes with
+  TheUstad. Package metadata says `LicenseRef-PolyForm-Shield-1.0.0`: the
+  license is not on the SPDX list. Earlier releases keep the terms they were
+  released under.
 
 ### Fixed
 
