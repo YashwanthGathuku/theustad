@@ -62,8 +62,6 @@ def test_public_docs_carry_no_beta_placeholders_or_old_licenses():
     license other than the one in LICENSE."""
     retired = ("<WAITLIST_URL>", "private beta", "beta users", "MIT License", "LicenseRef-Proprietary")
     for path in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]:
-        if path.name == "HARDENING_1_1.md":
-            continue  # the findings record says what was there before
         text = path.read_text(encoding="utf-8")
         for value in retired:
             assert value not in text, (path.name, value)

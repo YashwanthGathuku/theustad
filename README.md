@@ -257,11 +257,8 @@ on JSON and sends no reply with it, so TheUstad reads the reply from its
 transcript; `tests/test_copilot_live.py` runs prompt-mode and terminal
 sessions through that binary; see the [Copilot guide](docs/COPILOT.md). Other
 agents' hook adapters remain unimplemented until their real payloads and
-enforcement semantics are captured.
-See the [hook-mode and local Codex guide](docs/HOOK_MODE_GUIDE.md).
-The [prototype review](docs/HOOK_MODE_REVIEW.md) records which supplied ideas
-were retained, which attacks were reproduced, and why the old files were not
-copied directly.
+enforcement semantics are captured. How host payloads are recorded is in
+[docs/HOST_FIXTURES.md](docs/HOST_FIXTURES.md).
 
 ## Custom verifiers and protected inputs
 
