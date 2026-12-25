@@ -37,6 +37,7 @@ below has its own tests and is described in `docs/`.
 | A configuration file that outranks the baseline's | Configuration pin (`pin.py`) |
 | Skipping tests, exiting early, collecting nothing | Test census (`census.py`) |
 | A forged test report, or outcomes rewritten in the test process | Secret canary tests (`canary.py`) |
+| A file in the project that Python would load in pytest's place | Module check before the run (`canary.py`), `PYTEST_CHANGED` |
 | Files git ignores (caches, build output) influencing the run | Clean copy of the work (`pristine.py`) |
 | Changes outside an allowed scope | `--editable` scope, `SCOPE_OUTSIDE` |
 | Changes to the interpreter, installed packages or start-up hooks | Environment fingerprint (`envprint.py`), `ENV` |

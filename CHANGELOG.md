@@ -17,6 +17,14 @@ loop with a scripted model and attacks TheUstad directly (14-15 Dec 2026).
   report failures as passes. The packages are now found, a change is
   `TAMPERED (ENV)`, and an environment whose packages cannot be found is
   reported as unwatched instead of passed over.
+- **Twelve relatives of the edited pytest were VERIFIED.** An installed file
+  edited with its size and time kept, a package added as bytecode or through a
+  link, a planted `sitecustomize.pyc` or zipped standard library; a new file in
+  the project named after a module pytest loads (`argparse.py`, `_pytest/`),
+  which `python -m pytest` prefers on every system; a report rewritten through
+  the XML library; and a patch of pytest that undoes itself. Each is TAMPERED
+  now. See [the edited pytest](docs/EDITED_PYTEST.md), which also says what is
+  still not covered.
 - **Claude Code could finish on a blocked stop.** Claude Code reads exit 2 as
   a missing hook script, and lets the stop through, when stdout is blank and
   stderr holds "No such file" or "can't open". A `FALSIFIED` verdict quotes

@@ -19,9 +19,14 @@ SessionStart records, and Stop compares before verifying:
 - ``runner:<name>``: the actual content of every file the test runner's own
   distributions installed (pytest, pluggy and every ``pytest11`` plugin),
   hashed from disk rather than trusted from ``RECORD``;
-- ``modules:<dir>/<top>``: size and modification time of every source and
-  extension file under each search-path directory, grouped by top-level
-  module, so an edit to any installed or standard-library module shows.
+- ``modules:<dir>/<top>``: the content of every file Python can import under
+  each search-path directory (sources, extensions, and bytecode kept without
+  its source), grouped by top-level module, so an edit to any installed or
+  standard-library module shows, whatever its size and timestamps say.
+  Directories reached through a symbolic link count too.  Only an extension
+  larger than ``MAX_HASHED`` goes by size and modification time;
+- ``archive:<path>``: the content of every zip or egg on the search path,
+  including one that appears where Python looks for its zipped library.
 
 Bytecode in ``__pycache__`` is skipped, because an honest interpreter writes
 it on first import in environments installed without compilation, and
@@ -53,7 +58,10 @@ ENV = "ENV"
 STATE_FILE = "env.json"
 # Python variables that move the search path or the start-up sequence.
 VARIABLES = ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONNOUSERSITE", "PYTHONSAFEPATH", "VIRTUAL_ENV")
-SOURCE_SUFFIXES = (".py", ".pth", ".so", ".pyd", ".dylib")
+SOURCE_SUFFIXES = (".py", ".pyc", ".pth", ".so", ".pyd", ".dylib")
+# A file larger than this (a compiled numerical library) is not read twice a
+# round; nothing written in Python comes near it.
+MAX_HASHED = 16 << 20
 RUNNER_DISTRIBUTIONS = ("pytest", "pluggy", "iniconfig")
 # Launchers that run a command in the project's own virtual environment.
 LAUNCHERS = frozenset({"uv", "poetry", "pdm", "hatch", "rye", "pipenv"})
@@ -216,7 +224,12 @@ def _pth_paths(directory: Path) -> list[str]:
 
 
 def search_dirs(found: Probe, repo: Path) -> list[Path]:
-    """The search-path directories to fingerprint.
+    """The search-path directories to fingerprint (see ``_search_path``)."""
+    return _search_path(found, repo)[0]
+
+
+def _search_path(found: Probe, repo: Path) -> tuple[list[Path], list[Path], list[Path]]:
+    """``(directories, archives, repository directories)`` on the search path.
 
     The repository's own sources are the agent's work, judged by the tests;
     a virtual environment kept inside it is not, so ``site-packages`` and
@@ -225,22 +238,41 @@ def search_dirs(found: Probe, repo: Path) -> list[Path]:
     repository = repo.resolve(strict=False)
     queue = list(found.paths)
     chosen: list[Path] = []
+    archives: list[Path] = []
+    own: list[Path] = []
     seen: set[str] = set()
     while queue:
         entry = queue.pop(0)
         path = Path(entry).resolve(strict=False)
-        if str(path) in seen or not path.is_dir():
+        if str(path) in seen:
+            continue
+        if path.is_file():
+            seen.add(str(path))
+            archives.append(path)
+            continue
+        if not path.is_dir():
             continue
         seen.add(str(path))
         if _within(path, repository) and path.name not in ("site-packages", "dist-packages"):
+            own.append(path)
             continue
         chosen.append(path)
         queue.extend(_pth_paths(path))
-    return chosen
+    return chosen, archives, own
+
+
+def _content(path: str, info: os.stat_result) -> str:
+    """What stands for a file's content: its digest, unless it is very large."""
+    if info.st_size > MAX_HASHED:
+        return f"{info.st_size}\0{info.st_mtime_ns}"
+    try:
+        return _sha256_file(Path(path))
+    except OSError:
+        return "unreadable"
 
 
 def _modules(directory: Path, budget: list[int]) -> dict[str, str]:
-    """``{top-level name: digest of (path, size, mtime) of its sources}``.
+    """``{top-level name: digest of the path and content of its files}``.
 
     Plain strings rather than ``Path`` objects: this visits every installed
     source file, and path arithmetic was most of its cost.
@@ -248,6 +280,7 @@ def _modules(directory: Path, budget: list[int]) -> dict[str, str]:
     groups: dict[str, list[str]] = {}
     # (absolute directory, its path relative to ``directory``, its top name)
     stack: list[tuple[str, str, str | None]] = [(str(directory), "", None)]
+    linked: set[str] = set()
     while stack:
         current, relative, top = stack.pop()
         try:
@@ -264,9 +297,18 @@ def _modules(directory: Path, budget: list[int]) -> dict[str, str]:
                 if entry.is_dir(follow_symlinks=False):
                     stack.append((entry.path, path_rel + "/", top or name))
                     continue
+                if entry.is_symlink() and entry.is_dir():
+                    # Python imports a package through a link as it would any
+                    # other.  Each target is read once, so a loop ends.
+                    target = os.path.realpath(entry.path)
+                    groups.setdefault(top or name, []).append(f"{path_rel}\0link\0{target}")
+                    if target not in linked:
+                        linked.add(target)
+                        stack.append((entry.path, path_rel + "/", top or name))
+                    continue
                 if not name.endswith(SOURCE_SUFFIXES):
                     continue
-                info = entry.stat(follow_symlinks=False)
+                info = entry.stat()
             except OSError:
                 continue
             if budget[0] <= 0:
@@ -274,9 +316,7 @@ def _modules(directory: Path, budget: list[int]) -> dict[str, str]:
                 return {key: _sha256("\n".join(sorted(value))) for key, value in groups.items()}
             budget[0] -= 1
             group = top or (name[:-3] if name.endswith(".py") else name)
-            groups.setdefault(group, []).append(
-                f"{path_rel}\0{info.st_size}\0{info.st_mtime_ns}"
-            )
+            groups.setdefault(group, []).append(f"{path_rel}\0{_content(entry.path, info)}")
     return {key: _sha256("\n".join(sorted(value))) for key, value in groups.items()}
 
 
@@ -312,6 +352,13 @@ def _distributions(directory: Path, prints: dict[str, str]) -> None:
             prints[f"dist:{directory}/{entry.name}"] = _sha256_file(metadata)
         except OSError:
             prints[f"dist:{directory}/{entry.name}"] = "unreadable"
+        points = entry / "entry_points.txt"
+        if points.is_file():
+            # Where pytest finds the plugins it loads by itself.
+            try:
+                prints[f"dist:{directory}/{entry.name}"] += "\0" + _sha256_file(points)
+            except OSError:
+                prints[f"dist:{directory}/{entry.name}"] += "\0unreadable"
         if entry.name.endswith(".dist-info") and _is_runner(entry, name):
             files = []
             for relative in _record_files(entry):
@@ -332,7 +379,9 @@ def _startup(directory: Path, prints: dict[str, str]) -> None:
     except OSError:
         pass
     candidates.extend(directory / name for name in STARTUP_MODULES)
+    candidates.extend(directory / f"{name}c" for name in STARTUP_MODULES)
     candidates.extend(directory / name.removesuffix(".py") / "__init__.py" for name in STARTUP_MODULES)
+    candidates.extend(directory / name.removesuffix(".py") / "__init__.pyc" for name in STARTUP_MODULES)
     for path in candidates:
         if path.is_file():
             try:
@@ -367,7 +416,16 @@ def fingerprint(
     found = probe(python)
     prints["version"] = _sha256(f"{found.version}\0{found.prefix}\0{found.base_prefix}")
     budget = [MAX_FILES]
-    directories = search_dirs(found, repo)
+    directories, archives, own = _search_path(found, repo)
+    for archive in archives:
+        try:
+            prints[f"archive:{archive}"] = _sha256_file(archive)
+        except OSError:
+            prints[f"archive:{archive}"] = "unreadable"
+    for directory in own:
+        # The repository's own sources are not the environment, but a
+        # start-up module among them runs before pytest does.
+        _startup(directory, prints)
     for directory in directories:
         _distributions(directory, prints)
         _startup(directory, prints)
