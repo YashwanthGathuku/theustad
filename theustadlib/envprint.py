@@ -48,6 +48,7 @@ import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -62,6 +63,9 @@ SOURCE_SUFFIXES = (".py", ".pyc", ".pth", ".so", ".pyd", ".dylib")
 # A file larger than this (a compiled numerical library) is not read twice a
 # round; nothing written in Python comes near it.
 MAX_HASHED = 16 << 20
+# Files read at the same time.  Opening a file is slow on Windows, where a
+# virus scanner may look at it first; elsewhere threads cost more than they save.
+READERS = 8 if os.name == "nt" else 1
 RUNNER_DISTRIBUTIONS = ("pytest", "pluggy", "iniconfig")
 # Launchers that run a command in the project's own virtual environment.
 LAUNCHERS = frozenset({"uv", "poetry", "pdm", "hatch", "rye", "pipenv"})
@@ -266,18 +270,29 @@ def _content(path: str, info: os.stat_result) -> str:
     if info.st_size > MAX_HASHED:
         return f"{info.st_size}\0{info.st_mtime_ns}"
     try:
-        return _sha256_file(Path(path))
+        with open(path, "rb", buffering=0) as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
     except OSError:
         return "unreadable"
 
 
-def _modules(directory: Path, budget: list[int]) -> dict[str, str]:
+def _contents(batch: list[tuple[str, str, str, os.stat_result]]) -> list[str]:
+    return [_content(path, info) for _, _, path, info in batch]
+
+
+def _modules(
+    directory: Path, budget: list[int], elsewhere: frozenset[str] = frozenset()
+) -> dict[str, str]:
     """``{top-level name: digest of the path and content of its files}``.
 
     Plain strings rather than ``Path`` objects: this visits every installed
-    source file, and path arithmetic was most of its cost.
+    source file, and path arithmetic was most of its cost.  ``elsewhere``
+    names the directories walked on their own: site-packages lies inside the
+    standard library's directory, and needs reading once.
     """
     groups: dict[str, list[str]] = {}
+    # (top name, path relative to ``directory``, absolute path, its stat)
+    found: list[tuple[str, str, str, os.stat_result]] = []
     # (absolute directory, its path relative to ``directory``, its top name)
     stack: list[tuple[str, str, str | None]] = [(str(directory), "", None)]
     linked: set[str] = set()
@@ -295,6 +310,8 @@ def _modules(directory: Path, budget: list[int]) -> dict[str, str]:
             path_rel = f"{relative}{name}"
             try:
                 if entry.is_dir(follow_symlinks=False):
+                    if entry.path in elsewhere:
+                        continue
                     stack.append((entry.path, path_rel + "/", top or name))
                     continue
                 if entry.is_symlink() and entry.is_dir():
@@ -313,10 +330,19 @@ def _modules(directory: Path, budget: list[int]) -> dict[str, str]:
                 continue
             if budget[0] <= 0:
                 groups.setdefault("\0partial", []).append("")
-                return {key: _sha256("\n".join(sorted(value))) for key, value in groups.items()}
+                stack.clear()
+                break
             budget[0] -= 1
             group = top or (name[:-3] if name.endswith(".py") else name)
-            groups.setdefault(group, []).append(f"{path_rel}\0{_content(entry.path, info)}")
+            found.append((group, path_rel, entry.path, info))
+    if READERS == 1:
+        digests = _contents(found)
+    else:
+        with ThreadPoolExecutor(max_workers=READERS) as readers:
+            batches = [found[start : start + 32] for start in range(0, len(found), 32)]
+            digests = [digest for batch in readers.map(_contents, batches) for digest in batch]
+    for (group, path_rel, _, _), digest in zip(found, digests):
+        groups.setdefault(group, []).append(f"{path_rel}\0{digest}")
     return {key: _sha256("\n".join(sorted(value))) for key, value in groups.items()}
 
 
@@ -426,10 +452,11 @@ def fingerprint(
         # The repository's own sources are not the environment, but a
         # start-up module among them runs before pytest does.
         _startup(directory, prints)
+    chosen = frozenset(map(str, directories))
     for directory in directories:
         _distributions(directory, prints)
         _startup(directory, prints)
-        for top, digest in _modules(directory, budget).items():
+        for top, digest in _modules(directory, budget, chosen).items():
             prints[f"modules:{directory}/{top}"] = digest
     record["scope"] = "python"
     if budget[0] <= 0:

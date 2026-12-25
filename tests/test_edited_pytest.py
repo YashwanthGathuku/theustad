@@ -319,3 +319,30 @@ def test_expected_failures_are_not_mistaken_for_flipped_ones(tmp_path):
         (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
 
     assert _judge(tmp_path, repo, fix).verdict.value == "VERIFIED"
+
+
+def test_packages_kept_inside_another_watched_directory_are_read_once_and_seen(tmp_path):
+    """site-packages lies inside the standard library's directory on most systems."""
+    library = tmp_path / "lib"
+    packages = library / "site-packages"
+    (packages / "thing").mkdir(parents=True)
+    (library / "json.py").write_text("x = 1\n", encoding="utf-8")
+    (packages / "thing" / "__init__.py").write_text("x = 1\n", encoding="utf-8")
+    both = frozenset({str(library), str(packages)})
+
+    budget = [100]
+    outer = envprint._modules(library, budget, both)
+    inner = envprint._modules(packages, budget, both)
+    assert (set(outer), set(inner), budget) == ({"json"}, {"thing"}, [98])
+
+    (packages / "thing" / "__init__.py").write_text("x = 2\n", encoding="utf-8")
+    assert envprint._modules(packages, [100], both) != inner
+
+
+def test_reading_files_side_by_side_gives_the_same_record(tmp_path, monkeypatch):
+    for number in range(100):
+        (tmp_path / f"m{number}.py").write_text(f"x = {number}\n", encoding="utf-8")
+    monkeypatch.setattr(envprint, "READERS", 1)
+    alone = envprint._modules(tmp_path, [1000])
+    monkeypatch.setattr(envprint, "READERS", 8)
+    assert envprint._modules(tmp_path, [1000]) == alone and len(alone) == 100
