@@ -15,6 +15,15 @@ loop with a scripted model and attacks TheUstad directly (14-15 Dec 2026).
   license is not on the SPDX list. Earlier releases keep the terms they were
   released under.
 
+### Documentation
+
+- `SECURITY.md` has a *Known limits* section: code written against TheUstad's
+  own checks, and code that behaves only while it is tested.
+- The security contract (`docs/SPEC.md`) matches the current release and no
+  longer carries build-time notes. Internal development records are not in the
+  repository.
+- The wrapper's closing line asks you to anchor the audit root outside the log.
+
 ### Fixed
 
 - **Forgeries that spare the canaries were VERIFIED.** Rewriting only the

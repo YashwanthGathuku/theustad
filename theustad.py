@@ -300,7 +300,7 @@ class TheUstadRunner:
         self.output(f"AUDIT_LOG {guard.audit_path}")
         self.output(f"AUDIT_ROOT {guard.root}")
         self.output(
-            "Anchor this SHA-256 root in a pushed Git commit and submission text."
+            "Anchor this SHA-256 root outside the log, for example in a pushed Git commit."
         )
         return TheUstadResult(
             verdict=final_verdict,

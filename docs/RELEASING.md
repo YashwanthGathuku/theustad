@@ -31,9 +31,9 @@ these are the owner's switches, in order.
 
 1. **Merge.** Review and merge the release pull request into `master`.
    Close the pull requests it supersedes.
-2. **Make the repositories public** (first release only). Settings →
-   General → Danger Zone → *Change visibility* → Public, for `theustad` and
-   for `theustad-verify`.
+2. **Make `theustad-verify` public** (first PyPI release only; the README
+   links to it). Its Settings → General → Danger Zone → *Change visibility*
+   → Public.
 3. **Tag.** On the merged `master`:
 
    ```bash
@@ -61,7 +61,7 @@ these are the owner's switches, in order.
 7. **Replace old plugin copies.** A Claude Code plugin uploaded to your
    account before 1.1 keeps running its own hooks next to a newer copy. 1.1
    copies take a lock and judge each event once, but a 1.0 copy does not,
-   so upload the 1.1 plugin or remove the old one.
+   so upload the current plugin or remove the old one.
 
 ## If something goes wrong
 

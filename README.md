@@ -514,16 +514,16 @@ so neither the writer nor the verifier needs a package or an external tool.
 
 ## Evidence and reproducibility
 
-The current submission, narrated demo, and release evidence are available for
-review:
+The narrated demo and the 1.0 release evidence are available for review:
 
 - Current 70-second narrated TheUstad demo and [publication evidence](docs/evidence/theustad-1.0/publication.txt): https://youtu.be/D1nlvLk9iv8
 - Current video files, digest, and captions: [docs/video/README.md](docs/video/README.md)
 - Reproducible adversarial matrix and audit chains: [docs/evidence](docs/evidence/README.md)
 
-### Verified release results
+### Verified results for 1.0 (July 2026)
 
-These results were captured from a fresh WSL clone. Every retained transcript
+These results were captured from a fresh WSL clone of 1.0. The current verdict
+matrix is in [docs/MATRIX.md](docs/MATRIX.md). Every retained transcript
 and audit record is covered by `robustness/sha256sums.txt`.
 
 | Check | Attack or success path | Observed result |
@@ -557,15 +557,6 @@ The final transactional-installer and cross-platform CI hardening pass recorded
 `191 passed, 4 skipped` on native Windows and `194 passed, 1 skipped` on WSL
 with a WSL-native verifier toolchain. Its independent 18-scenario matrix exited
 `0`; see [`final_release_check.txt`](docs/evidence/theustad-1.0/final_release_check.txt).
-
-### Three-minute video scope
-
-The video does not need to replay all 18 checks. It should visibly prove four
-things: an explicit false claim becomes `FALSIFIED`, protected-input poisoning
-becomes `TAMPERED` and is restored, a legitimate custom verifier can reach
-`VERIFIED`, and changing an audit record makes the copied chain `BROKEN` while
-the anchored original remains `VALID`. The complete matrix stays here and in
-the committed evidence for judges who want to inspect every run.
 
 ## Supported platforms
 

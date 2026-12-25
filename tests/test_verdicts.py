@@ -424,4 +424,4 @@ def test_final_record_root_is_printed_and_valid(protected_repo):
     assert result.root == records[-1]["hash"]
     assert verified.returncode == 0
     assert f"AUDIT_ROOT {result.root}" in output
-    assert any("pushed Git commit and submission text" in line for line in output)
+    assert any("outside the log, for example in a pushed Git commit" in line for line in output)

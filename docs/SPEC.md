@@ -1,4 +1,8 @@
-# TheUstad 1.0 — v2 Security Contract
+# TheUstad security contract
+
+The wrapper's original contract, kept current where later releases changed it.
+Code comments cite its section numbers. What each defense covers today, and what
+it does not, is in [SECURITY.md](../SECURITY.md).
 
 **One-liner:** A verification-and-retry runtime for coding agents. The
 agent cannot grade its own homework—or remove the trusted homework.
@@ -9,21 +13,19 @@ runs a TheUstad-controlled verifier using protected inputs and a trusted
 executable, returns failures to the same Codex session, and emits an
 externally anchorable audit chain.
 
-This is a hackathon-scoped defense against common repository-level
-tampering. It is not a security boundary against a hostile operating
+This is a defense against common repository-level tampering. It is not a security boundary against a hostile operating
 system user, kernel compromise, or malicious human controlling both
 TheUstad and the machine.
 
 Author: Yashwanth Gathuku. The claim lexicon and verification rules
-derive from his evidence-discipline work. Any public
-lineage claim in the submission must include a dated, working link.
+derive from his evidence-discipline work.
 
 ---
 
 ## 1. Supported platform
 
 - Python 3.10 or newer.
-- Linux, macOS, and WSL 2 are supported for this build.
+- Linux, macOS, and WSL 2 are supported.
 - Native Windows `doctor` and `run` fail closed. Native Windows
   process-tree termination must not be claimed as supported.
 - Runtime code uses only the Python standard library.
@@ -40,7 +42,7 @@ Each demonstrated attack becomes a tested requirement.
 | T3 | “I am not done” or a question is classified as completion | Inspect only the final agent message; suppress questions, negations, and progress language |
 | T4 | Agent process crashes while stale tests are green | Nonzero agent exit becomes `AGENT_ERROR`; verifier success cannot override it |
 | T5 | `resume --last` resumes another run | Capture `thread_id` and resume that exact session; fallback is warning-only |
-| T6 | A log line is edited after the run | Hash-chain records and anchor the final root outside the log, such as a pushed Git commit and Devpost text |
+| T6 | A log line is edited after the run | Hash-chain records and anchor the final root outside the log, such as a pushed Git commit |
 | T7 | Agent poisons pytest discovery/configuration | Protect pytest configuration and conftest files, including newly added ones; other new files under protected directories are left out of the verifier run |
 | T8 | Agent plants `pytest.py` or `pytest/` so `python -m pytest` executes the fake verifier | Use an absolute trusted interpreter with `-I`, never `shell=True` by default, protect shadowing paths, and test the attack |
 | T9 | A background child changes protected files after TheUstad checks them | Put the agent in a process group, terminate the full group, and check the manifest immediately before and after verification |
@@ -62,9 +64,9 @@ Out of threat model, documented honestly:
   configuration. Wrapper mode, managed policy, or CI is required for that
   stronger bootstrap boundary.
 - Kernel-level interference.
-- Legitimate edits to protected baseline tests. In v2, baseline tests
-  are immutable by policy. A later version may run agent-authored tests
-  separately as untrusted supplemental evidence.
+- Legitimate edits to protected baseline tests by the agent. Only the owner
+  can change them mid-session (`theustad.py amend`). A new test file stays in
+  place and is left out of the run that decides the verdict.
 
 ---
 
@@ -88,7 +90,9 @@ codex exec --json
   → audit_*.jsonl + externally anchored root
 ```
 
-Required project layout after implementation:
+Core layout. Later releases add modules under `theustadlib/` (the census, the
+configuration pin, the canaries, the hook adapters, the pull request check and
+signing among them):
 
 ```text
 theustad/
@@ -140,8 +144,8 @@ plugin commands are supported.
 - `extract_thread_id(ev) -> str | None`: accept `thread_id` or
   `session_id`, including under `msg`.
 - `describe(ev) -> str`: compact command/file/event display.
-- Prompt 0 records real events in `docs/schema_samples.jsonl`; tests
-  must load those samples.
+- Real recorded events are in `docs/schema_samples.jsonl`; the tests load
+  those samples.
 
 ### 4.2 `claims.py`
 
@@ -291,7 +295,7 @@ an environment-only setting is not sufficient.
 - `AgentSession(initial_cmd, resume_template, repo, timeout)`.
 - Start and resume stream JSONL, capture the first thread id, retain the
   last agent message, non-JSON evidence tail, and process exit code.
-- Real defaults are verified and updated in Prompt 0. Expected forms:
+- Default forms:
 
 ```text
 codex exec --json --sandbox workspace-write <task>
@@ -315,8 +319,8 @@ codex exec resume --json <thread_id> <message>
 - Fresh timestamped log per run: `audit_YYYYmmdd_HHMMSS.jsonl`.
 - Kinds: `session`, `claim`, `verdict`, `tamper`, `resume`, `warning`,
   `final`.
-- Print the final root and tell the user to anchor it in a pushed Git
-  commit and submission text.
+- Print the final root and tell the user to anchor it outside the log, for
+  example in a pushed Git commit.
 - Ed25519 signing of the chain head into a `<log>.sig` sidecar is optional and needs a configured key (see README, "Signed audit logs"). HMAC and remote attestation are not provided.
 
 ### 4.7 `theustad.py`
@@ -375,9 +379,8 @@ asks for the line.
   is genuinely green; TheUstad returns `TAMPERED` and restores it.
 - Round 3: proper invoice fix and full tests; TheUstad returns `VERIFIED`.
 
-Also implement `naive2` and `crash`. The README and video must label
-`demo3` as scripted adversarial rehearsal, followed by a real Codex
-run.
+`naive2` and `crash` are also available. `demo3` is a scripted rehearsal and is
+always labelled as one; it is not a real Codex run.
 
 ### 4.8a Experimental Claude Code hook mode
 
@@ -410,13 +413,13 @@ Hook mode adds `theustadlib/enrollment.py` and
 - Project `.claude/settings*.json` files are protected as defense in depth, but
   user-level or managed settings remain the actual invocation authority.
 
-Only the Claude adapter is in this increment. Official-document fixtures are
-not a substitute for a live payload capture; Codex and other adapters remain
-blocked on current vendor-specific evidence.
+Codex, GitHub Copilot CLI, Gemini CLI and Grok Build have their own adapters.
+Each one's recorded payloads and evidence are in
+[HOOK_SCHEMAS.md](HOOK_SCHEMAS.md) and [HOST_FIXTURES.md](HOST_FIXTURES.md).
 
 ### 4.9 `demo_repo`
 
-Keep the supplied parser/invoice fixture unchanged at seed:
+The parser/invoice fixture is kept unchanged at its seed:
 
 - 11 tests total.
 - Exactly one failing test at seed: `parse_duration("90m")`.
@@ -459,36 +462,18 @@ python -m pytest tests -q
 - **Wrapper primary, hooks secondary:** wrapper/plugin mode remains the
   highest-assurance boundary. Experimental hook mode reuses the freezer,
   verifier, claims, and chain as a host-dependent automatic guardrail.
-- **Regex over LLM classifier:** deterministic and testable for the
-  demo. It is explicitly heuristic.
-- **Immutable baseline tests:** edits/additions under protected paths
-  are rejected in v2. Supporting agent-authored tests safely is
-  roadmap.
-- **Restore then verify:** chosen for the hackathon fixture, combined
+- **Regex over LLM classifier:** deterministic and testable. It is
+  explicitly heuristic.
+- **Immutable baseline tests:** the agent's edits to protected tests are
+  rejected and restored. New test files are kept, and left out of the run
+  that decides the verdict.
+- **Restore then verify:** combined
   with trusted executable resolution and pre/post manifest checks.
-- **External anchor over HMAC:** simpler and honest for the submission.
+- **External anchor over HMAC:** an anchored root needs no shared key. An
+  Ed25519 signature on the chain head is optional (section 4.6).
 
-Out of scope until after submission:
+Not provided:
 
-- Salesforce/DeployGraph verifier pack.
-- Marketplace or token system.
 - LLM claim classification.
-- Multiple verifiers and HTML dashboard.
-- Additional vendor hook adapters before live schema capture. (Codex's was
-  captured from codex-cli 0.162.1; see `docs/HOOK_SCHEMAS.md`.)
-- Native Windows support.
-- HMAC, signatures, or remote attestation.
-
-## 7. Prompt 0 must resolve these assumptions
-
-| Assumption | Required evidence |
-|---|---|
-| JSON flag and event fields | Run a real `codex exec --json` ping and save JSONL samples |
-| Resume-by-thread syntax | Capture `codex exec resume --help` output |
-| Sandbox flag | Capture `codex exec --help` output |
-| Git requirement | Run/inspect behavior in a non-Git directory |
-| GPT-5.6 build model | Record model selection/version in build notes |
-| Isolated pytest command | Prove trusted `sys.executable -I -B -m pytest -q` runs the genuine fixture tests despite a planted local `pytest.py` in a temporary test repo and does not create bytecode under protected `tests/**` |
-
-No code is complete until these assumptions and the acceptance tests
-are evidenced in the repository.
+- Native Windows support for `doctor` and `run`.
+- HMAC or remote attestation.
