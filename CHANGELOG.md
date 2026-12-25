@@ -4,7 +4,8 @@
 
 Found by a live run of TheUstad over Uyir agents driven by a local Qwen3-4B
 model, and by Shakuni, an adversarial harness that drives Uyir's real tool
-loop with a scripted model and attacks TheUstad directly (14-15 Dec 2026).
+loop with a scripted model and attacks TheUstad directly (14-15 Dec 2026); and by
+installing it as a new user would, on Ubuntu (25 Dec 2026).
 
 ### License
 
@@ -26,6 +27,36 @@ loop with a scripted model and attacks TheUstad directly (14-15 Dec 2026).
 
 ### Fixed
 
+- **An edited pytest was VERIFIED on Debian's and Ubuntu's own Python.** The
+  environment fingerprint asks Python where a virtual environment keeps its
+  packages, with start-up hooks off. Debian's and Ubuntu's patched Python
+  then answers with `dist-packages` directories no virtual environment has,
+  unless the shell had an environment activated, so the project's installed
+  packages were never watched. An agent could edit pytest in `.venv` to
+  report failures as passes. The packages are now found, a change is
+  `TAMPERED (ENV)`, and an environment whose packages cannot be found is
+  reported as unwatched instead of passed over.
+- **Twelve relatives of the edited pytest were VERIFIED.** An installed file
+  edited with its size and time kept, a package added as bytecode or through a
+  link, a planted `sitecustomize.pyc` or zipped standard library; a new file in
+  the project named after a module pytest loads (`argparse.py`, `_pytest/`),
+  which `python -m pytest` prefers on every system; a report rewritten through
+  the XML library; and a patch of pytest that undoes itself. Each is TAMPERED
+  now. See [the edited pytest](docs/EDITED_PYTEST.md), which also says what is
+  still not covered.
+- **Claude Code could finish on a blocked stop.** Claude Code reads exit 2 as
+  a missing hook script, and lets the stop through, when stdout is blank and
+  stderr holds "No such file" or "can't open". A `FALSIFIED` verdict quotes
+  the failing tests, which often say just that. Every block is now also
+  printed as a JSON decision on stdout.
+- **A turn that ended without closing text blocked every repository.** Claude
+  Code leaves `last_assistant_message` out of such a Stop. That was a hook
+  fault, sent back up to eight times, even where nothing was enrolled. It
+  now reads as no claim.
+- **A project below the top of its git repository was never judged in a
+  clean copy.** git reads the file list from the top of the working tree, so
+  the copy could not be made, and the run fell back to the working tree with
+  a warning. The README's own demo showed it.
 - **Forgeries that spare the canaries were VERIFIED.** Rewriting only the
   failing outcomes of the repository's own tests (`tests/...`), or only of
   the tests the task names, skipping only their bodies, rewriting the

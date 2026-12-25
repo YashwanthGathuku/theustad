@@ -38,6 +38,7 @@ below has its own tests and is described in `docs/`.
 | Skipping tests, exiting early, collecting nothing | Test census (`census.py`) |
 | A forged test report, or outcomes rewritten in the test process | Secret canary tests (`canary.py`) |
 | pytest's own code replaced, or a plugin registered, while the tests run | Comparison with pytest as it was before the project's code loaded, `PYTEST_CHANGED` (`canary.py`) |
+| A file in the project that Python would load in pytest's place | Module check before the run (`canary.py`), `PYTEST_CHANGED` |
 | Files git ignores (caches, build output) influencing the run | Clean copy of the work (`pristine.py`) |
 | Changes outside an allowed scope | `--editable` scope, `SCOPE_OUTSIDE` |
 | Changes to the interpreter, installed packages or start-up hooks | Environment fingerprint (`envprint.py`), `ENV` |

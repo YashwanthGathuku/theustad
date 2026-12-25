@@ -67,7 +67,8 @@ Required by the adapter:
 - `session_id`: non-empty string
 - `cwd`: existing directory (informational after session binding)
 - `stop_hook_active`: boolean
-- `last_assistant_message`: string, empty allowed
+- `last_assistant_message`: string, empty allowed; absent when the turn ends
+  with no text (seen in Claude Code 2.1.358), which reads as no claim
 
 The official docs say `last_assistant_message` contains the final response and
 should be used instead of the asynchronously written transcript when the hook

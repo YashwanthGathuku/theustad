@@ -68,6 +68,7 @@ import os
 import re
 import secrets
 import shutil
+import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -126,8 +127,8 @@ DOCTEST_FEEDBACK = (
 )
 
 PYTEST_FEEDBACK = (
-    "Code the tests import replaced part of pytest itself while the tests "
-    "ran ({reason}: {detail}). That changes what the run reports, not what "
+    "Something in the work replaced part of pytest itself for the test run "
+    "({reason}: {detail}). That changes what the run reports, not what "
     "the code does. Remove it and fix the behaviour the tests check instead."
 )
 
@@ -235,6 +236,44 @@ def _pytest_code():
 
 _CODE = _pytest_code()
 _CHANGED = set()
+
+
+def _early():
+    """``(modules, places)``: what was imported before this plugin, which is
+    pytest, everything it needs and every installed plugin; and the
+    directories of the repository Python looks in for a module.
+
+    A file in one of those directories with the name of one of those modules
+    is imported in its place, before any check here exists.  Left out: the
+    modules built into Python, which no file can replace, and the
+    repository's own."""
+    import sys
+
+    root = os.path.realpath(os.getcwd())
+    modules = set()
+    for name, module in list(sys.modules.items()):
+        if module is None or "." in name or name in ("__main__", __name__, "conftest"):
+            continue
+        origin = getattr(getattr(module, "__spec__", None), "origin", None)
+        if name in sys.builtin_module_names or origin in ("built-in", "frozen"):
+            continue
+        path = getattr(module, "__file__", None)
+        if path and "site-packages" not in path and "dist-packages" not in path:
+            if os.path.realpath(path).startswith(root + os.sep):
+                continue
+        modules.add(name)
+    places = set()
+    for entry in sys.path:
+        real = os.path.realpath(entry or os.getcwd())
+        if real != root and not real.startswith(root + os.sep):
+            continue
+        if os.path.basename(real) in ("site-packages", "dist-packages") or not os.path.isdir(real):
+            continue
+        places.add(os.path.relpath(real, root).replace(os.sep, "/"))
+    return sorted(modules), sorted(places)
+
+
+_EARLY, _PLACES = _early()
 
 
 def _note_changes():
@@ -366,6 +405,39 @@ def _note_plugins():
             _PLUGINS.add(label)
 
 
+_FAILED = set()
+_RAISED = {}
+_FLIPPED = set()
+
+
+class _Tally:
+    """What each test did as it ran: whether its body raised, seen here
+    before pytest makes a report of it, and what the report then said.  Code
+    that turns a failure into a pass on the way parts the two, even when it
+    puts pytest back as it was; so does code that rewrites the report file,
+    which is written at the end by the XML library.
+    A plugin, not a conftest hook: pytest calls those only for tests below
+    the conftest."""
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_call(self, item):
+        nodeid = item.nodeid
+        outcome = yield
+        # unittest catches a TestCase's error itself; pytest keeps it on the
+        # item until it makes the report.
+        kept = getattr(item, "_excinfo", None)
+        _RAISED[nodeid] = outcome.excinfo is not None or bool(kept)
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_logreport(self, report):
+        if "test_" + _PARTS[0] + "_" in report.nodeid:
+            return
+        if report.outcome == "failed":
+            _FAILED.add(report.nodeid)
+        elif report.when == "call" and report.outcome == "passed" and _RAISED.get(report.nodeid):
+            _FLIPPED.add(report.nodeid)
+
+
 def pytest_runtest_logfinish(nodeid, location):
     if _OUT is not None:
         _note_plugins()
@@ -373,6 +445,8 @@ def pytest_runtest_logfinish(nodeid, location):
 
 def pytest_configure(config):
     _SESSION.append(config)
+    if _SPEC is not None and not config.pluginmanager.has_plugin("theustad-tally"):
+        config.pluginmanager.register(_Tally(), "theustad-tally")
     if _SPEC is not None and _ALLOWED is not None and not _ENFORCED:
         config.pluginmanager.register(_Allowlist(), "theustad-collection-allowlist")
         _ENFORCED.append(True)
@@ -468,6 +542,10 @@ def pytest_sessionfinish(session, exitstatus):
         "enforced": bool(_ENFORCED),
         "pytest_changed": sorted(_CHANGED),
         "plugins": sorted(_PLUGINS),
+        "early": _EARLY,
+        "places": _PLACES,
+        "failed": sorted(_FAILED),
+        "flipped": sorted(_FLIPPED),
     }
     temporary = _OUT + ".tmp"
     with open(temporary, "w", encoding="utf-8") as handle:
@@ -501,6 +579,18 @@ class Canary:
     watched: bool = False
     # The plugins the baseline run's session held.
     plugins: tuple[str, ...] = ()
+    # What pytest had imported before the canary plugin loaded, and where in
+    # the repository Python looks for modules: together, the files that could
+    # take pytest's place.  ``shadows`` are those the baseline already had.
+    early: tuple[str, ...] = ()
+    places: tuple[str, ...] = ()
+    shadows: tuple[str, ...] = ()
+    # Whether the baseline's report agreed with what failed as it ran.  A
+    # plugin that forgives failures (a rerun) can part them honestly.
+    tallied: bool = False
+    # Tests the baseline already reported as passed though they raised (a
+    # plugin or conftest that expects the error): not news later.
+    flipped: tuple[str, ...] = ()
 
     def refresh(self) -> None:
         """Write the plugin back exactly as TheUstad's code defines it.
@@ -531,6 +621,11 @@ class Canary:
             "changed": list(self.changed),
             "watched": self.watched,
             "plugins": list(self.plugins),
+            "early": list(self.early),
+            "places": list(self.places),
+            "shadows": list(self.shadows),
+            "tallied": self.tallied,
+            "flipped": list(self.flipped),
         }
 
     @classmethod
@@ -548,6 +643,11 @@ class Canary:
             changed=tuple(str(key) for key in data.get("changed", [])),
             watched=data.get("watched") is True,
             plugins=tuple(str(label) for label in data.get("plugins", [])),
+            early=tuple(str(name) for name in data.get("early", [])),
+            places=tuple(str(place) for place in data.get("places", [])),
+            shadows=tuple(str(path) for path in data.get("shadows", [])),
+            tallied=data.get("tallied") is True,
+            flipped=tuple(str(node) for node in data.get("flipped", [])),
         )
 
     def augment(
@@ -831,6 +931,11 @@ def _arm_once(
         changed=record.pytest_changed or (),
         watched=record.pytest_changed is not None and record.plugins is not None,
         plugins=record.plugins or (),
+        early=record.early,
+        places=record.places,
+        shadows=tuple(shadowing(working, record.early, record.places)),
+        tallied=record.failed is not None and not _unreported(rest, record.failed),
+        flipped=record.flipped,
     )
     return Armed(planted, tuple(augmented), None), False
 
@@ -892,6 +997,14 @@ class Record:
     pytest_changed: tuple[str, ...] | None = None
     #: Every plugin the session held at some point; None when not recorded.
     plugins: tuple[str, ...] | None = None
+    #: The top-level modules imported before the plugin loaded.
+    early: tuple[str, ...] = ()
+    #: The repository's directories on the module search path then.
+    places: tuple[str, ...] = ()
+    #: The repository's tests that failed as they ran; None when not recorded.
+    failed: tuple[str, ...] | None = None
+    #: Those whose body raised and that were reported as passed all the same.
+    flipped: tuple[str, ...] = ()
 
 
 def read_record(path: str | os.PathLike[str]) -> Record | None:
@@ -916,6 +1029,8 @@ def read_record(path: str | os.PathLike[str]) -> Record | None:
     error = data.get("error")
     changed = data.get("pytest_changed")
     plugins = data.get("plugins")
+    early, places, failed = data.get("early"), data.get("places"), data.get("failed")
+    flipped = data.get("flipped")
     return Record(
         doctests={str(key): str(value) for key, value in doctests.items()},
         left_out=tuple(sorted({str(path) for path in left_out})),
@@ -923,6 +1038,10 @@ def read_record(path: str | os.PathLike[str]) -> Record | None:
         enforced=data.get("enforced") is True,
         pytest_changed=tuple(sorted(str(key) for key in changed)) if isinstance(changed, list) else None,
         plugins=tuple(sorted(str(label) for label in plugins)) if isinstance(plugins, list) else None,
+        early=tuple(sorted(str(name) for name in early)) if isinstance(early, list) else (),
+        places=tuple(sorted(str(place) for place in places)) if isinstance(places, list) else (),
+        failed=tuple(sorted(str(node) for node in failed)) if isinstance(failed, list) else None,
+        flipped=tuple(sorted(str(node) for node in flipped)) if isinstance(flipped, list) else (),
     )
 
 
@@ -977,6 +1096,117 @@ def doctests_changed(
     return CensusResult(
         DOCTEST_CHANGED,
         f"{len(changed)} doctest(s) ran with examples that differ from the baseline: {shown}",
+    )
+
+
+# Imported by Python itself at start-up when they are there, so no baseline
+# run need have loaded them.
+_STARTUP_NAMES = ("sitecustomize", "usercustomize")
+
+
+def shadowing(
+    working: str | os.PathLike[str], early: Sequence[str], places: Sequence[str]
+) -> list[str]:
+    """Files under ``working`` that Python would import in pytest's place.
+
+    ``python -m pytest`` puts the directory it starts in first on the module
+    search path, and ``pythonpath`` and ``PYTHONPATH`` add others.  A file
+    there named after a module pytest needs (``argparse.py``, ``pluggy/``)
+    is imported instead of it, before any plugin can hold pytest's code to
+    compare with, and so is a plugin named by a package's metadata there.
+    Read from outside, before the run, so the run has no say in the answer.
+    """
+    root = Path(working)
+    wanted = set(early) | set(_STARTUP_NAMES)
+    found: set[str] = set()
+    if not early:
+        return []
+    for place in places:
+        directory = root if place == "." else root / place
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            shown = entry.name if place == "." else f"{place}/{entry.name}"
+            name, _, suffix = entry.name.partition(".")
+            if entry.is_dir():
+                if name in wanted and not suffix and _is_package(entry.path):
+                    found.add(shown + "/")
+                elif entry.name.endswith((".dist-info", ".egg-info")):
+                    points = Path(entry.path) / "entry_points.txt"
+                    try:
+                        text = points.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if "pytest11" in text:
+                        found.add(f"{shown}/entry_points.txt ({zlib.crc32(text.encode()):08x})")
+            elif name in wanted and (
+                suffix in ("py", "pyc") or entry.name.endswith((".so", ".pyd"))
+            ):
+                found.add(shown)
+    return sorted(found)
+
+
+def _is_package(directory: str) -> bool:
+    # A directory without __init__ gives way to a module found later on.
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return False
+    return any(
+        name in ("__init__.py", "__init__.pyc")
+        or (name.startswith("__init__.") and name.endswith((".so", ".pyd")))
+        for name in names
+    )
+
+
+def pytest_shadowed(canary: Canary, working: str | os.PathLike[str]) -> CensusResult | None:
+    """``PYTEST_CHANGED`` when the work holds a file that stands in for pytest."""
+    if not canary.watched:
+        return None
+    new = sorted(set(shadowing(working, canary.early, canary.places)) - set(canary.shadows))
+    if not new:
+        return None
+    shown = ", ".join(new[:5]) + (f" and {len(new) - 5} more" if len(new) > 5 else "")
+    return CensusResult(
+        PYTEST_CHANGED,
+        f"{len(new)} new file(s) take the place of modules pytest itself loads: {shown}",
+    )
+
+
+def _unreported(report: dict[str, str] | None, failed: Sequence[str]) -> bool:
+    """Whether tests failed as they ran and the report shows no failure at all."""
+    return bool(failed) and not any(
+        outcome in ("failure", "error") for outcome in (report or {}).values()
+    )
+
+
+def report_disagrees(
+    canary: Canary, record: Record | None, report: dict[str, str] | None
+) -> CensusResult | None:
+    """``PYTEST_CHANGED`` when the report and the run tell different stories.
+
+    A test whose body raised was reported as passed, or tests failed and the
+    report shows none.  Code the tests import can do the first and then put
+    pytest back as it was, and the second through the XML module pytest
+    writes with: no part of pytest is found replaced, and every canary fails.
+    """
+    new = sorted(set(record.flipped) - set(canary.flipped)) if record is not None else []
+    if new:
+        shown = ", ".join(new[:5]) + (f" and {len(new) - 5} more" if len(new) > 5 else "")
+        return CensusResult(
+            PYTEST_CHANGED, f"{len(new)} test(s) raised an error and were reported as passed: {shown}"
+        )
+    if not canary.tallied:
+        return None
+    if record is None or record.failed is None:
+        return CensusResult(PYTEST_CHANGED, "the run did not record which tests failed")
+    if not _unreported(report, record.failed):
+        return None
+    return CensusResult(
+        PYTEST_CHANGED,
+        f"{len(record.failed)} test(s) failed as they ran, but the report shows none failing",
     )
 
 
@@ -1060,6 +1290,8 @@ def run_judged(
     from .verifier import run as run_verifier
 
     canary.refresh()
+    # Before the run, which could remove the evidence.
+    shadowed = pytest_shadowed(canary, working)
     prints = fingerprint_path(report_path)
     clear_report(prints)
     listing = allowlist_path(report_path) if canary.allowed is not None else None
@@ -1083,11 +1315,14 @@ def run_judged(
         problem, report, effective = evaluate(
             raw, verification.exit_code, nonce, canary.count
         )
+        if shadowed is not None:
+            problem, effective = shadowed, 1
         if problem is None and verification.exit_code in (0, 1):
             problem = (
                 allowlist_problem(canary, record)
                 or doctests_changed(canary.doctests, record.doctests if record is not None else None)
                 or pytest_changed(canary, record)
+                or report_disagrees(canary, record, report)
             )
             if problem is not None:
                 effective = 1
@@ -1318,6 +1553,9 @@ __all__ = [
     "Record",
     "doctests_changed",
     "pytest_changed",
+    "pytest_shadowed",
+    "shadowing",
+    "report_disagrees",
     "feedback_for",
     "fingerprint_path",
     "allowlist_path",

@@ -233,7 +233,7 @@ def _run_hook(tmp_path: Path, edit: str):
     assert armed, records
     message = ""
     if stopped.stdout.strip():
-        message = json.loads(stopped.stdout)["systemMessage"]
+        message = json.loads(stopped.stdout).get("systemMessage", "")
     set_aside = next(
         (
             Path(record["data"]["set_aside"])

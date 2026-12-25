@@ -8,7 +8,7 @@ record new ones, and where each host stands.
 
 | Host | Baseline event | Judging event | How a block reaches the agent | Fixtures | Live replay test |
 |---|---|---|---|---|---|
-| Claude Code | `SessionStart` | `Stop` | exit 2, reason on stderr | recorded from Claude Code 2.1.319 (2026-11-07) | `tests/fixtures/hooks/claude/captured/`, replayed by `tests/test_host_conformance.py` |
+| Claude Code | `SessionStart` | `Stop` | exit 2, reason on stderr and as JSON `{"decision": "block", ...}` on stdout | recorded from Claude Code 2.1.319 (2026-11-07) | `tests/fixtures/hooks/claude/captured/`, replayed by `tests/test_host_conformance.py` |
 | Codex | `SessionStart` | `Stop` | exit 2, reason on stderr (continuation prompt) | recorded from codex-cli 0.162.1 | `tests/test_codex_live.py` |
 | GitHub Copilot CLI | `SessionStart` | `Stop` | JSON `{"decision": "block", "reason": ...}` on stdout | recorded from copilot 1.0.95 | `tests/test_copilot_live.py` |
 | Gemini CLI | `SessionStart` | `AfterAgent` | exit 2, reason on stderr | recorded from gemini-cli 0.63.0 | `tests/test_gemini_live.py` |
