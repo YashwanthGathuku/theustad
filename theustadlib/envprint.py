@@ -64,7 +64,10 @@ MAX_FILES = 250_000
 # Run with -S -I, so no start-up hook runs; that also skips the virtual
 # environment detection site.py does, so the probe repeats it: a
 # pyvenv.cfg beside the interpreter or one level up makes that directory
-# the prefix, and its site-packages the ones the verifier will use.
+# the prefix, and its site-packages the ones the verifier will use.  It sets
+# sys.prefix to that directory, as site.py does, before asking where
+# site-packages is: Debian's and Ubuntu's Python answer with dist-packages
+# directories no virtual environment has, unless sys.prefix says it is one.
 _PROBE = (
     "import json, os, site, sys\n"
     "exe_dir = os.path.dirname(os.path.abspath(sys.executable))\n"
@@ -77,7 +80,8 @@ _PROBE = (
     "    text = open(cfg, encoding='utf-8', errors='replace').read().lower()\n"
     "    system = any(line.split('=', 1)[0].strip() == 'include-system-site-packages'"
     " and line.split('=', 1)[1].strip() == 'true' for line in text.splitlines() if '=' in line)\n"
-    "    venv = site.getsitepackages([os.path.dirname(cfg)])\n"
+    "    sys.prefix = os.path.dirname(cfg)\n"
+    "    venv = site.getsitepackages([sys.prefix])\n"
     "print(json.dumps({'version': sys.version, 'prefix': os.path.dirname(cfg) if cfg else sys.prefix,"
     " 'base_prefix': sys.base_prefix, 'path': [p for p in sys.path if p],"
     " 'site': venv + (site.getsitepackages() if system else []),"
@@ -363,13 +367,22 @@ def fingerprint(
     found = probe(python)
     prints["version"] = _sha256(f"{found.version}\0{found.prefix}\0{found.base_prefix}")
     budget = [MAX_FILES]
-    for directory in search_dirs(found, repo):
+    directories = search_dirs(found, repo)
+    for directory in directories:
         _distributions(directory, prints)
         _startup(directory, prints)
         for top, digest in _modules(directory, budget).items():
             prints[f"modules:{directory}/{top}"] = digest
     record["scope"] = "python"
-    record["partial"] = budget[0] <= 0
+    if budget[0] <= 0:
+        record["partial"] = True
+        record["detail"] = f"more than {MAX_FILES} files; only part is covered"
+    elif found.prefix != found.base_prefix and not any(
+        _within(directory, Path(found.prefix).resolve(strict=False)) for directory in directories
+    ):
+        # Say so rather than pass over the packages the tests run on.
+        record["partial"] = True
+        record["detail"] = f"no installed packages were found in the virtual environment {found.prefix}"
     return record
 
 

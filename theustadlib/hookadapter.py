@@ -159,12 +159,15 @@ def parse_claude(payload: dict[str, Any]) -> HookEvent:
         if not isinstance(stop_value, bool):
             raise ValueError("Stop payload requires boolean stop_hook_active")
         stop_active = stop_value
-        if "last_assistant_message" not in payload:
-            raise ValueError("Stop payload requires last_assistant_message")
-        message_value = payload["last_assistant_message"]
-        if not isinstance(message_value, str):
-            raise ValueError("Stop payload last_assistant_message must be a string")
-        message = message_value
+        # Claude Code leaves the field out when the turn ends with no text,
+        # as after a last tool call.  No text is no claim, not a fault: a
+        # fault here would block every such stop, in every repository.
+        message_value = payload.get("last_assistant_message")
+        if message_value is not None and not isinstance(message_value, str):
+            raise ValueError(
+                "Stop payload last_assistant_message must be a string when present"
+            )
+        message = message_value or ""
         background_value = payload.get("background_tasks", [])
         if not isinstance(background_value, list) or not all(
             isinstance(item, dict) for item in background_value
@@ -1540,7 +1543,7 @@ def _record_environment(
         return f"{type(error).__name__}: {error}"
     enrollment.write_state(state_dir / envprint.STATE_FILE, record)
     if record.get("partial"):
-        return f"the environment holds more than {envprint.MAX_FILES} files; only part of it is covered"
+        return str(record.get("detail", "only part of the environment is covered"))
     return None
 
 
@@ -2712,6 +2715,12 @@ def _fault_streak(
 # not empty.
 _JSON_BLOCK_HOSTS = frozenset({"copilot"})
 _DEFAULT_BLOCK_REASON = "TheUstad: blocked; see the audit chain for this session."
+# Claude Code reads exit 2 from a Stop hook as a missing script, and lets the
+# stop through, when stdout is blank and stderr holds "No such file" or
+# "can't open" -- which the failing tests' own output, quoted in the verdict,
+# often does.  The same decision as JSON on stdout keeps the block a block;
+# exit 2 and stderr stay for versions that read only those.
+_CLAUDE_HOSTS = frozenset({"claude", claudesettings.PLUGIN_VENDOR})
 
 
 def _with_status_instruction(response: HookResponse) -> HookResponse:
@@ -2733,6 +2742,8 @@ def _emit(vendor: str, event: str | None, response: HookResponse) -> int:
     if exit_code == BLOCK and event == "Stop" and vendor in _JSON_BLOCK_HOSTS:
         stdout = {"decision": "block", "reason": stderr.strip()}
         stderr, exit_code = "", ALLOW
+    elif exit_code == BLOCK and event == "Stop" and vendor in _CLAUDE_HOSTS:
+        stdout = {**(stdout or {}), "decision": "block", "reason": stderr.strip()}
     if stdout is not None:
         print(json.dumps(stdout, sort_keys=True))
     if stderr:
@@ -2788,7 +2799,7 @@ def main(argv: Sequence[str]) -> int:
             # Grok Build runs Claude Code's settings hooks too, with an
             # envelope of its own.
             return _emit(
-                vendor,
+                GROK_VENDOR,
                 expected_event or payload.get("hook_event_name"),
                 _grok_through_claude(payload),
             )

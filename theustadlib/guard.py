@@ -654,7 +654,7 @@ class Guard:
         if self.environment.get("partial"):
             self._warn(
                 envprint.ENV_UNWATCHED.format(
-                    detail=f"more than {envprint.MAX_FILES} files; only part is covered"
+                    detail=self.environment.get("detail", "only part is covered")
                 ),
                 reason=envprint.ENV,
             )

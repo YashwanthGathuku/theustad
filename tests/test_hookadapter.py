@@ -113,10 +113,20 @@ def test_missing_identity_fields_fail_closed(tmp_path):
         hookadapter.parse_claude(payload)
 
 
-def test_stop_requires_last_assistant_message_field(tmp_path):
+@pytest.mark.parametrize("message", ["absent", None])
+def test_a_stop_with_no_closing_text_is_no_claim(tmp_path, message):
+    """Claude Code omits the field when a turn ends on a tool call."""
     repo = _seed_repo(tmp_path)
-    payload = _payload("stop_claim.json", repo)
-    del payload["last_assistant_message"]
+    payload = _payload("stop_claim.json", repo, last_assistant_message=message)
+    if message == "absent":
+        del payload["last_assistant_message"]
+
+    assert hookadapter.parse_claude(payload).last_assistant_message == ""
+
+
+def test_a_last_assistant_message_that_is_not_text_is_refused(tmp_path):
+    repo = _seed_repo(tmp_path)
+    payload = _payload("stop_claim.json", repo, last_assistant_message=7)
 
     with pytest.raises(ValueError, match="last_assistant_message"):
         hookadapter.parse_claude(payload)

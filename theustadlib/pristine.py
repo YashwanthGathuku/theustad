@@ -145,7 +145,10 @@ def _blobs(repo: Path, paths: Sequence[str], *, write: bool) -> dict[str, str]:
     arguments = ["hash-object", "--no-filters", "--stdin-paths"]
     if write:
         arguments.insert(1, "-w")
-    output = _git(repo, *arguments, data=("\n".join(files) + "\n").encode("utf-8"))
+    # Absolute, because git reads --stdin-paths from the top of the working
+    # tree, not from ``repo``, which may be a directory below it.
+    names = "".join(f"{Path(repo).resolve() / path}\n" for path in files)
+    output = _git(repo, *arguments, data=names.encode("utf-8"))
     return dict(zip(files, output.decode("ascii").split()))
 
 
