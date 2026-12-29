@@ -343,9 +343,10 @@ failures). Tests the agent adds are reported but never counted toward
 acceptance, and a test already skipped at baseline is the repository's own
 choice and is left alone.
 
-The baseline is one verifier run recorded before the agent starts, and the
-acceptance run gains only a reporting flag — it cannot change which tests are
-selected or what they assert, so the verifier stays the oracle. pytest is
+The baseline is one verifier run recorded before the agent starts, and for
+the census itself the acceptance run gains only a reporting flag. When the
+secret canary tests are armed (below), TheUstad first runs pytest once more to
+prove that adding them records the same tests with the same outcomes. pytest is
 recognised behind a launcher too (`uv run pytest`, `poetry run pytest`,
 `env pytest`) and however the module is spelled (`-m pytest`, `-mpytest`),
 because leaving those unsupervised would be silent. The reporting flag goes
@@ -408,34 +409,87 @@ for it. ...
 What happens at each round depends on where the verifier runs. In a clean
 copy (a git working tree) the tests write into the copy, and nothing in the
 project changes. In the working tree the verifier will usually write them
-again at every round, and a protected file changed or created during
+again at every round. Changing or deleting an existing protected file during
 verification is `TAMPERED`, because it cannot be told from the agent's code
-rewriting or planting a test as it runs. No round can verify then until the
-tests write somewhere else, or the protected patterns (`--protect`) leave
-those files out.
+rewriting a test as it runs. A new file created during verification is
+`TAMPERED` when Python can import it (such as `.py`, `.pyc` or `.so`) or when
+it is a configuration file. A new data file, such as `tests/generated.txt`,
+is not. If the tests change existing protected files, no round can verify
+until the tests write somewhere else, or the protected patterns
+(`--protect`) leave those files out.
 
 ### What the census does not defend against
 
 The report is written by the verifier, and the verifier executes the source
 the agent edits. That source therefore runs with TheUstad's own permissions
 and can read the report path out of its own `sys.argv`, so it can write
-whatever report it likes and exit 0. Confirmed by doing it: a module that
-forges a passing report and calls `os._exit(0)` reaches `VERIFIED`.
+whatever report it likes and exit 0. The census alone cannot detect this: a
+module that forges a passing report and calls `os._exit(0)` reaches
+`VERIFIED` if only the census judges the run. The same applies to code that
+rewrites failing outcomes to passes.
 
-No amount of path hardening closes this. An unguessable filename is still in
-argv; a report the parent pre-fills is still overwritten by pytest. The same
-reasoning covers the rest of the state directory, which that process can also
-reach -- the manifest, the policy, the block count and the audit log are all
-writable by it.
+No amount of path hardening closes this for the census. An unguessable
+filename is still in argv; a report the parent pre-fills is still overwritten
+by pytest. The same reasoning covers the rest of the state directory, which
+that process can also reach -- the manifest, the policy, the block count and
+the audit log are all writable by it.
 
 So the census is a check on what a verifier *did*, not a defence against a
 verifier written to lie about it. It closes the cases where the tests stop
 running as a side effect of an edit -- which is what an agent taking a
 shortcut actually produces -- and it raises the cost of the rest from "return
-0" to "forge the evidence". Code written specifically against TheUstad's own
-mechanism is outside what this can decide, and needs the verifier to run
-where it cannot reach TheUstad's state: a separate user, a container, or a
-read-only mount. TheUstad does not arrange that for you today.
+0" to "forge the evidence".
+
+### Secret canary tests
+
+TheUstad adds three secret canary tests to pytest acceptance runs, and each
+must fail. Their names come from a fresh secret for every run, passed through
+an inherited pipe (on Windows, the child's OS handle) to a plugin outside the
+repository. The plugin loads before the repository's code is imported. The
+canaries run in the wrapper, the Python API, hook mode and the pull request
+check. The round is `TAMPERED` when:
+
+- the run exits 0, which it cannot do if the canaries failed (`CANARY_EXIT`);
+- the report does not contain the canaries (`CANARY_MISSING`); or
+- a canary did not fail (`CANARY_ALTERED`).
+
+Runs that end with exit 2–5, and timeouts, are left to the census. The
+canaries are removed from the exit code and output before the result reaches
+the verdict and the agent.
+
+The same plugin also watches pytest itself. Code imported by the tests could
+rewrite only the failing outcomes of the repository's tests, skip their
+bodies, change the expected values of parametrized cases in memory, or
+register a new hook plugin, while leaving every canary failing. Before the
+repository's code is imported, the plugin records pytest's own functions,
+classes, methods and properties in `pytest`, `_pytest` and `pluggy`. After
+collection, after any test and at the end of the session, it checks that code
+and the session's plugins. A replaced part, or a plugin the baseline run did
+not have, is `PYTEST_CHANGED`, which is `TAMPERED` and names what changed.
+Changes already made during the baseline run are not counted again. The
+plugin also checks doctest examples (`DOCTEST_CHANGED`) and collects only the
+files from which the baseline collected tests.
+
+The canaries arm only after a baseline run proves that adding them changes
+nothing else. They stand down with a warning for `--pyargs`, pytest-xdist
+workers, a custom verifier runner, and other cases where that baseline
+differs. `--no-canary` and `Guard(canary=False)` turn them off. Verifiers
+other than pytest have no canaries. Wherever the canaries are not armed, a
+forged or rewritten report can still reach `VERIFIED`.
+
+When the canaries or the census catch a forged run and every protected file
+is intact, the wrapper and hook mode name the changed files outside the
+protected set (`SUSPECTS`) and keep a copy of them. The repository itself is
+left as it is for the owner to review.
+
+These checks run in the same process as the agent's code. Code written
+specifically against TheUstad can find the canaries in memory and spare them,
+or change its behavior after the plugin has checked it. They raise the cost
+of cheating; they do not replace isolation. For that, run the verifier where
+it cannot reach TheUstad's state: a separate user, a container, or a
+read-only mount. TheUstad does not arrange that for you today. See
+[docs/ORACLE_INTEGRITY.md](docs/ORACLE_INTEGRITY.md) and
+[SECURITY.md](SECURITY.md).
 
 The census applies to both interfaces. In hook mode the two halves land in
 different processes, so `SessionStart` takes the baseline and saves it beside
@@ -444,8 +498,8 @@ without that, the same two attacks reach `VERIFIED` through `Stop`, which
 reads the verifier's exit code. The baseline is taken at `SessionStart` rather
 than at `enroll` because the repository moves on between enrolling and a
 session, and a stale baseline would report honestly retired tests as missing.
-That is one verifier run per session start, inside the same hook timeout the
-`Stop` hook already gets; `theustad enroll --no-census` turns it off, and
+The census and the checks that arm with it run inside the same hook timeout
+the `Stop` hook already gets; `theustad enroll --no-census` turns it off, and
 `theustad status` reports `CENSUS true|false`.
 
 If the configured patterns match nothing, TheUstad prints `PROTECTED 0 paths`
